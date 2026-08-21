@@ -13,7 +13,7 @@ function user_inputs()
 	:restart_time         => 9000.0,
 	#:diagnostics_at_times => (11500.0:10.0:15000.0),
 	#:diagnostics_at_times => (0.0:50.0:10800.0),
-        :diagnostics_at_times => (0.01, 50.0, 100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0, 1000.0),#(100, 1000:1000:9000.0...,10800),
+	:diagnostics_at_times => (100:100:1000..., 1000:1000:9000.0...,10800),
 	:lsource              => true,
 	#:lsponge              => true,
 	#:zsponge              => 2500.0, hard coded in user_source.jl
@@ -106,23 +106,33 @@ function user_inputs()
         # Filter parameters
         #---------------------------------------------------------------------------
         :lfilter             => true,
-        :mu_x                => 0.5,
-        :mu_y                => 0.5,
-	:mu_z                => 0.5,
+        :mu_x                => 0.25,
+        :mu_y                => 0.25,
+	:mu_z                => 0.25,
         :filter_type         => "erf",
         #---------------------------------------------------------------------------
         # Plotting parameters
         #---------------------------------------------------------------------------
         :outformat           => "vtk",
+<<<<<<< HEAD
         #:output_dir          => "/scratch/smarras/smarras/output_new/coarse-LESICP2_16x4x120_10kmX10kmX5km/",
         :output_dir          => "./output_new/coarse-LESICP2_stretched/",
+=======
+	:output_dir          => "/scratch/smarras/smarras/output_new/coarse-LESICP2_16x4x120_6400mX1600mX5000m/",
+        #:output_dir          => "./output_new/coarse-LESICP2_16x4x120_10kmX10kmX5km/",
+>>>>>>> 31ce39e54009561676259cef7e9bc3f95cb388f3
         :loverwrite_output   => true,  #this is only implemented for VTK for now
         :lwrite_initial      => true,
         #---------------------------------------------------------------------------
         # init_refinement
         #---------------------------------------------------------------------------
+<<<<<<< HEAD
         #:linitial_refine     => true,
         #:init_refine_lvl     => 1,
+=======
+        :linitial_refine     => false,
+        :init_refine_lvl     => 1,
+>>>>>>> 31ce39e54009561676259cef7e9bc3f95cb388f3
         #---------------------------------------------------------------------------
         # AMR
         #---------------------------------------------------------------------------
