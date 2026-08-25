@@ -37,7 +37,9 @@ function user_uout!(ip, ET, uout, u, qe; kwargs...)
     uout[3] = u[3]/u[1]
     uout[4] = u[4]/u[1]
     uout[5] = u[5]/u[1]
+    # theta perturbation -- THE field to plot for a rising bubble. Named "dθ"
+    # in initialize.jl's qoutvars; if you add a slot here, add its name there in
+    # the same position or the VTU labels silently stop matching the contents.
     uout[6] = u[5]/u[1] - qe[5]/qe[1]
-#    uout[end] = perfectGasLaw_ρθtoP(PhysConst, ρ=uout[1], θ=uout[5])
     
 end

@@ -13,7 +13,18 @@ function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
     # defines neqs, which is the second dimension of q = define_q()
     #---------------------------------------------------------------------------------
     qvars    = ["ρ", "ρu", "ρv", "ρw", "ρθ"]
-    qoutvars = ["ρ", "u", "v", "w", "θ", "p"]
+    # THE SIXTH NAME MUST MATCH WHAT user_uout! PUTS IN SLOT 6, and it did not.
+    # user_primitives.jl writes `uout[6] = u[5]/u[1] - qe[5]/qe[1]`, i.e. the
+    # POTENTIAL TEMPERATURE PERTURBATION, while this list called that slot "p"
+    # -- a leftover from the commented-out gas-law line just above it there. So
+    # the VTU did carry dtheta all along, under the name `p`, and the field
+    # named `θ` is the TOTAL, 300 K of background with a 2 K bubble on top:
+    # opened on `θ`, ParaView autoscales to the stratification and the bubble is
+    # invisible. Nothing was missing from the output; the label was wrong.
+    #
+    # Same mislabel exists in problems/CompEuler/rtb_hevi and rtb_imex, which
+    # this case was derived from.
+    qoutvars = ["ρ", "u", "v", "w", "θ", "dθ"]
     q = define_q(SD, mesh.nelem, mesh.npoin, mesh.ngl, qvars, TFloat, inputs[:backend]; neqs=length(qvars), qoutvars=qoutvars)
     #---------------------------------------------------------------------------------
 
