@@ -19,9 +19,17 @@
  The explicit rate budget on this grid is
 
      vertical acoustic 50.2   horizontal acoustic 25.1
-     advection          1.7   SGS diffusion        0.9      [1/s]
+     advection          1.7   SGS diffusion        2.4      [1/s]
 
- HEVI removes only the first line -- 78.0 -> 27.7, a 2.8x rate gain -- but
+ THE SGS FIGURE IS NOT TAKEN AT nu_t, AND IT USED TO SAY 0.9. What binds is
+ the LARGEST diffusivity any equation is given, and that is not the momentum
+ one: :mu below is [0, 1, 1, 1, 2] and SGS_diffusion gives the theta equation
+ kappa = :mu[5]/Pr_t * mu_turb = 2/0.7 = 2.857 x the momentum coefficient. So
+ the vertical viscous rate is 2*2.857*nu_t/h_z^2, not 2*nu_t/h_z^2, and at
+ nu_t = 20 m^2/s that is 2.4 1/s rather than 0.9. cfl_limits (hevi/
+ cfl_diagnostics.jl) has always read it this way; the table here did not.
+
+ HEVI removes only the first line -- 79.5 -> 29.2, a 2.7x rate gain -- but
  ARS232's explicit imaginary radius is 1.732 against CarpenterKennedy2N54's
  3.34, so nearly half of that is handed back at the tableau and the joint
  (rectangle) limit trims the rest. Net 1.2x on the step, 3 RHS/step instead of
@@ -31,7 +39,7 @@
  rectangle must be neutral, and ARS343 amplifies over most of it -- measured on
  this grid, dt = 0.0022 s, i.e. 0.05x explicit.
 
- IMEX3D removes ALL THREE acoustic terms: 78.0 -> 2.6, and now one wavenumber
+ IMEX3D removes ALL THREE acoustic terms: 79.5 -> 4.1, and now one wavenumber
  loads both halves, so only the wedge zE <= Mach*zI is reachable and ARS343 is
  neutral across it. dt = 0.506 s at the same 47% margin the explicit run
  carries -- 25x the step, 4 RHS/step, 31x fewer RHS evaluations per simulated
@@ -77,11 +85,30 @@
 
 function user_inputs()
 
-    # Implicit vertical diffusion is opt-in per run: DBG_VDIFF=1. Read into a
-    # local here rather than inline because two keys below have to agree about
-    # it -- switching it on also switches the linearisation to :PS, without
-    # which the implicit operator would carry no diffusion at all.
-    _vdiff = parse(Bool, get(ENV, "DBG_VDIFF", "false"))
+    # IMPLICIT VERTICAL DIFFUSION -- ON BY DEFAULT, AND WHY THAT CHANGED.
+    #
+    # This was opt-in (DBG_VDIFF=1) and the run died at t = 500 s. A blow-up at
+    # a fixed MODEL time, on a step size the acoustic analysis below says is
+    # 47% of neutral, is the signature of a rate that is not in that analysis
+    # and arrives on its own schedule -- and on this mesh there is exactly one:
+    # the SGS diffusion of the vertical derivative, nu_eff/dz^2, which is
+    # invisible at t = 0 (the CFL report is taken on a laminar sounding where
+    # nu_t ~ 0) and grows with the boundary layer. See the rate table under
+    # "STEP SIZE" below for the arithmetic; the short version is that at
+    # dz_min = 6.91 m the vertical viscous rate reaches the whole explicit
+    # budget by the time nu_t reaches ~30 m^2/s, which a convective boundary
+    # layer does in the first few hundred seconds.
+    #
+    # :implicit_vdiff puts d/dz(mu d/dz) on u, v, w and theta into the same
+    # column operator that already carries the vertical acoustics: a wider
+    # band, no new solve. It is the only lever here that removes the term
+    # rather than tiptoeing around it, which is why it is now the default.
+    # DBG_VDIFF=0 restores the old behaviour for an A/B.
+    #
+    # Read into a local rather than inline because two keys below have to agree
+    # about it -- switching it on also switches the linearisation to :PS,
+    # without which the implicit operator would carry no diffusion at all.
+    _vdiff = parse(Bool, get(ENV, "DBG_VDIFF", "true"))
 
     #---------------------------------------------------------------------------
     # IMEX + SCHUR -- ONE SWITCH, and everything it needs right underneath.
@@ -125,11 +152,39 @@ function user_inputs()
     #   rate [1/s]          vertical acoustic   50.2
     #                       horizontal acoustic 25.1
     #                       advection            1.7   (|u| 15, |w| 4 m/s)
-    #                       SGS diffusion        0.9   (nu_t ~ 20 m^2/s)
+    #                       SGS diffusion        2.4   (nu_eff ~ 57 m^2/s, see below)
     #
-    #   explicit    all of it              78.0     CK2N54 radius 3.34  -> dt 0.020 (47% of neutral)
-    #   HEVI        loses the vertical     27.7     ARS232 joint limit  -> dt 0.024 (1.2x)
-    #   IMEX3D      loses ALL acoustics     2.6     ARS343 wedge limit  -> dt 0.506 (25x)
+    #   explicit    all of it              79.5     CK2N54 radius 3.34  -> dt 0.020 (47% of neutral)
+    #   HEVI        loses the vertical     29.2     ARS232 joint limit  -> dt 0.024 (1.2x)
+    #   IMEX3D      loses ALL acoustics     4.1     ARS343 wedge limit  -> dt 0.506 (25x)
+    #
+    # WHERE THE SGS ROW COMES FROM, AND WHY IT IS THE ONE THAT KILLED THE RUN.
+    # nu_eff is the largest diffusivity ANY equation is handed, not nu_t. With
+    # :mu = [0, 1, 1, 1, 2] and Pr_t = 0.7 the theta equation gets
+    # 2/0.7 = 2.857 x nu_t, so nu_eff = 2.857 * nu_t, and the vertical rate is
+    #
+    #     2 nu_eff / h_z^2   with h_z = 6.91 m
+    #
+    #     nu_t [m^2/s]     5     10     20     40     80
+    #     rate [1/s]      0.6    1.2    2.4    4.8    9.6
+    #     dt * rate       0.3    0.6    1.2    2.4    4.8      at dt = 0.5
+    #
+    # ARS343's explicit tableau is neutral on the negative real axis out to
+    # about 2, so this term alone takes the step unstable somewhere between
+    # nu_t = 20 and 40 m^2/s -- which a convective boundary layer over a
+    # 0.12 K m/s surface flux reaches within the first few hundred seconds.
+    # That is the t = 500 s failure, and it is why :implicit_vdiff is now on by
+    # default at the top of this function rather than opt-in: it is the only
+    # lever that REMOVES this rate.
+    #
+    # WHAT DOES NOT FIX IT, RECORDED SO IT IS NOT TRIED AGAIN:
+    #   * raising :C_s. nu_t goes as C_s^2, so 0.16 -> 0.20 multiplies every
+    #     number in the table above by 1.56 and brings the failure FORWARD.
+    #   * the filter. It damps the top Legendre mode; it does not change an
+    #     eigenvalue of the semi-discrete operator. Worth having anyway (it is
+    #     back on below), but it is not this.
+    #   * a smaller dt. It works -- dt = 0.2 buys a factor of 2.5 -- and it
+    #     costs the entire reason this deck exists.
     #
     # WHY HEVI BUYS ALMOST NOTHING HERE, AND IT IS NOT THE SPLIT'S FAULT.
     # Removing the vertical acoustic term cuts the explicit budget by 2.8x --
@@ -324,8 +379,35 @@ function user_inputs()
         
         #---------------------------------------------------------------------------
         # Filter parameters
+        #
+        # :lfilter WAS false HERE AND true IN LESICP2-imex, against a header at
+        # the top of this file claiming the filter is byte-identical to that
+        # deck. It was flipped in "inputs and submit" (f05ed15), a commit whose
+        # other 180 lines are deleted comments -- i.e. it is a regression, not
+        # a decision, and it is restored here.
+        #
+        # WHAT THE FILTER ACTUALLY DOES AT :nop => 4, AND WHY IT IS NEARLY FREE.
+        # init_filter builds F = mu*B + (1 - mu)*I with B the Boyd-Vandeven
+        # (erf-log) transfer function of order 12. At N = 4 that function is
+        #     modes 0,1,2   1.0            (untouched)
+        #     mode  3       0.9957
+        #     mode  4       0.0            (removed)
+        # so with mu = 0.25 the ONLY thing this filter does is take 25% off the
+        # top Legendre mode per application and 0.01% off mode 3. It removes
+        # 2*dx noise -- the mode a continuous-Galerkin operator carries no
+        # dissipation on at all -- and leaves everything the LES is resolving
+        # alone. It is not a substitute for the closure and it is not tuning.
+        #
+        # NOTE THE CADENCE, BECAUSE IT IS SCHEME-DEPENDENT. filter! runs inside
+        # rhs! (rhs.jl), i.e. once per RHS EVALUATION, not once per step. The
+        # explicit arm applies it 5x per 0.02 s = 250 times per simulated
+        # second; ARS343 at dt = 0.5 applies it 4x per 0.5 s = 8 times. The top
+        # mode's e-folding time is 0.43 s here against ~1e-2 s there -- still
+        # far faster than any LES time scale, but this is a much lighter filter
+        # per simulated second than the explicit run's, which is worth knowing
+        # before concluding the filter "did nothing".
         #---------------------------------------------------------------------------
-        :lfilter             => false,
+        :lfilter             => parse(Bool, get(ENV, "DBG_FILTER", "true")),
         :mu_x                => 0.25,
         :mu_y                => 0.25,
 	:mu_z                => 0.25,
