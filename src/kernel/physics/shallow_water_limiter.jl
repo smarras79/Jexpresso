@@ -103,8 +103,9 @@ end
     apply_shallow_water_limiter!(u, params, time)
 
 Apply the configured shallow-water limiter directly to the prognostic state.
-The state uses Jexpresso's field-major layout `[H, Hu, Hv]`, with `npoin`
-entries per field.
+The state uses Jexpresso's field-major layout, with `npoin` entries per field.
+`:swe_layer_depth_indices` identifies each `[H, Hu, Hv]` block and defaults
+to `(1,)` for existing single-layer cases.
 
 The initial implementation is deliberately simple: depths below `:swe_hmin`
 are replaced by that floor and their two momentum components are set to zero.
@@ -114,10 +115,14 @@ changing any time-integrator wiring.
 """
 function apply_shallow_water_limiter!(u, params, time)
     npoin = Int(params.mesh.npoin)
-    params.neqs >= 3 ||
-        error("The shallow-water limiter requires at least the fields [H, Hu, Hv].")
-    length(u) >= 3npoin ||
-        error("The shallow-water state is too short for [H, Hu, Hv].")
+    layer_depth_indices = params.inputs[:swe_layer_depth_indices]
+    isempty(layer_depth_indices) && error(":swe_layer_depth_indices must not be empty.")
+    for ih in layer_depth_indices
+        1 <= ih && ih + 2 <= params.neqs || error(
+            "Invalid shallow-water layer block [$ih,$(ih+1),$(ih+2)] for $(params.neqs) equations.")
+    end
+    length(u) >= params.neqs*npoin ||
+        error("The shallow-water state is shorter than neqs*npoin.")
 
     hmin = convert(eltype(u), params.inputs[:swe_hmin])
     hmin >= zero(hmin) || error(":swe_hmin must be nonnegative.")
@@ -125,10 +130,11 @@ function apply_shallow_water_limiter!(u, params, time)
     # Change momentum first: after H is raised to hmin the dry-node mask is no
     # longer available. Broadcasted assignments work for both host and device
     # arrays and avoid allocating a Boolean mask.
-    @views begin
-        H  = u[1:npoin]
-        Hu = u[npoin + 1:2npoin]
-        Hv = u[2npoin + 1:3npoin]
+    for ih in layer_depth_indices
+        iH = (ih - 1)*npoin
+        H  = @view u[iH + 1:iH + npoin]
+        Hu = @view u[iH + npoin + 1:iH + 2npoin]
+        Hv = @view u[iH + 2npoin + 1:iH + 3npoin]
 
         if shallow_water_limiter_diagnostic_enabled(params.inputs)
             rank = MPI.Comm_rank(get_mpi_comm())

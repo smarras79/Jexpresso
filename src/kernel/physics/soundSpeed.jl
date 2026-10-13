@@ -235,11 +235,20 @@ function local_wave_speeds(npoin, neqs, mp, p_m, integrator, SD, Δnode)
     lmicro = size(mp.Tabs, 1) > 1
     lθ     = ENERGY_EQUATION_THETA[]
 
+    # A multilayer SWE state contains repeated [h,hu,hv] blocks.  Without an
+    # explicit marker its fourth slot looks like the energy variable of 2-D
+    # compressible Euler.  The external free-surface speed below uses the
+    # conservative upper bound sqrt(g*sum(h_k)); internal modes are slower.
+    nlayers_swe = Int(get(integrator.p.inputs, :multilayer_swe_nlayers, 0))
+    lmultilayer_swe = nlayers_swe > 0
+    lmultilayer_swe && neqs < 3nlayers_swe && error(
+        ":multilayer_swe_nlayers=$nlayers_swe requires at least $(3nlayers_swe) fields")
+
     # Slot carrying the energy variable (ρE or ρθ): 4 in 2D, 5 in 3D.  Systems
     # with fewer equations than that (shallow water) have no acoustic branch
     # of this kind and get c = 0.
     ien       = nsd + 2
-    lacoustic = neqs >= ien
+    lacoustic = !lmultilayer_swe && neqs >= ien
     tiny      = 1.0e-16
     # Shallow water (no acoustic slot): slot 1 is the depth H. The velocity
     # is Hu/H only down to the case's wet/dry threshold — the fluxes
@@ -247,8 +256,9 @@ function local_wave_speeds(npoin, neqs, mp, p_m, integrator, SD, Δnode)
     # by a thin film of 1e-16 printed |u| = 6e12 m/s and a CFL of 4e11 on a
     # run that was perfectly fine (SoliWaveIslandDSGS at t = 5 s, when the
     # wave reaches the island).
-    lswe  = !lacoustic && neqs == nsd + 1
+    lswe  = !lmultilayer_swe && !lacoustic && neqs == nsd + 1
     g_swe = Float64(get(integrator.p.inputs, :dsgs_swe_g,    9.81))
+    g_multilayer = Float64(get(integrator.p.inputs, :multilayer_swe_g, g_swe))
     h_min = Float64(get(integrator.p.inputs, :dsgs_swe_hmin, 1.0e-3))
 
     velomax = 0.0
@@ -272,7 +282,25 @@ function local_wave_speeds(npoin, neqs, mp, p_m, integrator, SD, Δnode)
         vel = sqrt(ke)/ρ
 
         c = 0.0
-        if lswe
+        if lmultilayer_swe
+            vel = 0.0
+            total_depth = 0.0
+            for k = 1:nlayers_swe
+                ih, ix, iy = 3k - 2, 3k - 1, 3k
+                Hk = lpert ? q[(ih-1)*npoin + ip] + qe[ip,ih] :
+                             q[(ih-1)*npoin + ip]
+                mx = lpert ? q[(ix-1)*npoin + ip] + qe[ip,ix] :
+                             q[(ix-1)*npoin + ip]
+                my = lpert ? q[(iy-1)*npoin + ip] + qe[ip,iy] :
+                             q[(iy-1)*npoin + ip]
+                Hc = max(Hk, 0.0)
+                H4 = max(Hc, h_min)
+                speed = sqrt(2.0)*Hc*hypot(mx, my)/sqrt(Hc^4 + H4^4)
+                vel = max(vel, speed)
+                total_depth += Hc
+            end
+            c = sqrt(max(g_multilayer*total_depth, 0.0))
+        elseif lswe
             # the desingularized velocity of the shallow-water fluxes
             # (Kurganov & Petrova): Hu/H above the threshold, → 0 below it
             Hc  = max(H, 0.0)

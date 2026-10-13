@@ -251,6 +251,16 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if(!haskey(inputs, :lkep))
        inputs[:lkep] = false
     end
+
+    # Optional element-local source terms that depend on gradients of the
+    # prognostic state.  The ordinary user_source! callback is pointwise and
+    # therefore cannot represent products such as h_k * grad(h_l) in the
+    # multilayer shallow-water pressure force.  Cases enabling this option
+    # must provide user_gradient_source!; the hook is evaluated after the
+    # pointwise source array has been filled and before volume integration.
+    if(!haskey(inputs, :lgradient_source))
+       inputs[:lgradient_source] = false
+    end
     
     if(!haskey(inputs, :bdy_fluxes))
        inputs[:bdy_fluxes] = false
@@ -832,6 +842,12 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     end
     if !haskey(inputs, :swe_hmin)
         inputs[:swe_hmin] = 1.0e-3
+    end
+    # One-based depth-field indices in the equation vector. Each depth must
+    # be followed by its x/y momentum fields. The default preserves the
+    # traditional single [H,Hu,Hv] block; multilayer cases use [1,4,7,...].
+    if !haskey(inputs, :swe_layer_depth_indices)
+        inputs[:swe_layer_depth_indices] = (1,)
     end
     # Debugging aid for the non-conservative clip limiter. Events are
     # accumulated during stages and summarized after accepted timesteps.

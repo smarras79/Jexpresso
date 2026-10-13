@@ -636,12 +636,11 @@ function time_loop!(inputs, params, u, args...)
             DiscreteCallback(step_heartbeat_condition, step_heartbeat_affect!; save_positions = (false, false)) :
             nothing
 
-        # DEBUG: report the MPI-global minimum of the first prognostic
-        # variable after accepted timesteps.  For shallow-water cases the
-        # first variable is H. Check every accepted timestep, but only print
-        # when the global minimum is negative. Keep this opt-in: the MPI
-        # reduction every step is intentionally an expensive debugging
-        # operation.
+        # DEBUG: report the MPI-global minimum layer thickness after accepted
+        # timesteps. Single-layer cases use the default field index `(1,)`;
+        # multilayer cases supply e.g. `(1,4)`. Check every accepted timestep,
+        # but only print when the global minimum is negative. Keep this opt-in:
+        # the MPI reduction every step is intentionally expensive.
         _min_h_step_count = Ref{Int}(0)
         _min_h_diagnostic_active = Ref{Bool}(true)
         _min_h_global = Ref{Float64}(Inf)
@@ -650,7 +649,12 @@ function time_loop!(inputs, params, u, args...)
             _min_h_diagnostic_active[] || return false
             _min_h_step_count[] += 1
             npoin = integrator.p.mesh.npoin
-            local_min_h = minimum(@view integrator.u[1:npoin])
+            local_min_h = Inf
+            for ih in inputs[:swe_layer_depth_indices]
+                offset = (ih - 1)*npoin
+                local_min_h = min(local_min_h,
+                                  minimum(@view integrator.u[offset+1:offset+npoin]))
+            end
             global_min_h = MPI.Allreduce(local_min_h, MPI.MIN, comm)
             _min_h_global[] = global_min_h
             return global_min_h < zero(global_min_h) &&

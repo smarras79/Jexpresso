@@ -1114,6 +1114,7 @@ function inviscid_rhs_el!(u, params,
     # and assemble the RHS from symmetric two-point volume fluxes in
     # _expansion_inviscid_KEP!.
     lkep = params.inputs[:lkep]::Bool
+    lgradient_source = params.inputs[:lgradient_source]::Bool
 
     for iel = 1:nelem
         for j = 1:ngl, i=1:ngl
@@ -1154,6 +1155,17 @@ function inviscid_rhs_el!(u, params,
                                               SD, params.SOL_VARS_TYPE)
                 end
             end
+        end
+
+        if lgradient_source
+            lsource || error(":lgradient_source => true requires :lsource => true")
+            params.backend isa CPU || error(
+                "Element-gradient sources are currently implemented for the CPU backend only.")
+            user_gradient_source!(params.S, params.uaux, qe,
+                                  connijk, iel, params.basis.dψ,
+                                  params.metrics.dξdx, params.metrics.dξdy,
+                                  params.metrics.dηdx, params.metrics.dηdy,
+                                  params.SOL_VARS_TYPE)
         end
 
         if lkep
