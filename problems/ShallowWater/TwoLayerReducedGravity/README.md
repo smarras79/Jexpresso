@@ -30,6 +30,9 @@ Then validate the HDF5 result with:
 For a timestep-refinement check, set `JEXPRESSO_MULTILAYER_QUICK_DT` while
 quick mode is active; the final time remains 200 s.
 
+To exercise the VTK path in the same short run, also set
+`JEXPRESSO_MULTILAYER_QUICK_OUTFORMAT=vtk`.
+
 The element-gradient pressure coupling is currently supported on CPU only.
 
 The pressure potential for layer `k`, excluding its self-pressure flux, is

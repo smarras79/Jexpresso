@@ -84,6 +84,17 @@ end
     ML.user_primitives!(q, qe, primitive, ML.TOTAL())
     @test primitive == [0.0, 2.0, -3.0, 0.0, 5.0, -7.0]
 
+    # Output work rows carry one extra non-physical column.  The VTK callback
+    # must ignore it rather than trying to copy seven values into six fields.
+    u_with_workspace = [q; 1234.0]
+    uout = fill(NaN, 6)
+    ML.user_uout!(1, ML.TOTAL(), uout, u_with_workspace, qe)
+    @test uout == q
+
+    ML.user_uout!(1, ML.PERT(), uout, u_with_workspace, qe)
+    @test uout == [q[1] - qe[1], q[2], q[3],
+                   q[4] - qe[4], q[5], q[6]]
+
     qbdy = copy(q)
     ML.user_bc_dirichlet!(q, nothing, 0.0, "wall", qbdy,
                           1.0, 0.0, qe, ML.TOTAL())

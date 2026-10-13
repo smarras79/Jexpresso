@@ -17,7 +17,14 @@ function user_primitives_gpu(u, qe, lpert)
 end
 
 function user_uout!(ip, ::TOTAL, uout, u, qe; kwargs...)
-    copyto!(uout, u)
+    # The writer's reusable `u` row has `nvar + 1` columns; the final column
+    # is workspace rather than a prognostic field. Copy only layer variables.
+    @inbounds for k in 1:_ML_NLAYERS
+        ih, ix, iy = _ml_hidx(k), _ml_xidx(k), _ml_yidx(k)
+        uout[ih] = u[ih]
+        uout[ix] = u[ix]
+        uout[iy] = u[iy]
+    end
 end
 
 function user_uout!(ip, ::PERT, uout, u, qe; kwargs...)

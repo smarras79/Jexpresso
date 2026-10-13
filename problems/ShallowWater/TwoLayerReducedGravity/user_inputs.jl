@@ -3,6 +3,7 @@ function user_inputs()
     year = 360day
     quick = get(ENV, "JEXPRESSO_MULTILAYER_QUICK", "0") == "1"
     quick_dt = parse(Float64, get(ENV, "JEXPRESSO_MULTILAYER_QUICK_DT", "20.0"))
+    quick_outformat = get(ENV, "JEXPRESSO_MULTILAYER_QUICK_OUTFORMAT", "hdf5")
 
     return Dict(
         :ode_solver => SSPRK54(),
@@ -38,7 +39,7 @@ function user_inputs()
         :gmsh_filename => "./problems/ShallowWater/ReducedGravity/DoubleGyre.msh",
         # Quick mode writes initial/final HDF5 states so the smoke run can be
         # checked quantitatively rather than merely observed to exit cleanly.
-        :outformat => quick ? "hdf5" : "vtk",
+        :outformat => quick ? quick_outformat : "vtk",
         :loverwrite_output => quick,
         :lwrite_initial => true,
         :output_dir => "./output",
