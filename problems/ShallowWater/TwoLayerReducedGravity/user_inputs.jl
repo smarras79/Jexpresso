@@ -14,10 +14,10 @@ function user_inputs()
         :ode_solver           => SSPRK54(),
         # The unsplit system resolves the fast external gravity wave.  This is
         # intentionally smaller than the paper's split 600/30 s timesteps.
-        :Δt                   => 20.0,
+        :Δt                   => 10.0,
         :tinit                => 0.0,
         :tend                 => 20year,
-        :diagnostics_at_times => (0:30day:20year),
+        :diagnostics_at_times => (0:1/24*day:20year),
         :case                 => "two_layer_double_gyre_jcp_5_3",
         :lsource              => true,
         :lgradient_source     => true,
@@ -42,7 +42,7 @@ function user_inputs()
         :μ                    => [0.0, 500.0, 500.0, 0.0, 500.0, 500.0],
         # Mild ERF modal filtering damps grid-scale oscillations, including
         # those seeded where the north and east free-slip constraints meet.
-        :lfilter              => true,
+        :lfilter              => false,
         :filter_type          => "erf",
         :mu_x                 => 0.05,
         :mu_y                 => 0.05,
