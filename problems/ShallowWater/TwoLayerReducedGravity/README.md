@@ -1,11 +1,12 @@
-# Two-layer reduced-gravity double gyre
+# Two-layer double gyre
 
 This case advances two active hydrostatic shallow-water layers without a
-barotropic/baroclinic time split.  It uses the 2000 km square basin, upper
-layer depth, beta plane and wind stress of the existing reduced-gravity
-double-gyre test.  The 3850 m lower layer and density ratio are chosen so the
-slow internal mode is close to the one-active-layer reduced-gravity limit
-`g' = 0.015 m/s^2`.
+barotropic/baroclinic time split. It implements the 20 km, free-slip,
+`A_H=500 m^2/s` configuration from Section 5.3 of Gahounzo et al. (2026),
+*Journal of Computational Physics* 545, 114496. The 2000 km square basin has
+1.5 km and 8.5 km layers with densities 1027.01037 and 1027.22136 kg/m3.
+The beta plane uses `f0=9.3e-4 s^-1` and `beta=2e-11 m^-1 s^-1`; surface wind
+stress has amplitude 0.1 N/m2 and linear bottom drag is `1e-7 s^-1`.
 
 The state is
 
@@ -14,9 +15,10 @@ The state is
 and the implementation is written as loops over layer blocks.  The only
 two-layer-specific data are `_ML_NLAYERS`, `_ML_RHO`, and the initialization.
 
-The default deck retains the six-year forcing period of the reduced-gravity
-experiment.  Because this unsplit model must resolve the fast external mode,
-it uses a much shorter timestep.  A ten-step end-to-end smoke run is available
+The default deck uses the paper's 20-year integration period. Because this
+unsplit model must resolve the fast external mode, it uses a 20 s timestep
+instead of the paper's split 600 s baroclinic and 30 s barotropic timesteps.
+A ten-step end-to-end smoke run is available
 with the command below. It writes initial and final HDF5 states for numerical
 validation:
 

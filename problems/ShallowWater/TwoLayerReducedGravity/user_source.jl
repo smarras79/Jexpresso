@@ -1,9 +1,9 @@
 # Local and gradient-dependent sources for the unsplit multilayer system.
 
-const _ML_F0 = 8.37e-5
-const _ML_BETA = 1.8e-11
-const _ML_TAU0 = 0.03
-const _ML_BOTTOM_DRAG = 1.0e-8
+const _ML_F0 = 9.3e-4
+const _ML_BETA = 2.0e-11
+const _ML_TAU0 = 0.1
+const _ML_BOTTOM_DRAG = 1.0e-7
 const _ML_DRY_RATE = 0.25 / 1200
 
 @inline function _ml_coriolis(y, ymin, ymax)

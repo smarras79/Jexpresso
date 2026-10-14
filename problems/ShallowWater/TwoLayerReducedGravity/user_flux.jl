@@ -7,8 +7,8 @@
 # makes this case compatible with Jexpresso's shallow-water infrastructure.
 
 const _ML_NLAYERS = 2
-const _ML_G = 9.81
-const _ML_RHO = (998.4709480122324, 1000.0)
+const _ML_G = 10.0
+const _ML_RHO = (1027.01037, 1027.22136)
 const _ML_H_WET = 1.0e-3
 
 @inline _ml_hidx(k) = 3k - 2

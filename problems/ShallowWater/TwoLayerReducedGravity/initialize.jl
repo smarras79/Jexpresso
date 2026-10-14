@@ -3,10 +3,9 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
     q = define_q(SD, mesh.nelem, mesh.npoin, mesh.ngl, qvars, TFloat,
                  inputs[:backend]; neqs=length(qvars), qoutvars=copy(qvars))
 
-    # The 150 m active upper layer is the Choi et al. reduced-gravity
-    # double-gyre setup.  A 3850 m lower layer makes the internal mode close
-    # to its deep, motionless-layer limit while retaining both layer momenta.
-    hrest = (150.0, 3850.0)
+    # Gahounzo et al. (2026), Section 5.3: a 10 km flat-bottom basin with a
+    # 1.5 km upper layer and an 8.5 km lower layer.
+    hrest = (1500.0, 8500.0)
     if inputs[:backend] == CPU()
         for ip in 1:mesh.npoin
             for k in 1:_ML_NLAYERS

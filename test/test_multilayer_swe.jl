@@ -50,7 +50,7 @@ const MLL = MultilayerLimiterTest
 end
 
 @testset "two-layer state, flux and local forcing" begin
-    qe = [150.0, 0.0, 0.0, 3850.0, 0.0, 0.0]
+    qe = [1500.0, 0.0, 0.0, 8500.0, 0.0, 0.0]
     q = copy(qe)
     F = fill(NaN, 6)
     G = fill(NaN, 6)
@@ -111,8 +111,8 @@ end
     conn[1,2,2] = 4
 
     qe = zeros(4, 6)
-    qe[:,1] .= 150.0
-    qe[:,4] .= 3850.0
+    qe[:,1] .= 1500.0
+    qe[:,4] .= 8500.0
     q = copy(qe)
     for j in 1:ngl, i in 1:ngl
         ip = conn[1,i,j]
@@ -167,18 +167,24 @@ end
     @test all(iszero, S)
 end
 
-@testset "reduced-gravity configuration" begin
-    h1, h2 = 150.0, 3850.0
+@testset "JCP two-layer double-gyre configuration" begin
+    h1, h2 = 1500.0, 8500.0
     r = ML._ML_RHO[1]/ML._ML_RHO[2]
     gprime = ML._ML_G*(1-r)
-    @test gprime ≈ 0.015 atol=1e-14
+    @test ML._ML_RHO == (1027.01037, 1027.22136)
+    @test h1 + h2 == 10_000.0
+    @test ML._ML_F0 == 9.3e-4
+    @test ML._ML_BETA == 2.0e-11
+    @test ML._ML_TAU0 == 0.1
+    @test ML._ML_BOTTOM_DRAG == 1.0e-7
+    @test gprime ≈ 0.002053987662406 atol=1e-14
 
     discriminant = (h1+h2)^2 - 4*(1-r)*h1*h2
     c2_external = 0.5ML._ML_G*((h1+h2) + sqrt(discriminant))
     c2_internal = 0.5ML._ML_G*((h1+h2) - sqrt(discriminant))
-    c_reduced = sqrt(gprime*h1)
+    c_reduced = sqrt(gprime*h1*h2/(h1+h2))
     @test c2_external > c2_internal > 0.0
-    @test abs(sqrt(c2_internal) - c_reduced)/c_reduced < 0.025
+    @test abs(sqrt(c2_internal) - c_reduced)/c_reduced < 1.0e-4
 
     # Eigenvalues of the implemented linearized flux + coupling operator are
     # the analytical external/internal wave speeds.

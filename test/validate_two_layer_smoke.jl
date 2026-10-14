@@ -13,7 +13,7 @@ const OUT = isempty(ARGS) ?
 
 readfield(i, name="q") = h5read(joinpath(OUT, "var_$(i)_0.h5"), name)
 
-@testset "two-layer end-to-end reduced-gravity smoke output" begin
+@testset "two-layer end-to-end double-gyre smoke output" begin
     @test isdir(OUT)
     @test h5read(joinpath(OUT, "t.h5"), "time") ≈ 200.0
 
@@ -25,17 +25,16 @@ readfield(i, name="q") = h5read(joinpath(OUT, "var_$(i)_0.h5"), name)
 
     # Both continuity equations remain conservative to the accuracy visible
     # in an unweighted nodal mean on this symmetric structured grid.
-    @test abs(mean(fields[1] - refs[1])) < 2e-9
-    @test abs(mean(fields[4] - refs[4])) < 1e-9
+    @test abs(mean(fields[1] - refs[1])) < 1e-8
+    @test abs(mean(fields[4] - refs[4])) < 1e-8
 
-    # At 200 s the solution is still in the forcing-dominated linear regime.
-    # The upper-layer zonal momentum extrema should therefore be the imposed
-    # cosine wind acceleration tau/rho_1 integrated over 200 s. This checks
-    # that forcing reached the correct layer through the real RHS/time loop.
-    rho1 = 998.4709480122324
-    expected_peak = 0.03/rho1*200.0
-    @test maximum(fields[2]) ≈ expected_peak rtol=1e-3
-    @test -minimum(fields[2]) ≈ expected_peak rtol=1e-3
+    # At 200 s the upper-layer zonal momentum remains close to the imposed
+    # cosine wind acceleration tau/rho_1 integrated over time. A one-percent
+    # allowance includes the already-active Coriolis and pressure coupling.
+    rho1 = 1027.01037
+    expected_peak = 0.1/rho1*200.0
+    @test maximum(fields[2]) ≈ expected_peak rtol=1e-2
+    @test -minimum(fields[2]) ≈ expected_peak rtol=1e-2
 
     # The lower layer is dynamically active: pressure coupling must move it,
     # while surface wind is not applied to it directly.
