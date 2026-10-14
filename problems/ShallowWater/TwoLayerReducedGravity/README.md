@@ -7,6 +7,8 @@ barotropic/baroclinic time split. It implements the 20 km, free-slip,
 1.5 km and 8.5 km layers with densities 1027.01037 and 1027.22136 kg/m3.
 The beta plane uses `f0=9.3e-4 s^-1` and `beta=2e-11 m^-1 s^-1`; surface wind
 stress has amplitude 0.1 N/m2 and linear bottom drag is `1e-7 s^-1`.
+An ERF modal filter with strength 0.05 in both horizontal directions is used
+to suppress grid-scale oscillations near the wall intersections.
 
 The state is
 

@@ -40,7 +40,12 @@ function user_inputs()
         :lvisc                => true,
         :visc_model           => AV(),
         :μ                    => [0.0, 500.0, 500.0, 0.0, 500.0, 500.0],
-        :lfilter              => false,
+        # Mild ERF modal filtering damps grid-scale oscillations, including
+        # those seeded where the north and east free-slip constraints meet.
+        :lfilter              => true,
+        :filter_type          => "erf",
+        :mu_x                 => 0.05,
+        :mu_y                 => 0.05,
         :swe_layer_depth_indices => (1, 4),
         # Both layers start far from dry, so clipping is deliberately disabled
         # for this smooth validation. The limiter now understands both blocks
