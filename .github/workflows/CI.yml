@@ -55,6 +55,8 @@ jobs:
         run: julia test/test_pod_benchmark.jl
       - name: Unit-test the multilayer shallow-water operator
         run: julia --startup-file=no test/test_multilayer_swe.jl
+      - name: Unit-test the two-layer baroclinic-wave setup
+        run: julia --startup-file=no test/test_two_layer_baroclinic_wave.jl
 
   test:
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }}
