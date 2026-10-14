@@ -18,22 +18,11 @@ two-layer-specific data are `_ML_NLAYERS`, `_ML_RHO`, and the initialization.
 The default deck uses the paper's 20-year integration period. Because this
 unsplit model must resolve the fast external mode, it uses a 20 s timestep
 instead of the paper's split 600 s baroclinic and 30 s barotropic timesteps.
-A ten-step end-to-end smoke run is available
-with the command below. It writes initial and final HDF5 states for numerical
-validation:
 
-    JEXPRESSO_MULTILAYER_QUICK=1 julia --project=. -e \
+Run the case with:
+
+    julia --project=. -e \
       'using Jexpresso; Jexpresso.run_case("ShallowWater", "TwoLayerReducedGravity")'
-
-Then validate the HDF5 result with:
-
-    julia --project=. test/validate_two_layer_smoke.jl
-
-For a timestep-refinement check, set `JEXPRESSO_MULTILAYER_QUICK_DT` while
-quick mode is active; the final time remains 200 s.
-
-To exercise the VTK path in the same short run, also set
-`JEXPRESSO_MULTILAYER_QUICK_OUTFORMAT=vtk`.
 
 The element-gradient pressure coupling is currently supported on CPU only.
 

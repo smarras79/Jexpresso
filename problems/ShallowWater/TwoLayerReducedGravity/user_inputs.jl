@@ -1,9 +1,6 @@
 function user_inputs()
     day = 86400.0
     year = 360day
-    quick = get(ENV, "JEXPRESSO_MULTILAYER_QUICK", "0") == "1"
-    quick_dt = parse(Float64, get(ENV, "JEXPRESSO_MULTILAYER_QUICK_DT", "20.0"))
-    quick_outformat = get(ENV, "JEXPRESSO_MULTILAYER_QUICK_OUTFORMAT", "hdf5")
 
     inputs = Dict(
         #---------------------------------------------------------------------------
@@ -17,10 +14,10 @@ function user_inputs()
         :ode_solver           => SSPRK54(),
         # The unsplit system resolves the fast external gravity wave.  This is
         # intentionally smaller than the paper's split 600/30 s timesteps.
-        :Δt                   => quick ? quick_dt : 20.0,
+        :Δt                   => 20.0,
         :tinit                => 0.0,
-        :tend                 => quick ? 200.0 : 20year,
-        :diagnostics_at_times => quick ? (0.0, 200.0) : (0:30day:20year),
+        :tend                 => 20year,
+        :diagnostics_at_times => (0:30day:20year),
         :case                 => "two_layer_double_gyre_jcp_5_3",
         :lsource              => true,
         :lgradient_source     => true,
@@ -57,10 +54,8 @@ function user_inputs()
         #---------------------------------------------------------------------------
         :lread_gmsh           => true,
         :gmsh_filename        => "./problems/ShallowWater/ReducedGravity/DoubleGyre.msh",
-        # Quick mode writes initial/final HDF5 states so the smoke run can be
-        # checked quantitatively rather than merely observed to exit cleanly.
-        :outformat            => quick ? quick_outformat : "vtk",
-        :loverwrite_output    => quick,
+        :outformat            => "vtk",
+        :loverwrite_output    => false,
         :lwrite_initial       => true,
         :output_dir           => "./output",
         :loutput_pert         => true,
