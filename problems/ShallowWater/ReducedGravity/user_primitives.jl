@@ -7,13 +7,13 @@
 # rest the depth itself is cone-shaped (∇²H ≠ 0 over the island), so
 # diffusing the full H would pump mass in/out of the wet/dry ring and
 # break the discrete equilibrium that user_flux.jl/user_source.jl
-# preserve. The momentum components are diffused in conservation form;
-# their reference state is zero, so no subtraction is needed.
+# preserve. Momentum primitives are velocities. With CPU AV and
+# :swe_velocity_viscosity => true, the assembly forms Hν∇u and Hν∇v.
 #
 function user_primitives!(u, qe, uprimitive, ::TOTAL)
     uprimitive[1] = u[1] - qe[1]   # H - He (free-surface perturbation)
-    uprimitive[2] = u[2]           # Hu
-    uprimitive[3] = u[3]           # Hv
+    uprimitive[2] = _swe_uvel(max(u[1], 0.0), u[2]) # u
+    uprimitive[3] = _swe_uvel(max(u[1], 0.0), u[3]) # v
 end
 
 function user_primitives!(u, qe, uprimitive, ::PERT)

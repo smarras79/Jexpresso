@@ -2865,10 +2865,36 @@ function _expansion_visc!(rhs_diffξ_el, rhs_diffη_el,
                           iel, ieq,
                           QT::Inexact, VT::AV, SD::NSD_2D, ::ContGal; Δ=1.0)
 
+    # Select a specialized kernel once per element/equation. Neither the
+    # depth-weighting choice nor the energy-work choice is tested at nodes.
+    weighted = get(inputs, :swe_velocity_viscosity, false) && ieq in (2, 3)
+    work = Val((ieq == 4) && (inputs[:energy_equation] != "theta") &&
+               !get(inputs, :dsgs_conserved, false))
+    if weighted
+        _expansion_visc_av_2d!(rhs_diffξ_el, rhs_diffη_el, uprimitiveieq, visc_coeffieq, ω,
+            uaux, ngl, dψ, Je, dξdx, dξdy, dηdx, dηdy, connijk, iel, ieq, Val(true), work)
+    else
+        _expansion_visc_av_2d!(rhs_diffξ_el, rhs_diffη_el, uprimitiveieq, visc_coeffieq, ω,
+            uaux, ngl, dψ, Je, dξdx, dξdy, dηdx, dηdy, connijk, iel, ieq, Val(false), work)
+    end
+    return nothing
+end
+
+@inline _av_viscous_coefficient(::Val{false}, ν, uaux, connijk, iel, k, l) = ν
+@inline function _av_viscous_coefficient(::Val{true}, ν, uaux, connijk, iel, k, l)
+    ip = connijk[iel, k, l]
+    return ν * max(uaux[ip, 1], zero(eltype(uaux)))
+end
+
+function _expansion_visc_av_2d!(rhs_diffξ_el, rhs_diffη_el,
+                               uprimitiveieq, visc_coeffieq, ω,
+                               uaux, ngl, dψ, Je,
+                               dξdx, dξdy, dηdx, dηdy,
+                               connijk, iel, ieq,
+                               weighting::Val{WEIGHTED}, ::Val{WORK}) where {WEIGHTED, WORK}
     # Total-energy form: the energy slot also needs the viscous-work term
     # ∂(τ_ij u_j)/∂x_i so momentum dissipation is returned to the energy
     # budget. ρθ has no such term, so the augmentation is gated off for it.
-    add_tau_u = (ieq == 4) && (inputs[:energy_equation] != "theta") && !get(inputs, :dsgs_conserved, false)
 
     for l = 1:ngl
         ωl = ω[l]
@@ -2889,16 +2915,18 @@ function _expansion_visc!(rhs_diffξ_el, rhs_diffη_el,
                 dηdx_kl = dηdx[iel,k,l]
                 dηdy_kl = dηdy[iel,k,l]
 
+                coeff = _av_viscous_coefficient(weighting, visc_coeffieq[ieq],
+                                                uaux, connijk, iel, k, l)
                 auxi = dqdξ*dξdx_kl + dqdη*dηdx_kl
-                dqdx = visc_coeffieq[ieq]*auxi
+                dqdx = coeff*auxi
 
                 auxi = dqdξ*dξdy_kl + dqdη*dηdy_kl
-                dqdy = visc_coeffieq[ieq]*auxi
+                dqdy = coeff*auxi
 
                 flux_x = dqdx
                 flux_y = dqdy
 
-                if add_tau_u
+                if WORK
                     dudξ = 0.0; dudη = 0.0
                     dvdξ = 0.0; dvdη = 0.0
                     @turbo for ii = 1:ngl

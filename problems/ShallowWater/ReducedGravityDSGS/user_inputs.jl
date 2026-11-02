@@ -18,7 +18,7 @@ function user_inputs()
         :Δt                   => 600.0,
         :tinit                => 0.0,
         :tend                 => 6.0 * year,
-        :diagnostics_at_times => (0:30*day:6.0*year),
+        :diagnostics_at_times => (0:1/24*day:6.0*year),
         :lmin_h_diagnostic    => true,
         :min_h_diagnostic_interval => 1,
         :case                 => "double_gyre_reduced_gravity_dsgs",
@@ -80,7 +80,8 @@ function user_inputs()
         :output_dir           => "./output",
         :loutput_pert         => true,
         :lrestart_vtk         => true,
-        :restart_vtk_input_dir => "./output/ShallowWater/ReducedGravityDSGS/output-08Oct2026-123236",
+        :restart_vtk_input_dir => "./output/ShallowWater/ReducedGravity/output-12Oct2026-145827/",
+        :restart_vtk_iout => 35506,
         #---------------------------------------------------------------------------
     )
 
