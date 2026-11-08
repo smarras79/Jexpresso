@@ -158,3 +158,32 @@ behaviour-neutral).  Remaining work, in order:
   2. `PhysicalConst`/`MicrophysicalConst` -> TFloat in the device kernels (rhs_device
      :693/:983/:986) -- this is also the most likely remaining source of the 55x
   3. find the generic fallbacks: any Float32 CuArray op that does not hit a CUDA method
+
+## Fourth round: precision-dependent micro tolerance (kept) -- does NOT fix the NaN
+
+`rhs_device.jl` saturation adjustment: `while abs(dT) > 0.0001 && niter < 50` is a
+Float64-sized convergence tolerance.  `fff` is O(100), so Float32 round-off perturbs
+`dT` by ~1e-5 K through `dfff` -> 1e-4 K sits on the Float32 noise floor.  Replaced by
+
+    const MICRO_DT_TOL = TFloat === Float32 ? 1.0e-3 : 1.0e-4
+
+(Float64 keeps exactly the old value, so FP64 is bit-identical.)  This is a correct
+precision fix in its own right, but it does NOT stop the t=8 crash.
+
+### Measured with the kprobe (JEXPR_KPROBE=1)
+FP64: 22.9 Krylov iterations/solve.  FP32: 40, 45, 47 ... `converged=true`,
+rel = 8.9e-5 < rtol 1e-4.  So the solve is healthy, just ~2x the iteration count --
+which accounts for at most ~1.5x of the 55x slowdown, and cannot be the NaN source.
+
+### Where this leaves us
+FP32: compiles, initialises, steps at 58 s/step (FP64: 1.065), NaNs at t=8 s in the
+explicit RHS (BAD RHS probe) at z = 17.7..25 km.  Ruled out: the Schur solve and
+recovery (probe), the element kernels (converted to Float32, no change in either speed
+or the crash), the micro convergence tolerance (this round), the SGS fRi clamp.
+
+The 55x slowdown and the NaN very likely share a cause: something in the RHS chain is
+taking a generic/slow Julia path for Float32 (the same class as the `mul!` dispatch
+failure) and computing something invalid there.  The next step is to time the RHS
+stages (the `@timeit_debug` table via JEXPRESSO_ALLOC_SUMMARY=1, which lists
+rhs_front_gpu / viscous_rhs_el / DSS_global_RHS / inviscid_rhs_el) in FP32 and compare
+against FP64 -- a stage that is 50x slower is the one to read line by line.

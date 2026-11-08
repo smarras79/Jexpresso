@@ -689,6 +689,15 @@ function _jk_bc_dir!(n, Q, ips, ptr, nrm)
 end
 
 # saturation_adjustment_sam_microphysics! + compute_Pm! + compute_dqpdt_sam_micro! at one point (TOTAL, 3D)
+# JEXPRESSO_PREC: the saturation-adjustment Newton loop converges on |dT| < tol (Kelvin).
+# `fff` is O(lstarn*(qt-qsat) + lstarp*qp) ~ O(100), so Float32 round-off (~1.2e-7 relative)
+# already perturbs dT by ~1e-5 K through dfff.  A 1e-4 K tolerance therefore sits ON the
+# Float32 noise floor: the loop never exits except through the 50-step cap, and the linear
+# extrapolation that follows (qsat += dT*dqsat) then pushes qsat negative, which makes
+# qnv = qt - qsat explode and blows the enthalpy flux up by that factor in one stage.
+# Float64 keeps exactly the tolerance it has always had.
+const MICRO_DT_TOL = TFloat === Float32 ? 1.0e-3 : 1.0e-4
+
 function _jk_micro!(ip, Q, qe, z, Tabs, qn, qc, qi, qr, qs, qg, Pr, Ps, Pg, Smic, qsatt,
                     MC::MicrophysicalConst{Float64}, PC::PhysicalConst{Float64})
     @inbounds begin
@@ -743,7 +752,7 @@ function _jk_micro!(ip, Q, qe, z, Tabs, qn, qc, qi, qr, qs, qg, Pr, Ps, Pg, Smic
             niter = 0
             dT = 100.0
             dqsat = 0.0
-            while abs(dT) > 0.0001 && niter < 50
+            while abs(dT) > MICRO_DT_TOL && niter < 50
                 if T1 >= T0n
                     lstarn = fac_cond; dlstarn = 0.0
                     qsat = max(qsatw(T1, P / 100), 0.0)
