@@ -62,3 +62,56 @@ debug cycle.
 
 FP64 regression with the genericised code: PASS.  step 200 = 1.065 s/step vs 1.047
 before the change (same run, matched step), i.e. no regression on the default path.
+
+## Second round: JEXPRESSO_PREC works far enough to RUN, but FP32 NaNs at t=8 s
+
+### What was broken (all fixed, all real)
+* `ark.jl:1376` `z() = CUDA.zeros(Float64, n)` -- the whole ARK device state (u, uprev, tmp,
+  k, U, fsalfirst, fE, fI = 12 buffers) was Float64 while everything else was Float32.
+* `rhs_device.jl` **13 x** `JACC.zeros(_jb(), Float64, ...)` -- the RHS device scratch. These
+  were the actual cause of the "Scalar indexing is disallowed" failures: the element terms
+  E stayed Float64, so `mul!(Rs[k]::Float32, D.Bout::Float32, vec(relTs[k])::Float64)` found
+  no cuSPARSE method and fell back to `LinearAlgebra._generic_matvecmul!`, which scalar-indexes
+  the sparse matrix.  The stack trace names it exactly:
+  `_generic_matvecmul!(C::CuArray{Float32,1}, 'N', A::CuSparseMatrixCSR{Float32,Int32}, B::CuArray{Float64,1})`.
+  Lesson: grep for `JACC.zeros(...Float64` and `CUDA.zeros(Float64`, not just `zeros(Float64`.
+* `qn_profile.jl` box test: `1e-8*(zhi-zlo)` = 4 um on a 400 m element; FP32 round-off at
+  z~25 km is ~3 mm.  Now `max(old, 64*eps(eltype(z))*max(|z|))` (identical for Float64).
+
+### Where FP32 now dies
+* Runs, initialises, steps: 3 steps then `CRASH GUARD: non-finite state at t=8.0`.
+* Probe `JEXPR_FPROBE=1` at the Schur solve entry shows the vector ENTERING the solve is
+  finite for 91 solves, then `d_src finite=false max=NaN`. So **the NaN is made upstream,
+  in the explicit RHS**, not in the Schur solve.
+* Immediately before: `max|d_src|` 3.505e5 -> **4.47e8 (x1276 in one stage)** -> NaN.
+* Bad nodes are at z = 17.7..25 km (dry, rho*qt ~3e-8, sponge/upper layer).
+* Component census over 2400 bad nodes: 69% have ONLY rho*u, rho*v non-finite; 17% add rho*w;
+  rho*hl is finite in every non-all-NaN node. So the poison is in the momentum rows.
+* x1276 = sqrt(1.6e6) points at `sgs_stability_function(Ri,Pr_t) = sqrt(1 - Ri/Pr_t)`, which
+  is UNBOUNDED on the unstable branch, combined with a Float64-shaped strain floor
+  (`Ri = Sij2 > 1e-12 ? N2/Sij2 : 0.0` in rhs_device.jl:422). Clamping fRi at 4
+  (`SGS_FRI_MAX2 = 16`) was applied but did **not** fix the crash, so that is at best a
+  contributing factor.
+
+### FP32 is currently 55x SLOWER, not faster (57 s/step vs 1.05)
+Several kernels still execute in double even in "FP32" mode:
+* `CuStaticSharedArray(Float64, ...)` x11 in `_kgrad!`, `_kdiv!`, `_kfimp!` -- the element
+  sweeps.  NB: changing these to TFloat breaks compilation
+  (`InvalidIRError ... unsupported dynamic function invocation (call to setindex!)`) because
+  the accumulators are still Float64; both sides must change together.
+* `MicrophysicalConst{Float64}()` / `PhysicalConst{Float64}()` in the micro / physics kernels
+  -- this is why the Newton loop still behaves as Float64.
+So the "FP32" run so far is a hybrid; real speed needs those converted as a set.
+
+### Hardening added
+* `schur_dev.jl`: if the GMRES returns a non-finite residual, skip the recovery instead of
+  rebuilding the five fields from X = 0.
+* `SGS.jl`: fRi capped (see above).
+
+### Next steps, in order
+1. Keep the per-field probe (print each of op.vars separately, not just `all(isfinite)`) to
+   name the first equation that goes bad -- predicts rho*hl or rho*u.
+2. Convert `MicrophysicalConst`/`PhysicalConst` and the shared arrays to TFloat **together**
+   with the accumulators in the same kernel, one kernel at a time, compiling between.
+3. Only then re-measure; the 55x slowdown is a hybrid-mode artefact and says nothing about
+   the achievable FP32 speed.

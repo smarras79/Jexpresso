@@ -595,8 +595,18 @@ function _schur_gpu_fill_coeffs!(β, ibt, vx, vy, vz, den, op, lqt, λ2g)
         vy[ip] = op.wally[ip] ? 0.0 : Gy / tpe
         vz[ip] = op.wall[ip]  ? 0.0 : Gz / tpe
         den[ip] = 1.0 + λ2g * vz[ip]
-        abs(den[ip]) < 1.0e-10 &&
-            error("Schur (gpu): the pointwise momentum matrix is singular at node ", ip, " (den = ", den[ip], ")")
+        # JEXPRESSO_PREC=32: these are stored into TFloat arrays and then DIVIDED BY, so a
+        # Float64-finite value can overflow to Inf (1/(beta*tpe) with beta*tpe -> 0) and an
+        # Inf then passes `abs(den) < 1e-10` before being used as a divisor.  A NaN also
+        # passes it.  Refuse both, and say where.
+        if !(isfinite(ibt[ip]) && isfinite(vx[ip]) && isfinite(vy[ip]) && isfinite(vz[ip]) &&
+             isfinite(den[ip]) && abs(den[ip]) > 64 * eps(TFloat))
+            error("Schur (gpu): coefficient overflow/singularity at node ", ip,
+                  " TFloat=", TFloat, " tpe=", tpe, " beta=", op.beta[ip],
+                  " Gx=", Gx, " Gy=", Gy, " Gz=", Gz,
+                  " -> ibt=", ibt[ip], " vx=", vx[ip], " vy=", vy[ip], " vz=", vz[ip],
+                  " den=", den[ip])
+        end
     end
     return nothing
 end
@@ -755,6 +765,11 @@ end
 # the output of the 3-component gradient sweep, one exchange
 function _gpu_assemble_n!(Rs::Tuple, relTs::Tuple, D::SchurGPUData)
     n = length(Rs)
+    if get(ENV, "JEXPR_TPRINT", "0") == "1"
+        println(" [tprint] Bout=", typeof(D.Bout), " Bout_g=", typeof(D.Bout_g),
+                " Rs1=", typeof(Rs[1]), " vec(relTs1)=", typeof(vec(relTs[1])),
+                " ncx=", D.ncx === nothing ? "nothing" : string(typeof(D.ncx.hb[1])))
+    end
     if D.ncx !== nothing
         t0 = _gtic()
         for k = 1:n

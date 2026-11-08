@@ -23,8 +23,24 @@
 # the 3x cap throughout a convective mixed layer, i.e. exactly where a CBL
 # LES is most sensitive to spurious dissipation.
 #
+# :sgs_n2_virtual (default true): the clear-air N² includes the water-vapour (virtual temperature)
+# buoyancy, g 0.608 dqv/dz / (1 + 0.608 qv), as SAM's subgrid buoyancy term does. Without it a moist
+# surface layer that is unstable in θv but neutral in θ gets no buoyant SGS mixing (GIGALES spin-up:
+# surface evaporation piled up in the lowest ~100 m for the first hour). Set in params_setup.jl.
+const SGS_N2_VIRTUAL = Ref(true)
+# Saturated N²: Durran & Klemp's -g/(1+qw) dqw/dz with qw = qs + qn = qt (true, 10-27) or the old
+# -g/(1+qn) dqn/dz, which drops dqs/dz (:sgs_n2_dqw / DBG_N2DQW)
+const SGS_N2_DQW = Ref(true)
+
+# JEXPRESSO_PREC=32: the unstable branch is UNBOUNDED below in Ri --
+#   fRi = sqrt(1 - Ri/Pr_t) -> sqrt(|Ri|) as Ri -> -Inf.
+# The caller only guards the strain floor with a Float64-sized 1e-12, and in a calm
+# sponge layer Float32 round-off lifts Sij2 above that floor, so Ri = N2/Sij2 can reach
+# -1.6e6 and fRi ~ 1276 -- an amplification of the viscous flux by that factor in ONE
+# stage (measured: |d_src| 3.5e5 -> 4.5e8 -> NaN in the FP32 run).  Cap fRi at 4.
+const SGS_FRI_MAX2 = 16.0
 @inline function sgs_stability_function(Ri, Pr_t)
-    return sqrt(max(0.0, 1.0 - Ri/Pr_t))
+    return sqrt(clamp(1.0 - Ri/Pr_t, zero(Ri), oftype(Ri, SGS_FRI_MAX2)))
 end
 
 #
@@ -2435,6 +2451,7 @@ function compute_sgs_cache!(sgs::SGS_SMAG,
         dθdξ = 0.0; dθdη = 0.0; dθdζ = 0.0
         dTdξ = 0.0; dTdη = 0.0; dTdζ = 0.0
         dqndξ = 0.0; dqndη = 0.0; dqndζ = 0.0
+        dqtdξ = 0.0; dqtdη = 0.0; dqtdζ = 0.0
 
         for ii = 1:ngl
             dudξ  += dψ[ii,k] * uprimitive[ii,l,m,2]
@@ -2468,6 +2485,9 @@ function compute_sgs_cache!(sgs::SGS_SMAG,
                 dqndξ += dψ[ii,k] * mp.qn[ip_ii]
                 dqndη += dψ[ii,l] * mp.qn[ip_il]
                 dqndζ += dψ[ii,m] * mp.qn[ip_im]
+                dqtdξ += dψ[ii,k] * uprimitive[ii,l,m,6]
+                dqtdη += dψ[ii,l] * uprimitive[k,ii,m,6]
+                dqtdζ += dψ[ii,m] * uprimitive[k,l,ii,6]
             end
         end
 
@@ -2508,7 +2528,7 @@ function compute_sgs_cache!(sgs::SGS_SMAG,
                 N2_val = abs(θ_ref) > SGS_THETA_FLOOR ? (g / θ_ref) * dθdz : 0.0
             else
                 T_ref = mp.Tabs[ip]
-                p_ref = uaux[ip, end]
+                p_ref = uaux[ip, end] / 100.0   # saturation.jl takes hPa (Pa made qs, dqs/dT 100x too small)
                 dTdz  = dTdξ*dξdz_klm + dTdη*dηdz_klm + dTdζ*dζdz_klm
                 dqndz = dqndξ*dξdz_klm + dqndη*dηdz_klm + dqndζ*dζdz_klm
 
@@ -2520,18 +2540,31 @@ function compute_sgs_cache!(sgs::SGS_SMAG,
                 qs_i  = qsati(T_ref, p_ref)
                 qs_bl = β * qs_w + (1.0 - β) * qs_i  # eq. (20)
 
-                if mp.qn[ip] > qs_bl  # eq. (22): saturated
+                if mp.qn[ip] > 0.0  # saturated = condensate present (was qn > qs, eq. 22 misread)
                     dqsdT = β * dtqsatw(T_ref, p_ref) + (1.0 - β) * dtqsati(T_ref, p_ref)
                     Γ_m_w = (g/cp) * (1.0 + Lc*qs_w/(Rair*T_ref)) /
                                      (1.0 + Lc^2*qs_w/(cp*Rvap*T_ref^2))
                     Γ_m_i = (g/cp) * (1.0 + Ls*qs_i/(Rair*T_ref)) /
                                      (1.0 + Ls^2*qs_i/(cp*Rvap*T_ref^2))
                     Γ_m   = β * Γ_m_w + (1.0 - β) * Γ_m_i
-                    N2_val = (g/T_ref) * (dTdz + Γ_m) *
-                             (1.0 + T_ref/(ε_ratio + qs_bl) * dqsdT) -
-                             g/(1.0 + mp.qn[ip]) * dqndz
+                    if SGS_N2_DQW[]
+                        # Durran & Klemp (1982): -g/(1+qw) dqw/dz, qw = qs + qn = qt at a saturated point
+                        dqwdz  = dqtdξ*dξdz_klm + dqtdη*dηdz_klm + dqtdζ*dζdz_klm
+                        N2_val = (g/T_ref) * (dTdz + Γ_m) *
+                                 (1.0 + T_ref/(ε_ratio + qs_bl) * dqsdT) -
+                                 g/(1.0 + uprimitive[k,l,m,6]) * dqwdz
+                    else
+                        N2_val = (g/T_ref) * (dTdz + Γ_m) *
+                                 (1.0 + T_ref/(ε_ratio + qs_bl) * dqsdT) -
+                                 g/(1.0 + mp.qn[ip]) * dqndz
+                    end
                 else  # subsaturated: dry N² using T
                     N2_val = (g/T_ref) * (dTdz + g/cp)
+                    if SGS_N2_VIRTUAL[]
+                        # + water-vapour buoyancy: N² = (g/θv) dθv/dz (SAM buoy_sgs, epsv T dqv/dz)
+                        dqvdz  = (dqtdξ*dξdz_klm + dqtdη*dηdz_klm + dqtdζ*dζdz_klm) - dqndz
+                        N2_val += g * 0.608 * dqvdz / (1.0 + 0.608 * (uprimitive[k,l,m,6] - mp.qn[ip]))
+                    end
                 end
             end
         end
@@ -2663,7 +2696,7 @@ function compute_sgs_cache!(sgs::SGS_VREM,
                 N2_val = abs(θ_ref) > SGS_THETA_FLOOR ? (g / θ_ref) * dθdz : 0.0
             else
                 T_ref = mp.Tabs[ip]
-                p_ref = uaux[ip, end]
+                p_ref = uaux[ip, end] / 100.0   # saturation.jl takes hPa (Pa made qs, dqs/dT 100x too small)
                 dTdz  = dTdξ*dξdz_klm + dTdη*dηdz_klm + dTdζ*dζdz_klm
                 dqndz = dqndξ*dξdz_klm + dqndη*dηdz_klm + dqndζ*dζdz_klm
 
@@ -2673,7 +2706,7 @@ function compute_sgs_cache!(sgs::SGS_VREM,
                 qs_i  = qsati(T_ref, p_ref)
                 qs_bl = β * qs_w + (1.0 - β) * qs_i
 
-                if mp.qn[ip] > qs_bl
+                if mp.qn[ip] > 0.0  # saturated = condensate present (was qn > qs)
                     dqsdT = β * dtqsatw(T_ref, p_ref) + (1.0 - β) * dtqsati(T_ref, p_ref)
                     Γ_m_w = (g/cp) * (1.0 + Lc*qs_w/(Rair*T_ref)) /
                                      (1.0 + Lc^2*qs_w/(cp*Rvap*T_ref^2))
@@ -2827,7 +2860,7 @@ function compute_sgs_cache!(sgs::SGS_SMAG,
                 N2_val = abs(θ_ref) > SGS_THETA_FLOOR ? (g / θ_ref) * dθdy : 0.0
             else
                 T_ref = mp.Tabs[ip]
-                p_ref = uaux[ip, end]
+                p_ref = uaux[ip, end] / 100.0   # saturation.jl takes hPa (Pa made qs, dqs/dT 100x too small)
                 dTdy  = dTdξ*dξdy_kl + dTdη*dηdy_kl
                 dqndy = dqndξ*dξdy_kl + dqndη*dηdy_kl
 
@@ -2838,7 +2871,7 @@ function compute_sgs_cache!(sgs::SGS_SMAG,
                 qs_i  = qsati(T_ref, p_ref)
                 qs_bl = β * qs_w + (1.0 - β) * qs_i
 
-                if mp.qn[ip] > qs_bl
+                if mp.qn[ip] > 0.0  # saturated = condensate present (was qn > qs)
                     dqsdT = β * dtqsatw(T_ref, p_ref) + (1.0 - β) * dtqsati(T_ref, p_ref)
                     Γ_m_w = (g/cp) * (1.0 + Lc*qs_w/(Rair*T_ref)) /
                                      (1.0 + Lc^2*qs_w/(cp*Rvap*T_ref^2))
@@ -2954,7 +2987,7 @@ function compute_sgs_cache!(sgs::SGS_VREM,
                 N2_val = abs(θ_ref) > SGS_THETA_FLOOR ? (g / θ_ref) * dθdy : 0.0
             else
                 T_ref = mp.Tabs[ip]
-                p_ref = uaux[ip, end]
+                p_ref = uaux[ip, end] / 100.0   # saturation.jl takes hPa (Pa made qs, dqs/dT 100x too small)
                 dTdy  = dTdξ*dξdy_kl + dTdη*dηdy_kl
                 dqndy = dqndξ*dξdy_kl + dqndη*dηdy_kl
 
@@ -2965,7 +2998,7 @@ function compute_sgs_cache!(sgs::SGS_VREM,
                 qs_i  = qsati(T_ref, p_ref)
                 qs_bl = β * qs_w + (1.0 - β) * qs_i
 
-                if mp.qn[ip] > qs_bl
+                if mp.qn[ip] > 0.0  # saturated = condensate present (was qn > qs)
                     dqsdT = β * dtqsatw(T_ref, p_ref) + (1.0 - β) * dtqsati(T_ref, p_ref)
                     Γ_m_w = (g/cp) * (1.0 + Lc*qs_w/(Rair*T_ref)) /
                                      (1.0 + Lc^2*qs_w/(cp*Rvap*T_ref^2))

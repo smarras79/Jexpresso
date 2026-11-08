@@ -308,6 +308,14 @@ function imex3d_solve_schur_dev!(d_dst::CuArray, d_src::CuArray, params, gdt::Re
     qc = _fimp_qe_dev(params); qed = qc.q; mq = qc.m
     nb = cld(npoin, 256)
 
+    if get(ENV, "JEXPR_FPROBE", "0") == "1"
+        # JEXPRESSO_PREC=32 probe: is the vector ENTERING the scalar solve finite?
+        _f = all(isfinite, d_src)
+        println(" [fprobe/in] d_src finite=", _f, " max=", maximum(abs, d_src),
+                " TFloat=", TFloat, " npoin=", npoin)
+        flush(stdout)
+        _f || (println(" [fprobe/in] BAD RHS -- the bug is UPSTREAM of the solve"); flush(stdout))
+    end
     _p0 = _ph_tick()
     # five-field right-hand side, on the device
     for (q, ieq) in enumerate(vars)
@@ -342,6 +350,14 @@ function imex3d_solve_schur_dev!(d_dst::CuArray, d_src::CuArray, params, gdt::Re
     end
     copyto!(W.P, D.X)
     hevi_trace("    IMEX/Schur dev: GMRES done in ", iters, " iterations, rel. residual ", rel)
+    # JEXPRESSO_PREC=32: on failure _gpu_gmres_* returns X = 0 (or garbage). Recovering the
+    # five fields from that poisons the state for every later stage; leave d_dst untouched
+    # so the FIRST bad stage is the one that shows up.
+    if !converged && !(rel == rel)
+        MPI.Comm_rank(imex.comm) == 0 &&
+            @warn "IMEX3D/Schur (dev): solve returned a non-finite residual; skipping the recovery" maxlog = 5
+        return d_dst
+    end
     if !converged && MPI.Comm_rank(imex.comm) == 0
         @warn string("IMEX3D/Schur (dev): the scalar stage solve did not reach its ",
                      "tolerance -- ", iters, " iterations left a relative residual of ",

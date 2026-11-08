@@ -517,6 +517,8 @@ function time_loop!(inputs, params, u, args...)
             end
         end
         MPI.Barrier(comm)
+        # _UAUX_DUMP_SYNC: 从 host 状态刷新 uaux（state-on-device 路径下 uaux 不会被 rhs 更新，否则 dump 会冻在初始状态）
+        u2uaux!(integrator.p.uaux, integrator.u, integrator.p.neqs, integrator.p.mesh.npoin)
         write_output(integrator.p.SD, integrator.u, params.uaux, integrator.t, idx,
                         integrator.p.mesh, integrator.p.mp,
                         integrator.p.connijk_original, integrator.p.poin_in_bdy_face_original,
@@ -649,6 +651,8 @@ function time_loop!(inputs, params, u, args...)
                         integrator,
                         integrator.p.SD; visc=inputs[:μ])
             # end
+            # _UAUX_DUMP_SYNC: 同上（写 output_dir 的 dump）
+            u2uaux!(integrator.p.uaux, integrator.u, integrator.p.neqs, integrator.p.mesh.npoin)
             write_output(integrator.p.SD, integrator.u, integrator.p.uaux, integrator.t, idx,
                          integrator.p.mesh, integrator.p.mp,
                          integrator.p.connijk_original, integrator.p.poin_in_bdy_face_original,

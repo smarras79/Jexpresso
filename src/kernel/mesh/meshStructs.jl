@@ -188,9 +188,9 @@ Base.@kwdef mutable struct St_mesh{TInt, TFloat, backend}
     # is 160 x 160 x 40 m, so the volume-equivalent 100.8 m claims a resolution
     # in x and y that the grid does not have, and under-damps by (160/100.8)^2 =
     # 2.5x in eddy viscosity exactly where the horizontal grid is coarsest.
-    # :geometric restores the old behaviour and :min is there for completeness;
-    # both are one deck key away, because this is a modelling choice and not a
-    # fact about the mesh.
+    # :min (min edge / nop) equals SAM's Cs*dz on this project's grids and is
+    # what the SAM-alignment runs use. :geometric was REMOVED 2026-11-03: it gave
+    # 3.8x SAM's mixing length, ~15x the eddy viscosity, and no cloud in 3 h.
     Δelem_geo            = KernelAbstractions.zeros(backend, TFloat, 0)
     Δelem_filter         = KernelAbstractions.zeros(backend, TFloat, 0)
     Δelem_s              = 0.0
