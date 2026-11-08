@@ -131,7 +131,10 @@ using PrecompileTools
 
 
 TInt   = Int64
-TFloat = Float64
+# JEXPRESSO_PREC=32 selects single precision for the whole solve (default 64).
+# Everything downstream keys off TFloat, including the device-layer annotations
+# genericised for this switch (schur_gpu/schur_dev/rhs_device/schur_gpu_ncx/schur_kernel).
+TFloat = get(ENV, "JEXPRESSO_PREC", "64") == "32" ? Float32 : Float64
 cpu    = true
 
 using DocStringExtensions
@@ -181,6 +184,7 @@ include(joinpath( "kernel", "physics", "sgsStructs.jl"))
 include(joinpath( "kernel", "physics", "SGS.jl"))
 
 include(joinpath( "kernel", "physics", "CM_MOST.jl"))
+include(joinpath( "kernel", "physics", "uv_nudging.jl"))
 
 include(joinpath( "kernel", "physics", "atmos_to_rad.jl"))
 
@@ -247,6 +251,16 @@ include(joinpath( "kernel", "operators", "rhs_laguerre.jl"))
 
 include(joinpath( "kernel", "operators", "filter.jl"))
 
+# JEXPRESSO_FILTER_GPU=1: the whole per-step 3D ::TOTAL filter on the device
+# (kernel/operators/filter_gpu_step.jl, included below once CUDA is loaded).  The
+# implementation installs itself into FILTER_GPU_IMPL at load time; while that Ref is
+# empty -- i.e. with the flag off, the default -- ark_step_filter! calls the host
+# filter! exactly and only as before.
+const FILTER_GPU      = Ref(get(ENV, "JEXPRESSO_FILTER_GPU", "0") == "1")
+const FILTER_GPU_IMPL = Ref{Any}(nothing)       # (u, p, t; ladapt, repeat) -> Bool
+const FILTER_GPU_STATE_IMPL = Ref{Any}(nothing) # (u_dev, p, t, dt; ladapt, repeat) -> Bool,
+                                                # for JEXPRESSO_STATE_DEV=1 (state on the device)
+
 #-----------------------------------------------------------------------------
 # Split time integration: HEVI (vertically implicit), acoustic substepping,
 # and IMEX3D (fully three-dimensional implicit acoustics).
@@ -276,6 +290,7 @@ include(joinpath( "kernel", "solvers", "hevi", "krylov.jl"))
 # (schur_precond.jl, imex3d.jl) and before the two builders that call it
 # (schur_stage.jl, imex3d.jl).
 include(joinpath( "kernel", "solvers", "hevi", "precond_api.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "vprecond_algebraic.jl"))
 # schur.jl builds its operator out of hevi_apply_A!, so it follows operator.jl;
 # imex3d.jl is the only consumer, so it precedes that.
 # schur_kernel.jl defines SchurKernel, which schur.jl names in a field type,
@@ -288,6 +303,23 @@ include(joinpath( "kernel", "solvers", "hevi", "schur_precond.jl"))
 # schur_stage.jl is the production stage solve built on the two above; it
 # names GMRESWorkspace, so it follows krylov.jl, and imex3d.jl consumes it.
 include(joinpath( "kernel", "solvers", "hevi", "schur_stage.jl"))
+# JEXPRESSO_SCHUR_GPU=1: the scalar Schur stage solve on a CUDA GPU (needs CUDA.jl in the env)
+if get(ENV, "JEXPRESSO_SCHUR_GPU", "0") == "1"
+    using CUDA
+    include(joinpath( "kernel", "solvers", "hevi", "schur_gpu.jl"))
+    # the same stage solve with both ends on the device (JEXPRESSO_STATE_DEV=1
+    # in _ark_step_dev!); it reuses schur_gpu.jl's data, sweeps and GMRES, so it
+    # must follow it
+    include(joinpath( "kernel", "solvers", "hevi", "schur_dev.jl"))
+    include(joinpath( "kernel", "solvers", "hevi", "dev_stage_test.jl"))
+end
+# JEXPRESSO_FILTER_GPU=1: the whole per-step 3D ::TOTAL filter on the device.  Independent
+# of the Schur path: load CUDA here if nothing above did (the tree is run as a script, so
+# this test is evaluated on every start and not baked into a precompile image).
+if get(ENV, "JEXPRESSO_FILTER_GPU", "0") == "1"
+    isdefined(@__MODULE__, :CUDA) || @eval using CUDA
+    include(joinpath( "kernel", "operators", "filter_gpu_step.jl"))
+end
 include(joinpath( "kernel", "solvers", "hevi", "imex3d.jl"))
 
 include(joinpath( "kernel", "solvers", "TimeIntegrators.jl"))
@@ -342,6 +374,11 @@ include(joinpath( "io", "print_matrix.jl"))
 include(joinpath( "io", "soundings.jl"))
 
 include(joinpath( "io", "read_dp_scream.jl"))
+
+include(joinpath( "io", "qn_profile.jl"))
+include(joinpath( "io", "gigales_stats.jl"))
+
+include(joinpath( "io", "crash_guard.jl"))
 
 include(joinpath( "auxiliary", "auxiliary_functions.jl"))
 

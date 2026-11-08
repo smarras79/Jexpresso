@@ -43,12 +43,12 @@
 mutable struct SchurDevWork
     conn::Any; je::Any; ncm::Any; op::Any
     npoin::Int; nimp::Int
-    Bf::Vector{CuVector{Float64}}     # five-field rhs, one vector per implicit field
-    Xf::Vector{CuVector{Float64}}     # five-field answer
-    P::CuVector{Float64}              # pressure: warm start for the next solve
-    qk::CuVector{Float64}; sk::CuVector{Float64}; pk::CuVector{Float64}
-    qb::CuVector{Float64}
-    mbx::CuVector{Float64}; mby::CuVector{Float64}; mbz::CuVector{Float64}
+    Bf::Vector{CuVector{TFloat}}     # five-field rhs, one vector per implicit field
+    Xf::Vector{CuVector{TFloat}}     # five-field answer
+    P::CuVector{TFloat}              # pressure: warm start for the next solve
+    qk::CuVector{TFloat}; sk::CuVector{TFloat}; pk::CuVector{TFloat}
+    qb::CuVector{TFloat}
+    mbx::CuVector{TFloat}; mby::CuVector{TFloat}; mbz::CuVector{TFloat}
 end
 
 const SCHUR_DEV_WORK = Ref{Any}(nothing)
@@ -62,7 +62,7 @@ function _schur_dev_work(params, op, sch)
        W.ncm === A && W.op === op && W.npoin == npoin && W.nimp == nimp
         return W
     end
-    z() = CUDA.zeros(Float64, npoin)
+    z() = CUDA.zeros(TFloat, npoin)
     W = SchurDevWork(mesh.connijk, params.metrics.Je, A, op, npoin, nimp,
                      [z() for _ = 1:nimp], [z() for _ = 1:nimp], z(),
                      z(), z(), z(), z(), z(), z(), z())
@@ -86,9 +86,9 @@ function _schur_dev_coefs(op, npoin::Int, lqt::Int)
        c.n == npoin && c.lqt == lqt
         return c
     end
-    up(x) = CuArray(Vector{Float64}(x))
+    up(x) = CuArray(Vector{TFloat}(x))
     LQ = (lqt & 1) != 0; LP = (lqt & 2) != 0
-    tpe = Vector{Float64}(undef, npoin)
+    tpe = Vector{TFloat}(undef, npoin)
     Gx = similar(tpe); Gy = similar(tpe); Gz = similar(tpe)
     @inbounds for ip = 1:npoin
         tpe[ip] = _sch_tpe(op, ip, lqt)
@@ -209,7 +209,7 @@ end
 # the three phases
 #-----------------------------------------------------------------------------
 # `_gpu_schur_setup_rhs!` with the device five-field rhs
-function _schur_dev_setup_rhs!(D::SchurGPUData, W::SchurDevWork, cc, op, params, λ::Float64)
+function _schur_dev_setup_rhs!(D::SchurGPUData, W::SchurDevWork, cc, op, params, λ::Real)
     sch = params.imex.schur
     _schur_gpu_coeffs!(D, op, sch.pc, λ)
     g = PhysicalConst{Float64}().g
@@ -239,7 +239,7 @@ function _schur_dev_setup_rhs!(D::SchurGPUData, W::SchurDevWork, cc, op, params,
 end
 
 # `_gpu_schur_momentum_P!` with the pressure already on the device
-function _schur_dev_momentum_P!(D::SchurGPUData, P, λ::Float64)
+function _schur_dev_momentum_P!(D::SchurGPUData, P, λ::Real)
     g = PhysicalConst{Float64}().g
     N = D.ngl
     D.Pb .= P ./ D.beta
@@ -259,7 +259,7 @@ function _schur_dev_momentum_P!(D::SchurGPUData, P, λ::Float64)
 end
 
 # schur_recover!'s second half, on the device
-function _schur_dev_recover!(D::SchurGPUData, W::SchurDevWork, cc, op, λ::Float64)
+function _schur_dev_recover!(D::SchurGPUData, W::SchurDevWork, cc, op, λ::Real)
     N = D.ngl; npoin = D.npoin
     sρ, su, sv, sw, sθ, sq, sp = op.slot
     lqt = _sch_lqt(op)
@@ -388,14 +388,14 @@ end
 # report how far the device path is from it (B, the scalar rhs, the recovered
 # five fields, and the final dst). Diagnostics only -- it perturbs the host
 # `sch` workspace (its counters and its warm start), never the device state.
-function _schur_dev_check(d_dst, d_src, D::SchurGPUData, W::SchurDevWork, params, gdt::Float64)
+function _schur_dev_check(d_dst, d_src, D::SchurGPUData, W::SchurDevWork, params, gdt::Real)
     imex = params.imex; sch = imex.schur; op = imex.op
     # the device answers FIRST: the host solve below reuses D.B / D.X
     bdev = [Array(W.Bf[q]) for q = 1:op.nimp]
     rhsdev = Array(D.B)
     xdev = [Array(W.Xf[q]) for q = 1:op.nimp]
     dstdev = Array(d_dst)
-    hb = copyto!(Vector{Float64}(undef, length(d_src)), d_src)
+    hb = copyto!(Vector{TFloat}(undef, length(d_src)), d_src)
     hd = similar(hb)
     imex3d_solve_schur!(hd, hb, params, gdt)
     comm = params.mesh.parts.comm

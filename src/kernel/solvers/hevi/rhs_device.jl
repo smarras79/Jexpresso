@@ -38,11 +38,11 @@ _jarr(x) = JACC.array(_jb(), x)
 _jfor(f, n::Integer, args...) = JACC.parallel_for(f, _jb(), n, args...)
 
 struct _InvPar
-    g::Float64; cp::Float64
-    zs::Float64; zmax::Float64; α::Float64; fcor::Float64
+    g::TFloat; cp::TFloat
+    zs::TFloat; zmax::TFloat; α::TFloat; fcor::TFloat
     lsponge::Bool; lprim::Bool; lcor::Bool; lmoist::Bool; llst::Bool; lrad::Bool
     np::Int                                   # the pressure column of uaux
-    lnud::Bool; τinv::Float64; nzmin::Float64; ndz::Float64; nnz::Int   # uv nudging (uv_nudging.jl)
+    lnud::Bool; τinv::TFloat; nzmin::TFloat; ndz::TFloat; nnz::Int   # uv nudging (uv_nudging.jl)
     xbuoy::Bool                               # MOIST_XBUOY: the old extra moist buoyancy in S4 (double counted)
 end
 
@@ -288,13 +288,13 @@ const RHS_GPU_SGSDIAG = Ref(get(ENV, "JEXPRESSO_RHS_GPU_SGSDIAG", "1") == "1")
 const _SGS_OWN = Ref{Any}(nothing)            # (connijk, owner element-node of each point), host
 
 struct _ViscPar
-    C_s2::Float64; Pr_t::Float64; Sc_t::Float64; μ_mol::Float64; κ_mol::Float64
-    g::Float64; cp::Float64; Lc::Float64; Ls::Float64; Rvap::Float64; Rair::Float64; ε::Float64
-    karman::Float64
+    C_s2::TFloat; Pr_t::TFloat; Sc_t::TFloat; μ_mol::TFloat; κ_mol::TFloat
+    g::TFloat; cp::TFloat; Lc::TFloat; Ls::TFloat; Rvap::TFloat; Rair::TFloat; ε::TFloat
+    karman::TFloat
     lrich::Bool; ltheta::Bool; lwall::Bool; moist::Bool; diag::Bool
     n2v::Bool                                 # :sgs_n2_virtual, water-vapour buoyancy in the clear-air N2
     n2w::Bool                                 # :sgs_n2_dqw, Durran-Klemp -g/(1+qw) dqw/dz (qw = qt) in the cloudy N2
-    v1::Float64; v2::Float64; v3::Float64; v4::Float64; v5::Float64; v6::Float64; v7::Float64
+    v1::TFloat; v2::TFloat; v3::TFloat; v4::TFloat; v5::TFloat; v6::TFloat; v7::TFloat
     np::Int
     mom_dir::Bool
     scalar_dir::Bool
@@ -540,13 +540,13 @@ function _gpu_rhs_viscous!(params)
     # the filter width per element, as _viscous_rhs_el_3d!
     nop = Int(mesh.nop); Δf = mesh.Δelem_filter
     luse = length(Δf) == nelem && nop > 0
-    Δ2 = Vector{Float64}(undef, nelem)
+    Δ2 = Vector{TFloat}(undef, nelem)
     @inbounds for iel = 1:nelem
         Δe = luse ? Δf[iel] / nop : calculate_effective_delta(Float64(mesh.Δeffective_l), mesh.ad_lvl[iel])
         Δ2[iel] = Δe^2
     end
     # Rebuild on the current mesh so AMR cannot leave stale directional factors.
-    Fx = ones(Float64, nelem); Fy = ones(Float64, nelem)
+    Fx = ones(TFloat, nelem); Fy = ones(TFloat, nelem)
     if P.mom_dir || P.scalar_dir || get(ENV, "DBG_SGS_SPLIT_CHECK", "false") == "true"
         conn = mesh.connijk
         @inbounds for e = 1:nelem
@@ -561,7 +561,7 @@ function _gpu_rhs_viscous!(params)
     t = time()
     c = _rhs_ctx!(params)
     Δ2d = _jarr(Δ2); Fxd = _jarr(Fx); Fyd = _jarr(Fy)
-    zw = P.lwall ? _jarr(Vector{Float64}(sgs.zwall)) : Δ2d
+    zw = P.lwall ? _jarr(Vector{TFloat}(sgs.zwall)) : Δ2d
     Up = JACC.zeros(_jb(), Float64, npoin, 7)
     Cx = JACC.zeros(_jb(), Float64, N, N, N, nelem, 7); Cy = JACC.zeros(_jb(), Float64, N, N, N, nelem, 7)
     Cz = JACC.zeros(_jb(), Float64, N, N, N, nelem, 7)
@@ -651,7 +651,7 @@ function _bdy_nodes(params)
             push!(lists[ip], (m.nx[iface, i, j], m.ny[iface, i, j], m.nz[iface, i, j]))
         end
     end
-    ptr = Int32[1]; ips = Int32[]; nrm = Float64[]
+    ptr = Int32[1]; ips = Int32[]; nrm = TFloat[]
     for ip in order
         push!(ips, ip)
         for n in lists[ip]; append!(nrm, n); end
@@ -880,15 +880,15 @@ end
 # rank) reachable for the life of the process -- RSS grew 4.62 -> 28.69 GB per
 # rank over the 27 re-adaptations of M0_AMR1sv3. Clearing on a new params keeps
 # the weights for the current mesh and frees the previous one.
-const POS_WATER_WEIGHTS = IdDict{Any,Vector{Float64}}()
-const POS_WATER_STATS = Dict{Int,Vector{Float64}}()
+const POS_WATER_WEIGHTS = IdDict{Any,Vector{TFloat}}()
+const POS_WATER_STATS = Dict{Int,Vector{TFloat}}()
 
 function _pos_water_weights(params)
     w = get(POS_WATER_WEIGHTS, params, nothing)
     w === nothing || return w
     empty!(POS_WATER_WEIGHTS)
     mesh = params.mesh
-    w = zeros(Float64, Int(mesh.npoin))
+    w = zeros(TFloat, Int(mesh.npoin))
     for e = 1:Int(mesh.nelem), k = 1:Int(mesh.ngl), j = 1:Int(mesh.ngl), i = 1:Int(mesh.ngl)
         ip = mesh.connijk[e,i,j,k]
         w[ip] += params.ω[i] * params.ω[j] * params.ω[k] * params.metrics.Je[e,i,j,k]
@@ -964,7 +964,7 @@ function _gpu_rhs_front!(u, params)
     ips = _jarr(bd.ips); ptr = _jarr(bd.ptr); nrm = _jarr(bd.nrm)
     t = _rg!(12, t)
     # the conformity projection of the 7 state columns, on copies
-    W = [CuArray{Float64}(undef, npoin) for _ = 1:7]
+    W = [CuArray{TFloat}(undef, npoin) for _ = 1:7]
     for q = 1:7; copyto!(W[q], 1, Q, (q - 1) * npoin + 1, npoin); end
     for grp in Iterators.partition(1:7, 3)
         _gpu_project_n!(Tuple(W[grp]), D)
@@ -1116,7 +1116,7 @@ function _gpu_add_surface!(E, params)
     nf = Int(params.mesh.nfaces_bdy)
     nf == 0 && return E
     N = Int(params.mesh.ngl)
-    md = _jarr(_face_map(params)); Sf = _jarr(Array{Float64}(params.S_face[:, :, :, 1:7]))
+    md = _jarr(_face_map(params)); Sf = _jarr(Array{TFloat}(params.S_face[:, :, :, 1:7]))
     _jfor(_jk_surf_add!, nf * N * N, E..., Sf, md, nf, Val(N))
     _free!(md, Sf)
     return E
@@ -1138,9 +1138,9 @@ const RHS_MOST_CHECKED = Ref(false)
 const _MOST_CACHE = Ref{Any}(nothing)
 
 struct _MostPar
-    pref::Float64; cpoverR::Float64; cp::Float64; g::Float64; κ::Float64; ε::Float64; salt::Float64
-    umin::Float64; zmin::Float64; zmax::Float64; maxiter::Int; relax::Float64
-    z0m::Float64; z0h::Float64; lq::Bool
+    pref::TFloat; cpoverR::TFloat; cp::TFloat; g::TFloat; κ::TFloat; ε::TFloat; salt::TFloat
+    umin::TFloat; zmin::TFloat; zmax::TFloat; maxiter::Int; relax::TFloat
+    z0m::TFloat; z0h::TFloat; lq::Bool
     ccm::Bool                                 # :most_sfc_scheme => :ccm, SAM's CCM ocean flux (CM_MOST.jl)
 end
 
@@ -1155,7 +1155,7 @@ function _most_nodes(params)
     N = Int(mesh.ngl); nf = Int(mesh.nfaces_bdy); conn = mesh.connijk; ω = params.ω
     iw = params.inputs[:ifirst_wall_node_index]::Int
     fmap = _face_map(params)
-    ip0 = Int32[]; ip1 = Int32[]; nrm = Float64[]; wj = Float64[]; tel = Int32[]; fnode = Int32[]
+    ip0 = Int32[]; ip1 = Int32[]; nrm = TFloat[]; wj = TFloat[]; tel = Int32[]; fnode = Int32[]
     for iface = 1:nf
         mesh.bdy_face_type[iface] == "MOST" || continue
         e = mesh.bdy_face_in_elem[iface]

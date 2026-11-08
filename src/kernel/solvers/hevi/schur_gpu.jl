@@ -31,54 +31,54 @@ mutable struct SchurGPUData
     conn::Any; je::Any; ncm::Any            # host identity keys (===)
     npoin::Int; nelem::Int; ngl::Int; nh::Int; nu::Int
     cT::CuArray{Int32, 4}
-    Gm::CuArray{Float64, 5}
-    DT::CuMatrix{Float64}
-    Minv::CuVector{Float64}
-    Bin::CuSparseMatrixCSR{Float64, Int32}
-    Bout::CuSparseMatrixCSR{Float64, Int32}
-    S::CuSparseMatrixCSR{Float64, Int32}
+    Gm::CuArray{TFloat, 5}
+    DT::CuMatrix{TFloat}
+    Minv::CuVector{TFloat}
+    Bin::CuSparseMatrixCSR{TFloat, Int32}
+    Bout::CuSparseMatrixCSR{TFloat, Int32}
+    S::CuSparseMatrixCSR{TFloat, Int32}
     Sh::CuVector{Int32}
     Q::Any                                   # assemble_mpi! on one rank: sum over periodic copies (or nothing)
-    t2::CuVector{Float64}
+    t2::CuVector{TFloat}
     # several ranks: assemble_mpi!(op.dss_cache) and the preconditioner's vcache on the device,
     # the nc maps to and from other ranks' facets, and the reductions
     comm::MPI.Comm; nranks::Int
     asm::Any; pcasm::Any; invmult::Any
     Bin_g::Any; Bout_g::Any; Sg::Any
     gidx_p::Any; gidx_c::Any                  # local points the ghost gather adds to / the ghost scatter sets
-    gbp::Any; gbc::Any; hbp::Vector{Float64}; hbc::Vector{Float64}; grp::Any; grc::Any
+    gbp::Any; gbc::Any; hbp::Vector{TFloat}; hbc::Vector{TFloat}; grp::Any; grc::Any
     wallx::CuVector{Bool}; wally::CuVector{Bool}; wall::CuVector{Bool}
-    beta::CuVector{Float64}; ibt::CuVector{Float64}
-    vx::CuVector{Float64}; vy::CuVector{Float64}; vz::CuVector{Float64}; den::CuVector{Float64}
-    t1::CuVector{Float64}; sh::CuVector{Float64}; Pb::CuVector{Float64}
-    tb::NTuple{3, CuVector{Float64}}         # batched projections: one halo exchange for 3 fields
-    gx::CuVector{Float64}; gy::CuVector{Float64}; gz::CuVector{Float64}
-    rx::CuVector{Float64}; ry::CuVector{Float64}; rz::CuVector{Float64}
-    mx::CuVector{Float64}; my::CuVector{Float64}; mz::CuVector{Float64}
-    px::CuVector{Float64}; py::CuVector{Float64}; pz::CuVector{Float64}
-    d::CuVector{Float64}
-    relT3::NTuple{3, CuArray{Float64, 4}}
-    relT1::CuArray{Float64, 4}
+    beta::CuVector{TFloat}; ibt::CuVector{TFloat}
+    vx::CuVector{TFloat}; vy::CuVector{TFloat}; vz::CuVector{TFloat}; den::CuVector{TFloat}
+    t1::CuVector{TFloat}; sh::CuVector{TFloat}; Pb::CuVector{TFloat}
+    tb::NTuple{3, CuVector{TFloat}}         # batched projections: one halo exchange for 3 fields
+    gx::CuVector{TFloat}; gy::CuVector{TFloat}; gz::CuVector{TFloat}
+    rx::CuVector{TFloat}; ry::CuVector{TFloat}; rz::CuVector{TFloat}
+    mx::CuVector{TFloat}; my::CuVector{TFloat}; mz::CuVector{TFloat}
+    px::CuVector{TFloat}; py::CuVector{TFloat}; pz::CuVector{TFloat}
+    d::CuVector{TFloat}
+    relT3::NTuple{3, CuArray{TFloat, 4}}
+    relT1::CuArray{TFloat, 4}
     # preconditioner
     pcfac::Any
     rep::CuVector{Int32}; uid::CuVector{Int32}
     L::Any; U::Any; Lplan::Any; Uplan::Any
     gco::Any                                  # GPUCO when the preconditioner solves on column owners
-    p::CuVector{Int32}; q::CuVector{Int32}; Rs::CuVector{Float64}
-    u0::CuVector{Float64}; u1::CuVector{Float64}; u2::CuVector{Float64}
-    Rin::CuVector{Float64}
+    p::CuVector{Int32}; q::CuVector{Int32}; Rs::CuVector{TFloat}
+    u0::CuVector{TFloat}; u1::CuVector{TFloat}; u2::CuVector{TFloat}
+    Rin::CuVector{TFloat}
     # GMRES
     m::Int
-    V::CuMatrix{Float64}
-    W::CuVector{Float64}; Z::CuVector{Float64}; C::CuVector{Float64}
-    X::CuVector{Float64}; B::CuVector{Float64}
-    w::CuVector{Float64}; ww::CuVector{Float64}
-    hs::CuVector{Float64}
-    PW::CuMatrix{Float64}                     # low-synch: [w.*p  w.*Ap] (npoin x 2)
-    Gd::CuVector{Float64}                     # [V[:,1:j]' PW[:,1]; V[:,1:j]' PW[:,2]] (2(m+1))
-    ad::CuVector{Float64}; cd::CuVector{Float64}
+    V::CuMatrix{TFloat}
+    W::CuVector{TFloat}; Z::CuVector{TFloat}; C::CuVector{TFloat}
+    X::CuVector{TFloat}; B::CuVector{TFloat}
+    w::CuVector{TFloat}; ww::CuVector{TFloat}
+    hs::CuVector{TFloat}
+    PW::CuMatrix{TFloat}                     # low-synch: [w.*p  w.*Ap] (npoin x 2)
+    Gd::CuVector{TFloat}                     # [V[:,1:j]' PW[:,1]; V[:,1:j]' PW[:,2]] (2(m+1))
+    ad::CuVector{TFloat}; cd::CuVector{TFloat}
     # seconds: matvec, precond, orthogonalise, upload, solves
-    tm::Vector{Float64}; nm::Vector{Int}
+    tm::Vector{TFloat}; nm::Vector{Int}
     ncx::Any                                  # GPUNCX: the projection in one round (several ranks)
 end
 
@@ -88,7 +88,7 @@ end
 mutable struct SpSVPlan
     descA::Any; descX::Any; descY::Any; spsv::Any; buf::CuVector{UInt8}; A::Any; X::Any; Y::Any
 end
-function SpSVPlan(A::CuSparseMatrixCSR{Float64}, uplo::Char, X::CuVector{Float64}, Y::CuVector{Float64})
+function SpSVPlan(A::CuSparseMatrixCSR{TFloat}, uplo::Char, X::CuVector{TFloat}, Y::CuVector{TFloat})
     descA = CUSPARSE.CuSparseMatrixDescriptor(A, 'O')
     fm = Ref{CUSPARSE.cusparseFillMode_t}(uplo); dt = Ref{CUSPARSE.cusparseDiagType_t}('N')
     CUSPARSE.cusparseSpMatSetAttribute(descA, 'F', fm, Csize_t(sizeof(fm)))
@@ -120,10 +120,10 @@ mutable struct GPUAssembler
     recv_ranks::Vector{Int}; recv_off::Vector{Int}      # active_recv_ranks, offsets into recv_cat
     send_cat::CuVector{Int32}; recvback_cat::CuVector{Int32}; recv_cat::CuVector{Int32}
     nq::Int
-    dsend::Vector{CuVector{Float64}}; drecv::Vector{CuVector{Float64}}
-    hsend::Matrix{Float64}; hrecv::Matrix{Float64}
-    sbuf::Vector{Vector{Float64}}; rbuf::Vector{Vector{Float64}}   # phase-1 messages
-    bsbuf::Vector{Vector{Float64}}; brbuf::Vector{Vector{Float64}} # phase-2 messages
+    dsend::Vector{CuVector{TFloat}}; drecv::Vector{CuVector{TFloat}}
+    hsend::Matrix{TFloat}; hrecv::Matrix{TFloat}
+    sbuf::Vector{Vector{TFloat}}; rbuf::Vector{Vector{TFloat}}   # phase-1 messages
+    bsbuf::Vector{Vector{TFloat}}; brbuf::Vector{Vector{TFloat}} # phase-2 messages
 end
 
 function GPUAssembler(cache, nq::Int)
@@ -138,7 +138,7 @@ function GPUAssembler(cache, nq::Int)
     for r in rr; append!(rcat, Int32.(cache.recv_idx_buffers[r + 1])); end
     ns = soff[end]; nr = roff[end]
     return GPUAssembler(cache.comm, sr, soff, rr, roff, CuArray(scat), CuArray(bcat), CuArray(rcat), nq,
-                        [CUDA.zeros(Float64, max(ns, 1)) for _ = 1:nq], [CUDA.zeros(Float64, max(nr, 1)) for _ = 1:nq],
+                        [CUDA.zeros(TFloat, max(ns, 1)) for _ = 1:nq], [CUDA.zeros(TFloat, max(nr, 1)) for _ = 1:nq],
                         zeros(max(ns, 1), nq), zeros(max(nr, 1), nq),
                         [zeros((soff[k + 1] - soff[k]) * nq) for k = 1:length(sr)],
                         [zeros((roff[k + 1] - roff[k]) * nq) for k = 1:length(rr)],
@@ -238,12 +238,12 @@ mutable struct GPUCO
     nown::Int
     own_u::CuVector{Int32}; own_k::CuVector{Int32}
     s_off::Vector{Int}; s_cat::Any; r_off::Vector{Int}; r_cat::Any
-    rhs::CuVector{Float64}; sol::CuVector{Float64}; solu::CuVector{Float64}; xu::CuVector{Float64}
-    ds::Any; dr::Any; hs::Vector{Float64}; hr::Vector{Float64}
+    rhs::CuVector{TFloat}; sol::CuVector{TFloat}; solu::CuVector{TFloat}; xu::CuVector{TFloat}
+    ds::Any; dr::Any; hs::Vector{TFloat}; hr::Vector{TFloat}
     fac::Any; L::Any; U::Any
-    p::CuVector{Int32}; q::CuVector{Int32}; Rs::CuVector{Float64}
-    u1::CuVector{Float64}; u2::CuVector{Float64}; Lplan::Any; Uplan::Any
-    tu::CuVector{Float64}                     # staging for the owned unknowns (no per-apply temporaries)
+    p::CuVector{Int32}; q::CuVector{Int32}; Rs::CuVector{TFloat}
+    u1::CuVector{TFloat}; u2::CuVector{TFloat}; Lplan::Any; Uplan::Any
+    tu::CuVector{TFloat}                     # staging for the owned unknowns (no per-apply temporaries)
 end
 
 function GPUCO(co, nu::Int)
@@ -254,19 +254,19 @@ function GPUCO(co, nu::Int)
     ns = soff[end]; nr = roff[end]; no = max(co.nown, 1)
     return GPUCO(co, co.nown, CuArray(ou), CuArray(ok), soff, ns > 0 ? CuArray(scat) : nothing,
                  roff, nr > 0 ? CuArray(rcat) : nothing,
-                 CUDA.zeros(Float64, no), CUDA.zeros(Float64, no), CUDA.zeros(Float64, nu), CUDA.zeros(Float64, nu),
-                 ns > 0 ? CUDA.zeros(Float64, ns) : nothing, nr > 0 ? CUDA.zeros(Float64, nr) : nothing,
+                 CUDA.zeros(TFloat, no), CUDA.zeros(TFloat, no), CUDA.zeros(TFloat, nu), CUDA.zeros(TFloat, nu),
+                 ns > 0 ? CUDA.zeros(TFloat, ns) : nothing, nr > 0 ? CUDA.zeros(TFloat, nr) : nothing,
                  zeros(ns), zeros(nr), nothing, nothing, nothing,
-                 CUDA.zeros(Int32, no), CUDA.zeros(Int32, no), CUDA.zeros(Float64, no),
-                 CUDA.zeros(Float64, no), CUDA.zeros(Float64, no), nothing, nothing,
-                 CUDA.zeros(Float64, max(length(ou), 1)))
+                 CUDA.zeros(Int32, no), CUDA.zeros(Int32, no), CUDA.zeros(TFloat, no),
+                 CUDA.zeros(TFloat, no), CUDA.zeros(TFloat, no), nothing, nothing,
+                 CUDA.zeros(TFloat, max(length(ou), 1)))
 end
 
 function _gpu_co_factors!(G::GPUCO)
     F = G.co.fac
     (F === nothing || G.fac === F) && return G
     G.L = _csr(F.L); G.U = _csr(F.U)
-    copyto!(G.p, Int32.(F.p)); copyto!(G.q, Int32.(F.q)); copyto!(G.Rs, Vector{Float64}(F.Rs))
+    copyto!(G.p, Int32.(F.p)); copyto!(G.q, Int32.(F.q)); copyto!(G.Rs, Vector{TFloat}(F.Rs))
     G.Lplan = SpSVPlan(G.L, 'L', G.u1, G.u2)
     G.Uplan = SpSVPlan(G.U, 'U', G.u2, G.u1)
     G.fac = F
@@ -348,7 +348,7 @@ include("schur_gpu_ncx.jl")
 SCHUR_GPU_ON[] = true
 
 _cu(x) = CuArray(x)
-_csr(A::SparseMatrixCSC) = CuSparseMatrixCSR(SparseMatrixCSC{Float64, Int32}(A))
+_csr(A::SparseMatrixCSC) = CuSparseMatrixCSR(SparseMatrixCSC{TFloat, Int32}(A))
 
 #-----------------------------------------------------------------------------
 # element kernels: block = one element, thread (i,j,k) = one node
@@ -445,49 +445,49 @@ function _schur_gpu_data(params, op, sch)
     t0 = time()
     npoin = Int(mesh.npoin); nelem = Int(mesh.nelem); ngl = Int(mesh.ngl)
     nh = length(A.Sh)
-    rows = Int[]; cols = Int[]; vals = Float64[]
+    rows = Int[]; cols = Int[]; vals = TFloat[]
     for r = 1:nh, kk = A.Sptr[r]:A.Sptr[r + 1] - 1
         push!(rows, r); push!(cols, A.Scol[kk]); push!(vals, A.Sval[kk])
     end
     S = sparse(rows, cols, vals, max(nh, 1), npoin)
-    z() = CUDA.zeros(Float64, npoin)
-    e4() = CUDA.zeros(Float64, ngl, ngl, ngl, nelem)
+    z() = CUDA.zeros(TFloat, npoin)
+    e4() = CUDA.zeros(TFloat, ngl, ngl, ngl, nelem)
     b = sch.pc.base
     nu = b.nu
     m = sch.ws.m
     D = SchurGPUData(mesh.connijk, params.metrics.Je, A, npoin, nelem, ngl, nh, nu,
                      CuArray{Int32}(gc.cT), CuArray(gc.Gm), CuArray(gc.DT),
-                     CuArray(Vector{Float64}(params.Minv)),
+                     CuArray(Vector{TFloat}(params.Minv)),
                      _csr(A.Bin), _csr(A.Bout), _csr(S), CuArray{Int32}(A.Sh),
-                     nranks == 1 ? _schur_gpu_seam(params, op) : nothing, CUDA.zeros(Float64, npoin),
+                     nranks == 1 ? _schur_gpu_seam(params, op) : nothing, CUDA.zeros(TFloat, npoin),
                      comm, nranks,
                      nranks > 1 ? GPUAssembler(op.dss_cache, 3) : nothing,
                      (nranks > 1 && b.vcache !== nothing) ? GPUAssembler(b.vcache, 1) : nothing,
-                     (nranks > 1 && b.vcache !== nothing) ? CuArray(Vector{Float64}(b.invmult)) : nothing,
+                     (nranks > 1 && b.vcache !== nothing) ? CuArray(Vector{TFloat}(b.invmult)) : nothing,
                      size(A.Bin_g, 1) > 0 ? _csr(A.Bin_g) : nothing,
                      size(A.Bout_g, 1) > 0 ? _csr(A.Bout_g) : nothing,
                      size(A.Sg, 1) > 0 ? _csr(A.Sg) : nothing,
                      _gpu_gidx(mesh, A.glocal), _gpu_gidx(mesh, mesh.cgip_local),
-                     size(A.Bin_g, 1) > 0 ? CUDA.zeros(Float64, size(A.Bin_g, 1)) : nothing,
-                     size(A.Sg, 1) > 0 ? CUDA.zeros(Float64, size(A.Sg, 1)) : nothing,
+                     size(A.Bin_g, 1) > 0 ? CUDA.zeros(TFloat, size(A.Bin_g, 1)) : nothing,
+                     size(A.Sg, 1) > 0 ? CUDA.zeros(TFloat, size(A.Sg, 1)) : nothing,
                      zeros(length(A.bp)), zeros(length(A.bc)),
-                     isempty(A.glocal) ? nothing : CUDA.zeros(Float64, length(A.glocal)),
-                     isempty(mesh.cgip_local) ? nothing : CUDA.zeros(Float64, length(mesh.cgip_local)),
+                     isempty(A.glocal) ? nothing : CUDA.zeros(TFloat, length(A.glocal)),
+                     isempty(mesh.cgip_local) ? nothing : CUDA.zeros(TFloat, length(mesh.cgip_local)),
                      CuArray(Vector{Bool}(op.wallx)), CuArray(Vector{Bool}(op.wally)),
                      CuArray(Vector{Bool}(op.wall)),
                      z(), z(), z(), z(), z(), z(),
-                     z(), CUDA.zeros(Float64, max(nh, 1)), z(), (z(), z(), z()),
+                     z(), CUDA.zeros(TFloat, max(nh, 1)), z(), (z(), z(), z()),
                      z(), z(), z(), z(), z(), z(), z(), z(), z(), z(), z(), z(), z(),
                      (e4(), e4(), e4()), e4(),
                      nothing, CuArray{Int32}(b.rep), CuArray{Int32}(b.uid), nothing, nothing, nothing, nothing,
                      sch.pc.co === nothing ? nothing : GPUCO(sch.pc.co, nu),
-                     CUDA.zeros(Int32, nu), CUDA.zeros(Int32, nu), CUDA.zeros(Float64, nu),
-                     CUDA.zeros(Float64, nu), CUDA.zeros(Float64, nu), CUDA.zeros(Float64, nu),
+                     CUDA.zeros(Int32, nu), CUDA.zeros(Int32, nu), CUDA.zeros(TFloat, nu),
+                     CUDA.zeros(TFloat, nu), CUDA.zeros(TFloat, nu), CUDA.zeros(TFloat, nu),
                      z(),
-                     m, CUDA.zeros(Float64, npoin, m + 1), z(), z(), z(), z(), z(),
-                     CuArray(sch.ws.inner.w), z(), CUDA.zeros(Float64, m + 1),
-                     CUDA.zeros(Float64, npoin, 2), CUDA.zeros(Float64, 2 * (m + 1)),
-                     CUDA.zeros(Float64, m + 1), CUDA.zeros(Float64, m + 1),
+                     m, CUDA.zeros(TFloat, npoin, m + 1), z(), z(), z(), z(), z(),
+                     CuArray(sch.ws.inner.w), z(), CUDA.zeros(TFloat, m + 1),
+                     CUDA.zeros(TFloat, npoin, 2), CUDA.zeros(TFloat, 2 * (m + 1)),
+                     CUDA.zeros(TFloat, m + 1), CUDA.zeros(TFloat, m + 1),
                      zeros(5), zeros(Int, 5), nothing)
     _schur_gpu_bounds(D, A, b, sch.pc.co, rank)
     nranks > 1 && op.dss_cache !== nothing && _ncx_on() && (D.ncx = _gpu_ncx_build(params, op, A, comm))
@@ -553,12 +553,12 @@ function _schur_gpu_seam(params, op)
 end
 
 # per solve: the state-dependent pointwise coefficients and, when it changed, the factors
-function _schur_gpu_coeffs!(D::SchurGPUData, op, pc, λ::Float64)
+function _schur_gpu_coeffs!(D::SchurGPUData, op, pc, λ::Real)
     npoin = D.npoin
     lqt = _sch_lqt(op)
     g = PhysicalConst{Float64}().g
     λ2g = λ^2 * g
-    β = Vector{Float64}(undef, npoin); ibt = similar(β); vx = similar(β); vy = similar(β)
+    β = Vector{TFloat}(undef, npoin); ibt = similar(β); vx = similar(β); vy = similar(β)
     vz = similar(β); den = similar(β)
     _schur_gpu_fill_coeffs!(β, ibt, vx, vy, vz, den, op, lqt, λ2g)
     copyto!(D.beta, β); copyto!(D.ibt, ibt); copyto!(D.vx, vx); copyto!(D.vy, vy)
@@ -574,7 +574,7 @@ function _schur_gpu_coeffs!(D::SchurGPUData, op, pc, λ::Float64)
     if D.gco === nothing && D.pcfac !== pc.fac && !SCHUR_GPU_NOPC[] && !SCHUR_GPU_HOSTLU[]
         F = pc.fac
         D.L = _csr(F.L); D.U = _csr(F.U)
-        copyto!(D.p, Int32.(F.p)); copyto!(D.q, Int32.(F.q)); copyto!(D.Rs, Vector{Float64}(F.Rs))
+        copyto!(D.p, Int32.(F.p)); copyto!(D.q, Int32.(F.q)); copyto!(D.Rs, Vector{TFloat}(F.Rs))
         if get(ENV, "JEXPRESSO_SCHUR_GPU_SPSV", "1") == "1"
             D.Lplan = SpSVPlan(D.L, 'L', D.u1, D.u2)      # u2 = L \ u1
             D.Uplan = SpSVPlan(D.U, 'U', D.u2, D.u1)      # u1 = U \ u2
@@ -649,14 +649,14 @@ function _gpu_orphan!(cols::Tuple, D::SchurGPUData)
     n = length(cols)
     X = get(P.obuf, n, nothing)
     if X === nothing
-        X = zeros(Float64, length(P.osend_ip), n); P.obuf[n] = X
+        X = zeros(TFloat, length(P.osend_ip), n); P.obuf[n] = X
     end
     if !isempty(P.osend_ip)
         for k = 1:n; X[:, k] .= Array(cols[k][src]); end
     end
     C = send_and_receive_cols!(P.ocache, X)
     isempty(P.oip_u) && return cols
-    V = zeros(Float64, length(P.oip_u))
+    V = zeros(TFloat, length(P.oip_u))
     for k = 1:n
         fill!(V, 0.0)
         @inbounds for r in eachindex(ru)
@@ -790,7 +790,7 @@ function _gpu_assemble!(R, relT, D::SchurGPUData)
     return R
 end
 
-function _gpu_H!(HP, P, D::SchurGPUData, λ::Float64)
+function _gpu_H!(HP, P, D::SchurGPUData, λ::Real)
     g = PhysicalConst{Float64}().g
     N = D.ngl
     t0 = _gtic(); D.Pb .= P ./ D.beta; _gtoc!(8, t0)
@@ -836,7 +836,7 @@ end
 # the algebraic vertical Schur preconditioner (imex_precond_apply!(::AlgSchurPrecond))
 const SCHUR_GPU_NOPC = Ref(get(ENV, "JEXPRESSO_SCHUR_GPU_NOPC", "0") == "1")   # diagnostics: identity preconditioner
 const SCHUR_GPU_HOSTLU = Ref(get(ENV, "JEXPRESSO_SCHUR_GPU_HOSTLU", "0") == "1") # LU solve on the host
-const _HOSTLU_BUF = Ref{Tuple{Vector{Float64}, Vector{Float64}}}((Float64[], Float64[]))
+const _HOSTLU_BUF = Ref{Tuple{Vector{TFloat}, Vector{TFloat}}}((TFloat[], TFloat[]))
 function _hostlu_bufs(n::Int)
     b = _HOSTLU_BUF[]
     length(b[1]) == n || (b = _HOSTLU_BUF[] = (zeros(n), zeros(n)))
@@ -904,7 +904,7 @@ function _gpu_wdots!(hsj, Vj, W, D::SchurGPUData)
     return h
 end
 
-function _gpu_gmres!(D::SchurGPUData, ws, λ::Float64, lscat::Bool; warm::Bool = false)
+function _gpu_gmres!(D::SchurGPUData, ws, λ::Real, lscat::Bool; warm::Bool = false)
     m = D.m
     V, W, Z, C, X, B = D.V, D.W, D.Z, D.C, D.X, D.B
     H = zeros(m + 1, m); cs = zeros(m); sn = zeros(m); gv = zeros(m + 1); y = zeros(m)
@@ -1020,7 +1020,7 @@ end
 # column j-1 is known one step late, so a solve costs one extra matvec; a full cycle ends
 # with one extra reduction that finalises column m.
 #-----------------------------------------------------------------------------
-function _gpu_gmres_ls!(D::SchurGPUData, ws, λ::Float64, lscat::Bool; warm::Bool = false)
+function _gpu_gmres_ls!(D::SchurGPUData, ws, λ::Real, lscat::Bool; warm::Bool = false)
     m = D.m
     V, W, Z, C, X, B = D.V, D.W, D.Z, D.C, D.X, D.B
     H = zeros(m + 1, m); cs = zeros(m); sn = zeros(m); gv = zeros(m + 1); y = zeros(m)
@@ -1260,26 +1260,26 @@ const PCX_DONE = Ref(false)
 # coefficients, element geometry, the nc matrices with their ghost addressing, the gather plan's
 # orphan rows, the preconditioner's blocks, and B with the device's H B and P^-1 B to check against.
 const SCHUR_DUMPED = Ref(false)
-function _schur_dump(D::SchurGPUData, sch, params, op, λ::Float64, lscat::Bool, dir::AbstractString)
+function _schur_dump(D::SchurGPUData, sch, params, op, λ::Real, lscat::Bool, dir::AbstractString)
     comm = D.comm; rk = MPI.Comm_rank(comm); mesh = params.mesh
     A = _schur_ncmats(params); P = A.plan; pc = sch.pc; b = pc.base
     gc = _schur_geom(params)
     Bh = Array(D.B)
-    HB = CUDA.zeros(Float64, D.npoin); _gpu_H!(HB, D.B, D, λ)
+    HB = CUDA.zeros(TFloat, D.npoin); _gpu_H!(HB, D.B, D, λ)
     PB = copy(D.B); _gpu_precond!(PB, D, lscat)
     PiB = copy(D.B); _gpu_project!(PiB, D)
     lqt = _sch_lqt(op); nu = b.nu
     npg = length(mesh.non_conforming_facets_parents_ghost) * Int(mesh.ngl)^2
-    orph = (P === nothing || !P.lx) ? (ip = Int[], w = Float64[], gid = Int[], owner = Int[]) :
+    orph = (P === nothing || !P.lx) ? (ip = Int[], w = TFloat[], gid = Int[], owner = Int[]) :
            (ip = P.orph_ip, w = P.orph_w, gid = P.gip_x[npg + 1:end], owner = P.targets_x[npg + 1:end])
     d = (rank = rk, nranks = D.nranks, λ = λ, lscat = lscat, dirichlet_walls = HEVI_DIRICHLET_WALLS[],
          g = PhysicalConst{Float64}().g, m = D.m, rtol = sch.ws.rtol, maxiter = sch.ws.maxiter,
          npoin = D.npoin, nelem = D.nelem, ngl = D.ngl,
          ip2gip = Vector{Int}(mesh.ip2gip[1:D.npoin]), gip2ip = Vector{Int32}(mesh.gip2ip),
-         Minv = Vector{Float64}(params.Minv[1:D.npoin]), w = Array(D.w), invmult = Vector{Float64}(b.invmult),
+         Minv = Vector{TFloat}(params.Minv[1:D.npoin]), w = Array(D.w), invmult = Vector{TFloat}(b.invmult),
          beta = Array(D.beta), ibt = Array(D.ibt), vx = Array(D.vx), vy = Array(D.vy), vz = Array(D.vz), den = Array(D.den),
          wall = Vector{Bool}(Array(D.wall)), wallx = Vector{Bool}(Array(D.wallx)), wally = Vector{Bool}(Array(D.wally)),
-         cT = Array{Int32}(gc.cT), Gm = Array{Float64}(gc.Gm), DT = Matrix{Float64}(gc.DT),
+         cT = Array{Int32}(gc.cT), Gm = Array{TFloat}(gc.Gm), DT = Matrix{TFloat}(gc.DT),
          Bin = A.Bin, Bout = A.Bout, Bin_g = A.Bin_g, Bout_g = A.Bout_g, gtg = A.gtg, ggh = A.ggh,
          Sh = A.Sh, Sptr = A.Sptr, Scol = A.Scol, Sval = A.Sval, Sg = A.Sg,
          ctg = Vector{Int}(params.cache_ghost_c.send_targets), cgh = Vector{Int}(mesh.cgip_ghost),
@@ -1289,7 +1289,7 @@ function _schur_dump(D::SchurGPUData, sch, params, op, λ::Float64, lscat::Bool,
          beta_u = [Float64(op.beta[b.rep[u]]) for u = 1:nu], tpe_u = [_sch_tpe(op, b.rep[u], lqt) for u = 1:nu],
          WG_u = [op.wall[b.rep[u]] ? 0.0 : _sch_G(op, b.rep[u], lqt)[3] for u = 1:nu],
          drop = get(ENV, "JEXPRESSO_ALGSCHUR_DROP", "1.0e-3"),
-         ad_lvl = Vector{Int}(mesh.ad_lvl[1:D.nelem]), coords = Matrix{Float64}(mesh.coords[:, 1:D.npoin]),
+         ad_lvl = Vector{Int}(mesh.ad_lvl[1:D.nelem]), coords = Matrix{TFloat}(mesh.coords[:, 1:D.npoin]),
          B = Bh, HB = Array(HB), PB = Array(PB), PiB = Array(PiB))
     mkpath(dir)
     fn = joinpath(dir, "schur_rank$(rk).jls")
@@ -1303,7 +1303,7 @@ const _PCX_GHU = Ref{BitVector}(falses(0))     # ghost-hanging unknowns (for :gh
 
 # one point in detail on every rank holding it: masses, elements, and the diagonal of H_v split
 # into 1/(beta tpe), the buoyancy part and the Div M_z part (before the slave fold)
-function _pcx_point(pc, params, op, λ::Float64, xyz, masks)
+function _pcx_point(pc, params, op, λ::Real, xyz, masks)
     comm = params.mesh.parts.comm; rk = MPI.Comm_rank(comm)
     b = pc.base; nu = b.nu; mesh = params.mesh; X = mesh.coords; ngl = Int(mesh.ngl); conn = mesh.connijk
     names, ms, lvl, _ = masks
@@ -1370,7 +1370,7 @@ function _pcx_ops(pc, kind::Symbol)
 end
 
 # a variant of the rank's H_v and its LU (kind: :raw returns H_v without a factor)
-function _pcx_variant(pc, λ::Float64, kind::Symbol)
+function _pcx_variant(pc, λ::Real, kind::Symbol)
     b = pc.base; nu = b.nu; op = pc.op; lqt = _sch_lqt(op)
     β = [Float64(op.beta[b.rep[u]]) for u = 1:nu]
     tpe = [_sch_tpe(op, b.rep[u], lqt) for u = 1:nu]
@@ -1417,10 +1417,10 @@ function _pcx_variant(pc, λ::Float64, kind::Symbol)
     end
 end
 
-function _pcx_ritz(D::SchurGPUData, λ::Float64, lscat::Bool, masks, label; m::Int = 60)
+function _pcx_ritz(D::SchurGPUData, λ::Real, lscat::Bool, masks, label; m::Int = 60)
     comm = D.comm; rk = MPI.Comm_rank(comm); n = D.npoin
     m = min(m, length(D.hs))
-    Vb = CUDA.zeros(Float64, n, m + 1); Hm = zeros(m + 1, m)
+    Vb = CUDA.zeros(TFloat, n, m + 1); Hm = zeros(m + 1, m)
     v1 = view(Vb, :, 1); copyto!(v1, D.B)
     β = sqrt(max(_gpu_wdot(v1, v1, D), 0.0)); v1 .*= 1.0 / β
     mm = m
@@ -1465,7 +1465,7 @@ function _pcx_ritz(D::SchurGPUData, λ::Float64, lscat::Bool, masks, label; m::I
     return nothing
 end
 
-function _schur_pc_experiments(D::SchurGPUData, sch, params, op, λ::Float64, lscat::Bool)
+function _schur_pc_experiments(D::SchurGPUData, sch, params, op, λ::Real, lscat::Bool)
     comm = D.comm; rk = MPI.Comm_rank(comm)
     pc = sch.pc; ws = sch.ws
     H0, F0 = pc.Hv, pc.fac
@@ -1537,7 +1537,7 @@ function _schur_pc_experiments(D::SchurGPUData, sch, params, op, λ::Float64, ls
 end
 
 const SCHUR_STALL_N = Ref(0)
-function _schur_stall_diag(D::SchurGPUData, params, op, λ::Float64, rel)
+function _schur_stall_diag(D::SchurGPUData, params, op, λ::Real, rel)
     SCHUR_STALL_N[] += 1; SCHUR_STALL_N[] > 3 && return nothing
     comm = D.comm; rk = MPI.Comm_rank(comm); npoin = D.npoin
     _gpu_H!(D.W, D.X, D, λ)
@@ -1579,7 +1579,7 @@ end
 
 # The points where the stalled iterate is largest (one per rank): which other points sit at
 # the same coordinates (other ranks too), and how strongly H couples a unit pulse there.
-function _schur_point_probe(D::SchurGPUData, params, op, λ::Float64, x, hang, ghang, wall, shared, lvl)
+function _schur_point_probe(D::SchurGPUData, params, op, λ::Real, x, hang, ghang, wall, shared, lvl)
     comm = D.comm; rk = MPI.Comm_rank(comm); nr = MPI.Comm_size(comm); npoin = D.npoin
     mesh = params.mesh; X = mesh.coords; gid = mesh.ip2gip; A = _schur_ncmats(params)
     i = argmax(abs.(x))
@@ -1591,7 +1591,7 @@ function _schur_point_probe(D::SchurGPUData, params, op, λ::Float64, x, hang, g
     inscol = falses(npoin); for c in A.Scol; inscol[c] = true; end
     insg = falses(npoin); for c = 1:size(A.Sg, 2); A.Sg.colptr[c + 1] > A.Sg.colptr[c] && (insg[c] = true); end
     ibt = Array(D.ibt)
-    δ = CUDA.zeros(Float64, npoin); HP = CUDA.zeros(Float64, npoin)
+    δ = CUDA.zeros(TFloat, npoin); HP = CUDA.zeros(TFloat, npoin)
     seen = Set{Int}()
     for k = 1:nc
         g = round(Int, cand[5k - 4]); g in seen && continue; push!(seen, g)
@@ -1673,7 +1673,7 @@ function _schur_gpu_check(D::SchurGPUData, sch, params, op, λ, lscat)
     Pt = [sin(1.0e-3 * Float64(params.mesh.ip2gip[ip]) * 1.37) * 1.0e3 for ip = 1:npoin]
     H1 = zeros(npoin)
     schur_H!(H1, Pt, params, op, λ, sch.st)
-    H2 = Array(_gpu_H!(CUDA.zeros(Float64, npoin), CuArray(Pt), D, λ))
+    H2 = Array(_gpu_H!(CUDA.zeros(TFloat, npoin), CuArray(Pt), D, λ))
     Z1 = reshape(copy(Pt), npoin, 1)
     imex_precond_apply!(sch.pc, Z1, params, λ)
     Z2 = CuArray(Pt); _gpu_precond!(Z2, D, lscat)
@@ -1694,13 +1694,13 @@ function _schur_gpu_check(D::SchurGPUData, sch, params, op, λ, lscat)
         qa = (copy(xa), 2.0 .* xa, xa .+ 1.0); _gpu_project_n!(qa, D)
         re = (CUDA.rand(Float64, D.ngl, D.ngl, D.ngl, D.nelem), CUDA.rand(Float64, D.ngl, D.ngl, D.ngl, D.nelem),
               CUDA.rand(Float64, D.ngl, D.ngl, D.ngl, D.nelem))
-        ra = (CUDA.zeros(Float64, npoin), CUDA.zeros(Float64, npoin), CUDA.zeros(Float64, npoin)); _gpu_assemble_n!(ra, re, D)
-        r1 = CUDA.zeros(Float64, npoin); _gpu_assemble!(r1, re[2], D)
+        ra = (CUDA.zeros(TFloat, npoin), CUDA.zeros(TFloat, npoin), CUDA.zeros(TFloat, npoin)); _gpu_assemble_n!(ra, re, D)
+        r1 = CUDA.zeros(TFloat, npoin); _gpu_assemble!(r1, re[2], D)
         D.ncx = nothing
         pb = copy(xa); _gpu_project!(pb, D)
         qb = (copy(xa), 2.0 .* xa, xa .+ 1.0); _gpu_project_n!(qb, D)
-        rb = (CUDA.zeros(Float64, npoin), CUDA.zeros(Float64, npoin), CUDA.zeros(Float64, npoin)); _gpu_assemble_n!(rb, re, D)
-        r2 = CUDA.zeros(Float64, npoin); _gpu_assemble!(r2, re[2], D)
+        rb = (CUDA.zeros(TFloat, npoin), CUDA.zeros(TFloat, npoin), CUDA.zeros(TFloat, npoin)); _gpu_assemble_n!(rb, re, D)
+        r2 = CUDA.zeros(TFloat, npoin); _gpu_assemble!(r2, re[2], D)
         D.ncx = X
         rel(a, b) = gmax(maximum(abs, Array(a) .- Array(b))) / gmax(maximum(abs, Array(b)))
         e1 = rel(pa, pb); e3 = maximum(rel(qa[k], qb[k]) for k = 1:3)
@@ -1758,7 +1758,7 @@ function _fimp_coefs(op, npoin::Int)
     if c !== nothing && c.gen == FIMP_COEF_GEN[] && c.n == npoin && c.op === op
         return c
     end
-    up(x) = CuArray(Vector{Float64}(x))
+    up(x) = CuArray(Vector{TFloat}(x))
     LQ = op.slot[6] > 0; LP = op.slot[7] > 0
     old = c
     c = (gen = FIMP_COEF_GEN[], n = npoin, op = op,
@@ -1787,7 +1787,7 @@ function _fimp_wJ(D::SchurGPUData, params)
     c = _FIMP_WJ[]
     (c !== nothing && c[1] === D) && return c[2]
     mesh = params.mesh; ω = params.ω; Je = params.metrics.Je; N = D.ngl
-    w = zeros(Float64, N, N, N, D.nelem)
+    w = zeros(TFloat, N, N, N, D.nelem)
     @inbounds for e = 1:D.nelem, k = 1:N, j = 1:N, i = 1:N
         w[i, j, k, e] = ω[i] * ω[j] * ω[k] * Je[e, i, j, k]
     end
@@ -1894,7 +1894,7 @@ function _gpu_fimp!(du, u, params, op; dev::Bool = false)
     t = time()
     if dev
         qc = _fimp_qe_dev(params); qed = qc.q; mq = qc.m
-        Vd = [CuArray{Float64}(undef, npoin) for _ = 1:nimp]
+        Vd = [CuArray{TFloat}(undef, npoin) for _ = 1:nimp]
         for (q, ieq) in enumerate(vars)
             off = (ieq - 1) * npoin
             @cuda threads = 256 blocks = cld(npoin, 256) _kv_sub!(
@@ -1920,7 +1920,7 @@ function _gpu_fimp!(du, u, params, op; dev::Bool = false)
     cdq = LQ ? cc.cdq : cdt
     cgp = LP ? cc.cgp : cb; cpb = LP ? cc.cpb : cb
     cdp = LP ? cc.cdp : cdt
-    E = [CUDA.zeros(Float64, N, N, N, nelem) for _ = 1:nimp]
+    E = [CUDA.zeros(TFloat, N, N, N, nelem) for _ = 1:nimp]
     wJ = _fimp_wJ(D, params)
     t = _ft!(3, t)
     dummyV = Vd[sρ]
@@ -1954,7 +1954,7 @@ function _gpu_fimp!(du, u, params, op; dev::Bool = false)
 end
 
 # m = A^-1 r on the device (D.rx, D.ry, D.rz -> D.mx, D.my, D.mz), as in _gpu_H!
-function _gpu_ainv!(D::SchurGPUData, λ::Float64)
+function _gpu_ainv!(D::SchurGPUData, λ::Real)
     λ2g = λ^2 * PhysicalConst{Float64}().g
     D.mx .= D.rx; D.my .= D.ry
     D.mz .= D.rz .+ (-λ2g .* (D.vx .* D.rx .+ D.vy .* D.ry .+ D.vz .* D.rz)) ./ D.den
@@ -2001,11 +2001,11 @@ function _gpu_schur_setup_rhs!(rhs, st::SchurState, B::AbstractMatrix, params, o
 end
 
 # the P-driven momentum of schur_recover! on the device, then the host's pointwise recovery
-function _gpu_schur_momentum_P!(st::SchurState, P, params, op, λ::Float64)
+function _gpu_schur_momentum_P!(st::SchurState, P, params, op, λ::Real)
     sch = params.imex.schur
     D = _schur_gpu_data(params, op, sch)::SchurGPUData; _schur_gpu_coeffs!(D, op, sch.pc, λ)
     N = D.ngl; g = PhysicalConst{Float64}().g
-    Pd = CuArray(Vector{Float64}(P))
+    Pd = CuArray(Vector{TFloat}(P))
     D.Pb .= Pd ./ D.beta
     _gpu_project!(D.Pb, D)
     D.Pb .*= D.beta
@@ -2072,11 +2072,11 @@ end
 _rhs_gpu_data(params) = _schur_gpu_data(params, params.imex.op, params.imex.schur)::SchurGPUData
 
 # W[:, 1:nq] <- _ncm_project!(W[:, 1:nq]) on the device
-function _gpu_rhs_project!(W::Matrix{Float64}, nq::Int, params)
+function _gpu_rhs_project!(W::Matrix{TFloat}, nq::Int, params)
     D = _rhs_gpu_data(params)
     npoin = D.npoin
     t = time()
-    Wd = [CuArray{Float64}(undef, npoin) for _ = 1:nq]
+    Wd = [CuArray{TFloat}(undef, npoin) for _ = 1:nq]
     for q = 1:nq; copyto!(Wd[q], 1, W, (q - 1) * npoin + 1, npoin); end
     t = _rg!(1, t)
     for grp in Iterators.partition(1:nq, 3)
@@ -2097,7 +2097,7 @@ function _kperm!(E, R, q, add::Bool)
 end
 
 # RHS[:, 1:nq] = S Minv assemble(gather(rel)) for rhs!'s element array rel[iel,i,j,k,ieq]
-function _gpu_rhs_assemble!(RHS, rel::Array{Float64, 5}, nq::Int, params)
+function _gpu_rhs_assemble!(RHS, rel::Array{TFloat, 5}, nq::Int, params)
     D = _rhs_gpu_data(params)
     npoin = D.npoin; N = D.ngl; nelem = D.nelem
     size(rel, 1) == nelem || error("rhs gpu: element array has $(size(rel, 1)) elements, the device data $nelem")
@@ -2111,14 +2111,14 @@ function _gpu_rhs_assemble!(RHS, rel::Array{Float64, 5}, nq::Int, params)
         params.inputs[:bdy_fluxes] == true && !rhs_gpu_most_on(params) && _gpu_add_surface!(E, params)
     else
         Rd = CuArray(rel)
-        E = add ? collect(Ei) : [CuArray{Float64}(undef, N, N, N, nelem) for _ = 1:nq]
+        E = add ? collect(Ei) : [CuArray{TFloat}(undef, N, N, N, nelem) for _ = 1:nq]
         for q = 1:nq
             @cuda threads = (N, N, N) blocks = nelem _kperm!(E[q], Rd, q, add)
         end
     end
     _RHS_INV_E[] = nothing
     t = _rg!(4, t)
-    Rs = [CuArray{Float64}(undef, npoin) for _ = 1:nq]
+    Rs = [CuArray{TFloat}(undef, npoin) for _ = 1:nq]
     for grp in Iterators.partition(1:nq, 3)
         _gpu_assemble_n!(Tuple(Rs[grp]), Tuple(E[grp]), D)
     end
