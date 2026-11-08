@@ -42,3 +42,23 @@ Turning the profiling syncs off (`JEXPRESSO_HEVI_PROFILE=0`) is worth only 2-4%
 from 55-65% to 90%, i.e. the run is GPU-compute-bound, not sync-bound.
 Enabling the Schur preconditioner (`JEXPRESSO_SCHUR_GPU_NOPC=0`) is worse:
 34.4 vs 22.9 Krylov iterations, so the identity stays.
+
+## Update: the JEXPRESSO_PREC option (branch perf/fp32)
+
+`TFloat` now follows `JEXPRESSO_PREC` (default 64).  With that switch in place the
+FP32 build works through five more layers and then stops at a **dispatch** problem,
+not a type annotation:
+
+  _gpu_assemble_n! (schur_gpu.jl:761)   mul!(Rs[k], D.Bout, vec(relTs[k]))
+  -> LinearAlgebra.matmul generic path -> CuSparseMatrixCSR getindex -> "Scalar
+     indexing is disallowed" (CUSPARSE/array.jl:478).
+
+i.e. with Float32 operands `mul!` no longer hits CUDA.jl's cuSPARSE spmv method and
+falls back to the generic CPU implementation.  Both operands are CuVector{Float32}
+and D.Bout is CuSparseMatrixCSR{Float32,Int32}, so the fix is probably to call the
+explicit cuSPARSE form (or to make the sparse array Float32 *and* the vectors match
+whatever CUDA.jl expects) rather than relying on `mul!` dispatch.  Needs one more
+debug cycle.
+
+FP64 regression with the genericised code: PASS.  step 200 = 1.065 s/step vs 1.047
+before the change (same run, matched step), i.e. no regression on the default path.
