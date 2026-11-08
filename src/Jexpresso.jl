@@ -134,7 +134,7 @@ TInt   = Int64
 # JEXPRESSO_PREC=32 selects single precision for the whole solve (default 64).
 # Everything downstream keys off TFloat, including the device-layer annotations
 # genericised for this switch (schur_gpu/schur_dev/rhs_device/schur_gpu_ncx/schur_kernel).
-TFloat = get(ENV, "JEXPRESSO_PREC", "64") == "32" ? Float32 : Float64
+const TFloat = get(ENV, "JEXPRESSO_PREC", "64") == "32" ? Float32 : Float64
 cpu    = true
 
 using DocStringExtensions

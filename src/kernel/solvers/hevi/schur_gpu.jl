@@ -355,15 +355,15 @@ _csr(A::SparseMatrixCSC) = CuSparseMatrixCSR(SparseMatrixCSC{TFloat, Int32}(A))
 #-----------------------------------------------------------------------------
 function _kgrad!(r1, r2, r3, P, cT, Gm, DT, ::Val{N}) where {N}
     i = Int(threadIdx().x); j = Int(threadIdx().y); k = Int(threadIdx().z); e = Int(blockIdx().x)
-    Pel = CuStaticSharedArray(Float64, (N, N, N))
-    D   = CuStaticSharedArray(Float64, (N, N))
+    Pel = CuStaticSharedArray(TFloat, (N, N, N))
+    D   = CuStaticSharedArray(TFloat, (N, N))
     @inbounds begin
         Pel[i, j, k] = P[cT[i, j, k, e]]
         k == 1 && (D[i, j] = DT[i, j])
     end
     sync_threads()
     @inbounds begin
-        a = 0.0; b = 0.0; c = 0.0
+        a = zero(TFloat); b = zero(TFloat); c = zero(TFloat)
         for m = 1:N
             a += D[i, m] * Pel[m, j, k]
             b += D[j, m] * Pel[i, m, k]
@@ -378,22 +378,22 @@ end
 
 function _kdiv!(r, vx, vy, vz, wall, wallx, wally, cT, Gm, DT, ::Val{N}) where {N}
     i = Int(threadIdx().x); j = Int(threadIdx().y); k = Int(threadIdx().z); e = Int(blockIdx().x)
-    Mx = CuStaticSharedArray(Float64, (N, N, N))
-    My = CuStaticSharedArray(Float64, (N, N, N))
-    Mz = CuStaticSharedArray(Float64, (N, N, N))
-    D  = CuStaticSharedArray(Float64, (N, N))
+    Mx = CuStaticSharedArray(TFloat, (N, N, N))
+    My = CuStaticSharedArray(TFloat, (N, N, N))
+    Mz = CuStaticSharedArray(TFloat, (N, N, N))
+    D  = CuStaticSharedArray(TFloat, (N, N))
     @inbounds begin
         ip = cT[i, j, k, e]
-        Mx[i, j, k] = wallx[ip] ? 0.0 : vx[ip]
-        My[i, j, k] = wally[ip] ? 0.0 : vy[ip]
-        Mz[i, j, k] = wall[ip]  ? 0.0 : vz[ip]
+        Mx[i, j, k] = wallx[ip] ? zero(TFloat) : vx[ip]
+        My[i, j, k] = wally[ip] ? zero(TFloat) : vy[ip]
+        Mz[i, j, k] = wall[ip]  ? zero(TFloat) : vz[ip]
         k == 1 && (D[i, j] = DT[i, j])
     end
     sync_threads()
     @inbounds begin
-        axξ = 0.0; axη = 0.0; axζ = 0.0
-        ayξ = 0.0; ayη = 0.0; ayζ = 0.0
-        azξ = 0.0; azη = 0.0; azζ = 0.0
+        axξ = zero(TFloat); axη = zero(TFloat); axζ = zero(TFloat)
+        ayξ = zero(TFloat); ayη = zero(TFloat); ayζ = zero(TFloat)
+        azξ = zero(TFloat); azη = zero(TFloat); azζ = zero(TFloat)
         for m = 1:N
             dξm = D[i, m]; dηm = D[j, m]; dζm = D[k, m]
             axξ += dξm * Mx[m, j, k]; axη += dηm * Mx[i, m, k]; axζ += dζm * Mx[i, j, m]
@@ -1816,26 +1816,26 @@ function _kfimp!(r1, r2, r3, r4, r5, r6, r7, Vr, Vu, Vv, Vw, Vt, Vq, Vp,
                  beta, grho, gq, gp, tb, qb, pb, dtx, dty, dtz, dqx, dqy, dqz, dpx, dpy, dpz,
                  wall, wallx, wally, wJ, cT, Gm, DT, g, ::Val{N}, ::Val{LQ}, ::Val{LP}) where {N, LQ, LP}
     i = Int(threadIdx().x); j = Int(threadIdx().y); k = Int(threadIdx().z); e = Int(blockIdx().x)
-    Mx = CuStaticSharedArray(Float64, (N, N, N))
-    My = CuStaticSharedArray(Float64, (N, N, N))
-    Mz = CuStaticSharedArray(Float64, (N, N, N))
-    Pp = CuStaticSharedArray(Float64, (N, N, N))
-    D  = CuStaticSharedArray(Float64, (N, N))
+    Mx = CuStaticSharedArray(TFloat, (N, N, N))
+    My = CuStaticSharedArray(TFloat, (N, N, N))
+    Mz = CuStaticSharedArray(TFloat, (N, N, N))
+    Pp = CuStaticSharedArray(TFloat, (N, N, N))
+    D  = CuStaticSharedArray(TFloat, (N, N))
     @inbounds begin
         ip = cT[i, j, k, e]
         dp = beta[ip] * Vt[ip] + grho[ip] * Vr[ip]
         LQ && (dp += gq[ip] * Vq[ip])
         LP && (dp += gp[ip] * Vp[ip])
-        Mx[i, j, k] = wallx[ip] ? 0.0 : Vu[ip]
-        My[i, j, k] = wally[ip] ? 0.0 : Vv[ip]
-        Mz[i, j, k] = wall[ip]  ? 0.0 : Vw[ip]
+        Mx[i, j, k] = wallx[ip] ? zero(TFloat) : Vu[ip]
+        My[i, j, k] = wally[ip] ? zero(TFloat) : Vv[ip]
+        Mz[i, j, k] = wall[ip]  ? zero(TFloat) : Vw[ip]
         Pp[i, j, k] = dp
         k == 1 && (D[i, j] = DT[i, j])
     end
     sync_threads()
     @inbounds begin
-        axξ = 0.0; axη = 0.0; axζ = 0.0; ayξ = 0.0; ayη = 0.0; ayζ = 0.0
-        azξ = 0.0; azη = 0.0; azζ = 0.0; pξ = 0.0; pη = 0.0; pζ = 0.0
+        axξ = zero(TFloat); axη = zero(TFloat); axζ = zero(TFloat); ayξ = zero(TFloat); ayη = zero(TFloat); ayζ = zero(TFloat)
+        azξ = zero(TFloat); azη = zero(TFloat); azζ = zero(TFloat); pξ = zero(TFloat); pη = zero(TFloat); pζ = zero(TFloat)
         for m = 1:N
             dξ = D[i, m]; dη = D[j, m]; dζ = D[k, m]
             axξ += dξ * Mx[m, j, k]; axη += dη * Mx[i, m, k]; axζ += dζ * Mx[i, j, m]
@@ -1943,7 +1943,7 @@ function _gpu_fimp!(du, u, params, op; dev::Bool = false)
         LQ ? E[sq] : E[sθ], LP ? E[sp] : E[sθ],
         Vd[sρ], Vd[su], Vd[sv], Vd[sw], Vd[sθ], LQ ? Vd[sq] : dummyV, LP ? Vd[sp] : dummyV,
         cb, cgr, cgq, cgp, ctb, cqb, cpb, cdt[1], cdt[2], cdt[3], cdq[1], cdq[2], cdq[3], cdp[1], cdp[2], cdp[3],
-        D.wall, D.wallx, D.wally, wJ, D.cT, D.Gm, D.DT, PhysicalConst{Float64}().g, Val(N), Val(LQ), Val(LP))
+        D.wall, D.wallx, D.wally, wJ, D.cT, D.Gm, D.DT, TFloat(PhysicalConst{Float64}().g), Val(N), Val(LQ), Val(LP))
     t = _ft!(4, t)
     for grp in Iterators.partition(1:nimp, 3)                # rows into the (now free) state arrays
         _gpu_assemble_n!(Tuple(Vd[grp]), Tuple(E[grp]), D)

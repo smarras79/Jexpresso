@@ -115,3 +115,46 @@ So the "FP32" run so far is a hybrid; real speed needs those converted as a set.
    with the accumulators in the same kernel, one kernel at a time, compiling between.
 3. Only then re-measure; the 55x slowdown is a hybrid-mode artefact and says nothing about
    the achievable FP32 speed.
+
+## Third round: `const TFloat` was the missing switch, but FP32 is still slow and still NaNs
+
+### Fixed: `TFloat` had to be `const`
+`TFloat = get(ENV,...)` was a plain (non-const) module global.  Julia cannot use a
+non-const global in a TYPE POSITION, so `CuStaticSharedArray(TFloat, ...)` inside a
+`@cuda` kernel became a dynamic call:
+    InvalidIRError: _kfimp!(::CuDeviceArray{Float32,4}, ...)
+    Reason: unsupported dynamic function invocation (call to setindex!)
+Making it `const TFloat = get(ENV, "JEXPRESSO_PREC", "64") == "32" ? Float32 : Float64`
+fixes that; the kernel compiles.  `const` is safe here because the env is read once at
+load (there is exactly one assignment to TFloat in the tree).
+
+### Changed: the three element kernels are now Float32 end to end
+`_kgrad!`, `_kdiv!`, `_kfimp!` in schur_gpu.jl:
+  * 11 x `CuStaticSharedArray(Float64, ...)` -> `CuStaticSharedArray(TFloat, ...)`
+  * 18 x `= 0.0` / `? 0.0 :` accumulator initialisers -> `zero(TFloat)`
+    (note: the last initialiser on a line has NO trailing `;`, so a `=\s*0\.0;` regex
+    misses it -- both forms are needed)
+  * the `g` kernel argument: `PhysicalConst{Float64}().g` -> `TFloat(...)`, otherwise
+    `w*g*Vr[ip]` is Float64 and writing it back into a Float32 array is the same
+    setindex! error.
+
+### Negative result: that did NOT make it faster
+Still **57 s/step** (FP64: 1.065).  So the 55x slowdown is NOT in the element sweeps.
+It has to be elsewhere -- the microphysics/physics kernels that still instantiate
+`PhysicalConst{Float64}`/`MicrophysicalConst{Float64}` (rhs_device.jl:693 kernel
+signature, :983 and :986), or generic fallbacks in the Float32 CuArray operations
+(the same `mul!`-dispatch class of problem that produced the scalar-indexing errors).
+
+### Still NaN
+`CRASH GUARD at t=8`, `BAD RHS` -> the explicit RHS still produces NaN in step 4,
+localised to z = 17.7..25 km and dominated by the horizontal momentum components.
+Neither the SGS fRi clamp nor the element-kernel conversion changed that.
+
+### State of the branch
+Everything above is committed but **FP32 is not usable**: it NaNs at t=8 and runs 55x
+slower than FP64.  FP64 is unaffected (TFloat = Float64, and the `const` change is
+behaviour-neutral).  Remaining work, in order:
+  1. per-field finiteness probe (name the first equation that goes bad, not just `all`)
+  2. `PhysicalConst`/`MicrophysicalConst` -> TFloat in the device kernels (rhs_device
+     :693/:983/:986) -- this is also the most likely remaining source of the 55x
+  3. find the generic fallbacks: any Float32 CuArray op that does not hit a CUDA method
