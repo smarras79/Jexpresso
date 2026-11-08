@@ -159,7 +159,7 @@ function _gpu_rhs_inviscid!(params)
     lmoist = params.inputs[:lmoist]::Bool
     llst = lmoist && params.inputs[:LST]::Bool
     lrad = lmoist && (any(!iszero, mp.flux_lw) || any(!iszero, mp.flux_sw))
-    PC = PhysicalConst{Float64}()
+    PC = PhysicalConst{TFloat}()
     NU = UV_NUDGE
     P = _InvPar(PC.g, PC.cp, 19000.0, Float64(params.zmax), 1 / 120.0, 1.0e-4,
                 _gigales_const(:GIGALES_SPONGE), _gigales_const(:GIGALES_SPONGE_PRIMITIVE),
@@ -699,7 +699,7 @@ end
 const MICRO_DT_TOL = TFloat === Float32 ? 1.0e-3 : 1.0e-4
 
 function _jk_micro!(ip, Q, qe, z, Tabs, qn, qc, qi, qr, qs, qg, Pr, Ps, Pg, Smic, qsatt,
-                    MC::MicrophysicalConst{Float64}, PC::PhysicalConst{Float64})
+                    MC::MicrophysicalConst{TFloat}, PC::PhysicalConst{TFloat})
     @inbounds begin
         T00n = MC.T00n; T0n = MC.T0n; T00p = MC.T00p; T0p = MC.T0p; T00g = MC.T00g; T0g = MC.T0g
         Lc = MC.Lc; Lf = MC.Lf; Ls = MC.Ls
@@ -989,10 +989,10 @@ function _gpu_rhs_front!(u, params)
         _free!(wd)
     end
     M = ntuple(_ -> JACC.zeros(_jb(), TFloat, npoin), length(_MP_FIELDS))
-    _jfor(_jk_micro!, npoin, Q, qd, zd, M..., MicrophysicalConst{Float64}(), PhysicalConst{Float64}())
+    _jfor(_jk_micro!, npoin, Q, qd, zd, M..., MicrophysicalConst{TFloat}(), PhysicalConst{TFloat}())
     if params.inputs[:lprecip] == true
         E = ntuple(_ -> JACC.zeros(_jb(), TFloat, N, N, N, nelem), 7)
-        MC = MicrophysicalConst{Float64}()
+        MC = MicrophysicalConst{TFloat}()
         _jfor(_jk_precip!, N * N * N * nelem, E[5], E[6], E[7], M[8], M[9], M[10], M[4], Q, D.cT, D.Gm, D.DT,
               MC.Lc, MC.Ls, Val(N))
         _rhs_add_E!(E)
@@ -1286,7 +1286,7 @@ function _gpu_rhs_most!(params)
     nn = length(mn.ip0)
     nn == 0 && return nothing
     N = Int(params.mesh.ngl)
-    PC = PhysicalConst{Float64}()
+    PC = PhysicalConst{TFloat}()
     M = _MostPar(PC.pref, PC.cpoverR, PC.cp, PC.g, PC.karman, PC.ε_ratio, PC.salt_factor,
                  MOST_U_MIN[], MOST_ZETA_MIN[], MOST_ZETA_MAX[], MOST_MAXITER[], MOST_RELAX[],
                  2e-4, 2e-4, get(params.inputs, :most_moisture_flux, true)::Bool, MOST_SFC_CCM[])

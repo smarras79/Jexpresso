@@ -187,3 +187,45 @@ failure) and computing something invalid there.  The next step is to time the RH
 stages (the `@timeit_debug` table via JEXPRESSO_ALLOC_SUMMARY=1, which lists
 rhs_front_gpu / viscous_rhs_el / DSS_global_RHS / inviscid_rhs_el) in FP32 and compare
 against FP64 -- a stage that is 50x slower is the one to read line by line.
+
+## Fifth round: the device path now has NO Float64 left -- and the NaN survives
+
+### Full-tree Float64 census (2084 occurrences, only these were on the device path)
+* `CuStaticSharedArray(Float64, ...)` x11 in `_kgrad!`/`_kdiv!`/`_kfimp!`  -> ALL converted
+* device allocations (`CUDA.zeros(Float64`, `JACC.zeros(..., Float64`, `CuArray{Float64}`)
+  -> none left outside the test file, `filter_gpu_step.jl` (FILTER_GPU=0) and
+  `w2_budget.jl` (W2_BUDGET=false)
+* `_jk_micro!` kernel signature `MC::MicrophysicalConst{Float64}, PC::PhysicalConst{Float64}`
+  (rhs_device.jl:702) plus its instantiation sites -> converted to TFloat, so the
+  saturation-adjustment Newton loop finally runs in single precision (pair this with
+  MICRO_DT_TOL above).
+* Everything else (couplingStructs 221, build_rad 151, 2D_3D_structures 92,
+  extra_amr_matrices 87, les_statistics 76, Projection 54, write_output 54, ...) is
+  host-side: radiation, I/O, AMR matrices, statistics.  Those SHOULD stay Float64.
+* `rhs.jl`'s remaining hits are the host fallbacks (`inviscid_rhs_el!`, `viscous_rhs_el!`
+  with `qe::Matrix{Float64}`) which the GPU path does not call, plus `T = Float64` at
+  rhs.jl:635 which is unused.
+
+### Stage timing (dt=0.5, 8 steps, JIT only 2 steps skipped -- READ THE CAVEAT)
+  viscous_rhs_el  45 calls  73.7 s      FP64 equivalent 0.60 s   -> 123x
+  inviscid_rhs_el 45 calls  72.7 s      FP64 equivalent 0.21 s   -> 346x
+  rhs_front_gpu   45 calls  72.6 s      FP64 equivalent 1.02 s   ->  71x
+  DSS_global_RHS  45 calls  72.1 s      FP64 equivalent 0.41 s   -> 176x
+All four land on 1.6 s/call, i.e. the penalty is UNIFORM across four different kernels,
+which says it is a common per-call cost, not any one stage's arithmetic.
+
+### IMPORTANT CAVEAT on every "xx times slower" number so far
+The profile block skipped only 2 steps (`JEXPRESSO_HEVI_PROFILE_SKIP=2`) because the run
+dies at step 4 (dt=2) / 16 (dt=0.5), and the `s/step` figures come from steps 2-3. Those
+steps still carry most of the lazy GPU JIT.  So 57 s / 85 s per step are NOT steady-state
+numbers and the 55x/85x factors are unreliable.  A trustworthy measurement needs the run
+to survive a few hundred steps -- i.e. the NaN has to be fixed first.
+
+### Where the NaN stands after all of the above
+Still `CRASH GUARD at t=8 s`, still `BAD RHS` (the vector entering the Schur solve is
+already NaN), still z = 17.7..25 km, still mostly horizontal momentum.  Eliminated one by
+one: Schur solve + recovery (probe), element kernels, SGS fRi, micro convergence
+tolerance, micro precision.  The remaining lead is the explicit RHS at those nodes.
+
+**Priority for the next session: fix the NaN, then measure.** Until the run survives a few
+hundred steps, no speed conclusion is meaningful.
