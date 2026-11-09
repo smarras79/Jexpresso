@@ -76,3 +76,19 @@ Launchers on supertang (`~/gigales_imex_runs/`):
 `launch_KRY_TOL10.sh`, `launch_KRY_BOTH.sh` (100 steps each) and
 `launch_KRY_VAL10.sh` / `launch_KRY_VALREF.sh` (the 1.5 h pair).
 Diagnostic comparison tool: `diag_diff.sh <TAG_A> <TAG_B>` (row-by-row qn_profile + gstats).
+
+## Correction: steady-state allocation is ~4x lower than the 100-step figure
+The 100-step profiling windows (and the `[rhs timers]` alloc column) include lazy JIT and are
+therefore inflated.  Over 2700 steps the process-wide numbers are:
+
+| | rtol 1e-4 | rtol 1e-3 |
+|---|---|---|
+| process time | 2861.0 s | 2530.6 s |
+| allocations | 1.39 G / 135.0 GiB | 1.11 G / 127.0 GiB |
+| **per step** | **515 k / 51 MB** | **411 k / 48 MB** |
+
+So the earlier "1.23 M allocations / 85 MB per step" (and the 182 M / 12.5 GiB over 100 steps
+used in `perf_alloc_20261109.md`) are **JIT-contaminated**; the honest steady-state figures
+are ~500 k allocations and ~50 MB per step.  The *relative* effect of the viscous-scratch fix
+is unchanged (it was measured in a same-window A/B), but the absolute allocation budget of a
+step is half of what the short runs suggest.
