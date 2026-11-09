@@ -170,6 +170,13 @@ const HEVI_PROF_ALL   = Ref(false)
 # compiles the RHS chain, so counting them inflates every row -- and rhs! most
 # of all, which is exactly the row the other numbers are judged against.
 const HEVI_PROF_SKIP  = Ref(10)
+# --- gap instrumentation (bench session): where the step time NOT spent inside
+# rhs!/f_imp/column-solve goes. Filled by _ark_gap! in ark.jl under
+# JEXPRESSO_HEVI_PROFILE=1; printed by hevi_profile_report! below.
+const ARK_GAP_NAMES = ("filter", "f after filter (FSAL)", "stage combine axpy",
+                       "monitor/tail", "wb begin", "wb stage", "wb combine/finish", "gc pause")
+const ARK_GAPT = zeros(length(ARK_GAP_NAMES))
+const ARK_GAPN = zeros(Int, length(ARK_GAP_NAMES))
 # Positional, so it has to be kept in step with the field list above by hand --
 # adding a counter and forgetting this line is a MethodError at load, which is
 # how the schur setup/recover counters announced themselves.
@@ -194,6 +201,7 @@ function hevi_profile_reset!()
     P.t_red = 0.0;   P.n_red = 0
     P.t_srhs = 0.0;  P.n_srhs = 0
     P.t_srec = 0.0;  P.n_srec = 0
+    fill!(ARK_GAPT, 0.0); fill!(ARK_GAPN, 0)
     return nothing
 end
 
@@ -215,6 +223,7 @@ function hevi_profile_report!()
     # the printing is restricted.
     if !(HEVI_PROF_ALL[] || HEVI_PROF_RANK[] == 0)
         hevi_profile_reset!()
+        fill!(SCHUR_SUBT, 0.0); fill!(SCHUR_SUBN, 0); fill!(JE_MPI_WAIT, 0.0)
         return nothing
     end
     ns = P.n_step
@@ -246,6 +255,17 @@ function hevi_profile_report!()
             row("  schur setup",   P.t_srhs, P.n_srhs)
             row("  schur recover", P.t_srec, P.n_srec)
         end
+        if any(>(0), SCHUR_SUBN)
+            io = IOBuffer()
+            Base.print(io, "   │   -- Schur sweeps, rank ", HEVI_PROF_RANK[], " (s/step, calls/step) --\n  ")
+            for k in eachindex(SCHUR_SUBNAMES)
+                SCHUR_SUBN[k] > 0 && Base.print(io, " ", SCHUR_SUBNAMES[k], " ",
+                    round(SCHUR_SUBT[k] / ns; digits = 3), " (", round(SCHUR_SUBN[k] / ns; digits = 1), ")")
+            end
+            Base.print(io, "\n")
+            Base.print(String(take!(io))); Base.flush(stdout)
+            fill!(SCHUR_SUBT, 0.0); fill!(SCHUR_SUBN, 0)
+        end
         sub = (P.t_mv + P.t_pc + P.t_orth + P.t_red + P.t_srhs + P.t_srec) / ns
         Base.print("   │ ", rpad("  sub-accounted", 16), " " ^ 30,
                    lpad(string(round(sub; digits = 4)), 9), " s/step  of ",
@@ -256,6 +276,44 @@ function hevi_profile_report!()
     Base.print("   │ ", rpad("measured step", 16), " " ^ 30,
                lpad(string(round(tot; digits = 4)), 9), " s/step",
                "   gap ", round(tot - acc; digits = 4), " s\n")
+    # the instrumented gap pieces (_ark_gap! in ark.jl); only printed when the
+    # instrumented ark.jl is loaded and has run
+    if sum(ARK_GAPN) > 0
+        g = ARK_GAPT ./ ns
+        Base.print("   │   -- gap breakdown (instrumented, synchronised) --\n")
+        for k in eachindex(ARK_GAP_NAMES)
+            ARK_GAPN[k] > 0 || continue
+            Base.print("   │ ", rpad("  " * ARK_GAP_NAMES[k], 24),
+                       lpad(string(round(g[k]; digits = 4)), 9), " s/step\n")
+        end
+        Base.print("   │ ", rpad("  sum of pieces", 24),
+                   lpad(string(round(sum(g); digits = 4)), 9), " s/step\n")
+    end
+    # load balance: what this rank waits for in the halo exchanges and reductions
+    let A = SCHUR_NC_MATS[], wa = JE_MPI_WAIT[1] / ns, ws = JE_MPI_WAIT[2] / ns, wr = P.t_red / ns
+        Base.print(string("   │ [load] rank ", HEVI_PROF_RANK[],
+                   A === nothing ? "" : string(": nE ", A.nE, " npoin ", A.npoin, " nc facets ", length(A.ncf),
+                                                 " hanging rows ", length(A.Sh)),
+                   " | wait assemble ", round(wa; digits = 3), " sendrecv ", round(ws; digits = 3),
+                   " allreduce ", round(wr; digits = 3), " | busy ", round(tot - wa - ws - wr; digits = 3),
+                   " of ", round(tot; digits = 3), " s/step\n"))
+        Base.flush(stdout)
+    end
+    fill!(JE_MPI_WAIT, 0.0)
+    # rhs!'s own @timeit_debug table for this window (JEXPRESSO_ALLOC_SUMMARY=1), on the
+    # ranks in JEXPRESSO_TIMER_RANKS (default "0")
+    if timeit_debug_enabled()
+        rks = [parse(Int, x) for x in split(get(ENV, "JEXPRESSO_TIMER_RANKS", "0"), ",") if !isempty(strip(x))]
+        if HEVI_PROF_RANK[] in rks
+            io = IOBuffer()
+            Base.print(io, "   │ [rhs timers] rank ", HEVI_PROF_RANK[], ", ", ns, " steps:\n")
+            show(io, JEXPRESSO_TIMER; sortby = :time, compact = true,
+                 allocations = get(ENV, "JEXPRESSO_TIMER_ALLOCS", "0") == "1")
+            Base.print(io, "\n")
+            Base.print(String(take!(io))); Base.flush(stdout)
+        end
+        TimerOutputs.reset_timer!(JEXPRESSO_TIMER)
+    end
     Base.print("   └", "─" ^ 60, "\n")
     Base.flush(stdout)
     hevi_profile_reset!()
@@ -466,6 +524,13 @@ at startup. An explicit integrator is unaffected either way and keeps p4est.
 adaptation invalidates the column topology mid-run; it is not repeated here.
 """
 function check_columnar_partition(inputs, comm, scheme::AbstractString)
+    # diagnostics only: JEXPRESSO_ALLOW_SFC=1 lets a split scheme start on the p4est
+    # space-filling-curve partition so the multiplicity defect can be measured
+    get(ENV, "JEXPRESSO_ALLOW_SFC", "0") == "1" && return nothing
+    # :algebraic needs no columns, and the operator is partition-independent once the
+    # column topology only takes floor-to-lid columns as whole (A v checked equal on
+    # 1/3/6 ranks of the p4est partition).
+    Symbol(get(inputs, :imex_precond, :column)) === :algebraic && return nothing
 
     # One rank is one partition: there are no rank-shared nodes for the
     # multiplicities to disagree at, and no columns to split.
@@ -514,6 +579,10 @@ The rank-local view of the global column structure.
   `ncolg`     total number of global columns
   `nsplit`    number of local columns this rank holds only part of
 """
+# Static non-conforming AMR (:imex_allow_static_amr): tolerate coincident nodes in
+# build_column_topology and find the floor/lid wall nodes by z, not by column level.
+const HEVI_RELAXED_TOPOLOGY = Ref(false)
+
 struct ColumnTopology
     nlev::Int
     ncol::Int
@@ -629,7 +698,9 @@ function build_column_topology(mesh, comm; rtol::Real = 1.0e-6)
     toly = rtol * Ly
 
     xcat = global_catalogue(x, comm, tolx; label = "x")
+    _amrt!("        columns: x catalogue")
     ycat = global_catalogue(y, comm, toly; label = "y")
+    _amrt!("        columns: x/y catalogues")
     nx, ny = length(xcat), length(ycat)
     ncolg  = nx * ny
 
@@ -675,7 +746,18 @@ function build_column_topology(mesh, comm; rtol::Real = 1.0e-6)
     end
     nloc_max = isempty(members) ? 0 : maximum(length, members)
     nlev_g   = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(nloc_max, MPI.MAX, comm) : nloc_max
-    whole    = all(m -> length(m) == nlev_g, members)
+    # "Whole" must also mean floor-to-lid: on a p4est partition that cuts the mesh
+    # into horizontal slabs every rank holds the SAME number of levels per column, and
+    # without the extent test the slab's own bottom and top became levels 1 and nlev
+    # -- i.e. the floor and lid -- so the operator put free-slip walls on the rank
+    # boundaries (A v off by 99% next to them on 3 and 6 ranks, 10x2 GIGALES mesh).
+    ztolw    = rtol * max(Float64(mesh.zmax - mesh.zmin), eps())
+    spans(m) = begin
+        c = gcol_of[m[1]]
+        zl, zh = extrema(@view z[m])
+        abs(zl - zbot[c]) <= ztolw && abs(zh - ztop[c]) <= ztolw
+    end
+    whole    = all(m -> length(m) == nlev_g && spans(m), members)
     whole    = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(Int(whole), MPI.MIN, comm) == 1 : whole
 
     if whole
@@ -692,14 +774,24 @@ function build_column_topology(mesh, comm; rtol::Real = 1.0e-6)
             span = ztop[c] - zbot[c]
             ζ[ip] = span > 0 ? (z[ip] - zbot[c]) / span : 0.0
         end
+        _amrt!("        columns: column members, extents")
         ζcat = global_catalogue(ζ, comm, rtol; label = "normalised height")
+        _amrt!("        columns: height catalogue")
         nlev = length(ζcat)
 
         node = zeros(Int, nlev, ncol)
+        nskip = 0
         @inbounds for ip = 1:npoin
             ic = slot[gcol_of[ip]]
             il = catalogue_index(ζcat, ζ[ip])
             if node[il, ic] != 0 && node[il, ic] != ip
+                # Static AMR (:imex_allow_static_amr): a hanging node can sit exactly on a
+                # node of the coarse neighbour. Keep the first; the column operator then
+                # ignores that coupling, which only makes the preconditioner approximate.
+                if HEVI_RELAXED_TOPOLOGY[]
+                    nskip += 1
+                    continue
+                end
                 error("HEVI: two distinct local nodes ($(node[il,ic]) and $ip) landed in the same ",
                       "(column $(present[ic]), level $il) slot. The mesh is not a clean vertical ",
                       "extrusion, or rtol=$rtol is too coarse for its horizontal spacing.")
@@ -708,6 +800,9 @@ function build_column_topology(mesh, comm; rtol::Real = 1.0e-6)
         end
     end
 
+    if HEVI_RELAXED_TOPOLOGY[] && !whole && MPI.Comm_rank(comm) == 0
+        println(" # relaxed column topology (static AMR): ", nskip, " coincident node(s) left out of the columns")
+    end
     nheld  = [count(!iszero, @view node[:, ic]) for ic = 1:ncol]
     nsplit = count(<(nlev), nheld)
 

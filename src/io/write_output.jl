@@ -53,6 +53,10 @@ end
 function call_user_uout(uout, u, qe, mp, ET, npoin, nvar, noutvar; μ_dsgs_pnode=nothing)
 
     if function_exists(@__MODULE__, :user_uout!)
+        # JEXPRESSO_DEV_STORAGE=1: the microphysics fields live on the device and
+        # user_uout! reads them per point on the host, so hand it a host view
+        # (one D2H per field, output time only).  No-op for host allocation.
+        mp = host_microphysics(mp)
         for ip=1:npoin
             user_uout!(ip, ET, @view(uout[ip,1:noutvar]), @view(u[ip,:]), @view(qe[ip,:]);
                        mp=mp, μ_dsgs_pnode=μ_dsgs_pnode)
@@ -243,6 +247,13 @@ function write_output(SD, sol, uaux, t, iout,  mesh::St_mesh, mp,
                       outformat::VTK;
                       nvar=1, qexact=zeros(1,nvar), case="",
                       μ_dsgs_pnode=nothing, schlieren=nothing)
+
+    # _DBG_OUT: 打印送进写盘的状态 checksum
+    let _q = sol isa AbstractArray ? sol : (hasproperty(sol, :u) ? sol.u : nothing)
+        _q === nothing || println_rank(" [dbg out] t=", t, " iter=", iout,
+            " sum1000=", sum(@view _q[1:min(length(_q), 1000)]),
+            " q1=", _q[1], " qend=", _q[end])
+    end
 
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
@@ -1297,6 +1308,180 @@ Optional (auto-detected from `simulation.pvd` if absent):
 Each MPI rank reads its own piece file `iter_N/iter_N_<part>.vtu`
 where `part = MPI.Comm_rank + 1`.
 """
+# --- restart on a DIFFERENT rank count -------------------------------------------
+# The dump has one piece per writing rank (iter_N/iter_N_k.vtu). On another rank count
+# each rank reads the pieces whose bounding box overlaps its own points and maps them by
+# COORDINATES: a 1 mm lattice key with the 26 neighbours searched (the same node can
+# differ in the last bits between partitions) and, failing that, shifted by the
+# horizontal period (a seam node may carry x = xmin or xmax depending on its element).
+function _vtk_dump_pieces(vtk_dir, iout)
+    d  = joinpath(vtk_dir, "iter_$(iout)")
+    rx = Regex("^iter_$(iout)_(\\d+)\\.vtu\$")
+    fs = [f for f in readdir(d) if occursin(rx, f)]
+    sort!(fs; by = f -> parse(Int, match(rx, f)[1]))
+    return [joinpath(d, f) for f in fs]
+end
+
+function _vtk_gather_pieces(files, names, mesh, comm)
+    pad = 1.0
+    xmin, xmax = extrema(mesh.x); ymin, ymax = extrema(mesh.y); zmin, zmax = extrema(mesh.z)
+    Lx = MPI.Allreduce(xmax, MPI.MAX, comm) - MPI.Allreduce(xmin, MPI.MIN, comm)
+    Ly = MPI.Allreduce(ymax, MPI.MAX, comm) - MPI.Allreduce(ymin, MPI.MIN, comm)
+    out = Dict(n => Float64[] for n in names); xyz = Float64[]; nread = 0
+    for f in files
+        c, _ = read_vtu_point_data(f, ["__coords__"])
+        X = c["__coords__"]
+        px = @view X[1:3:end]; py = @view X[2:3:end]; pz = @view X[3:3:end]
+        # overlap test, periodic in x and y (a seam piece may sit at the far side)
+        okx = any(s -> maximum(px) + s >= xmin - pad && minimum(px) + s <= xmax + pad, (0.0, Lx, -Lx))
+        oky = any(s -> maximum(py) + s >= ymin - pad && minimum(py) + s <= ymax + pad, (0.0, Ly, -Ly))
+        okz = maximum(pz) >= zmin - pad && minimum(pz) <= zmax + pad
+        (okx && oky && okz) || continue
+        v, _ = read_vtu_point_data(f, vcat(names, ["__coords__"]))
+        for nm in names; append!(out[nm], Float64.(v[nm])); end
+        append!(xyz, Float64.(v["__coords__"]))
+        nread += 1
+    end
+    return out, xyz, nread, Lx, Ly
+end
+
+function _vtk_coord_map(xyz, mesh, Lx, Ly)
+    h = 1.0e-3
+    key(x, y, z) = (round(Int, x / h), round(Int, y / h), round(Int, z / h))
+    D = Dict{NTuple{3,Int}, Int}(); sizehint!(D, length(xyz) ÷ 3)
+    for j = 1:length(xyz) ÷ 3
+        D[key(xyz[3j-2], xyz[3j-1], xyz[3j])] = j
+    end
+    function find(x, y, z)
+        k = key(x, y, z)
+        j = get(D, k, 0); j > 0 && return j
+        for a = -1:1, b = -1:1, c = -1:1
+            j = get(D, (k[1] + a, k[2] + b, k[3] + c), 0); j > 0 && return j
+        end
+        return 0
+    end
+    npoin = length(mesh.x); ip_map = Vector{Int}(undef, npoin)
+    for ip = 1:npoin
+        x, y, z = mesh.x[ip], mesh.y[ip], mesh.z[ip]
+        j = find(x, y, z)
+        if j == 0
+            for sx in (0.0, Lx, -Lx), sy in (0.0, Ly, -Ly)
+                (sx == 0.0 && sy == 0.0) && continue
+                j = find(x + sx, y + sy, z); j > 0 && break
+            end
+        end
+        j > 0 || error("VTK restart: no dump point for mesh point $ip at ($x, $y, $z)")
+        ip_map[ip] = j
+    end
+    return ip_map
+end
+
+# VTK restart for the GIGALES energy decks (rho, rho u, ..., hl, rho qt, rho qp, p),
+# ported from hw/giga_les_sgsfix (Jexpresso_2): the deck unpacks the fields in its
+# user_read_vtu_point_data!, and AMR levels come back from the cell data.
+function read_vtk_restart_gigales!(q, mesh, inputs; output_dir="")
+    comm = MPI.COMM_WORLD
+    rank = MPI.Comm_rank(comm)
+    part = rank + 1
+
+    vtk_dir = get(inputs, :restart_vtk_input_dir, output_dir)
+
+    # Auto-detect iout and tinit from simulation.pvd if not provided
+    if !haskey(inputs, :restart_vtk_iout)
+        pvd_path = joinpath(vtk_dir, "simulation.pvd")
+        time_arr = [0.0]
+        iout_arr = [0.0]
+        if rank == 0
+            t_pvd, i_pvd = read_pvd_last_entry(pvd_path)
+            time_arr[1]  = t_pvd
+            iout_arr[1]  = Float64(i_pvd)
+        end
+        MPI.Bcast!(time_arr, 0, comm)
+        MPI.Bcast!(iout_arr, 0, comm)
+        inputs[:tinit]            = time_arr[1]
+        inputs[:restart_vtk_iout] = Int(iout_arr[1])
+        if rank == 0
+            @info " VTK restart (giga_les): last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
+        end
+    else
+
+        inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        if rank == 0
+            @info " VTK restart: snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
+        end
+    end
+
+    iout     = inputs[:restart_vtk_iout]
+    nparts   = MPI.Comm_size(comm)
+    part_str = lpad(part, ndigits(nparts), '0')
+    fname    = joinpath(vtk_dir, "iter_$(iout)", "iter_$(iout)_$(part_str).vtu")
+    pieces   = _vtk_dump_pieces(vtk_dir, iout)
+    names    = ["ρ", "ρu", "ρv", "ρw", "hl", "ρqt", "ρqp", "pressure"]
+    # a different writing rank count (or a piece that does not match this rank's points):
+    # gather the overlapping pieces and map by coordinates
+    lsame = length(pieces) == nparts && isfile(fname)
+    if lsame
+        _, npv = read_vtu_point_data(fname, ["__coords__"])
+        lsame = npv == mesh.npoin
+    end
+    lsame = MPI.Allreduce(lsame ? 1 : 0, MPI.MIN, comm) == 1
+
+    if rank == 0
+        @info lsame ? " Reading VTK restart (giga_les) from: $fname" :
+            " VTK restart (giga_les): $(length(pieces)) dump pieces for $nparts ranks -- mapping by coordinates"
+    end
+
+    if !function_exists(@__MODULE__, :user_read_vtu_point_data!)
+        error("""
+user_read_vtu_point_data! not found. Define it in your problem's user_primitives.jl:
+
+    function user_read_vtu_point_data!(q, vars, ip_map, mesh)
+        # vars is the Dict returned by read_vtu_point_data — keys are VTK variable names
+        # ip_map maps mesh point index to VTK array index
+        for ip = 1:mesh.npoin
+            j = ip_map[ip]
+            ρ = vars["ρ"][j]
+            # ... unpack and reconstruct conserved state ...
+            q.qn[ip, 1]   = ρ
+            q.qn[ip, end] = vars["pressure"][j]
+        end
+    end
+""")
+    end
+
+    if !lsame
+        vars, xyz, nread, Lx, Ly = _vtk_gather_pieces(pieces, names, mesh, comm)
+        ip_map = _vtk_coord_map(xyz, mesh, Lx, Ly)
+        user_read_vtu_point_data!(q, vars, ip_map, mesh)
+        nmax = MPI.Allreduce(nread, MPI.MAX, comm)
+        rank == 0 && @info " VTK restart (giga_les) complete by coordinates (up to $nmax pieces per rank, iout=$iout); ad_lvl from the p4est forest"
+        return nothing
+    end
+
+    vars, npoin_vtk = read_vtu_point_data(fname, vcat(names, ["__coords__"]))
+
+    npoin_vtk == mesh.npoin ||
+        error("Rank $rank: VTK point count ($npoin_vtk) ≠ mesh.npoin ($(mesh.npoin)).")
+
+    ip_map = vtk_to_mesh_ipmap(vars["__coords__"], mesh.x, mesh.y, mesh.z)
+
+    user_read_vtu_point_data!(q, vars, ip_map, mesh)
+
+    cdata, _ = read_vtu_cell_data(fname, ["gel_id", "ad_lvl"])
+    if haskey(cdata, "ad_lvl") && haskey(cdata, "gel_id")
+        stride = (mesh.ngl - 1)^3
+        for iel = 1:mesh.nelem
+            icell = (iel - 1) * stride + 1
+            @assert Int(cdata["gel_id"][icell]) == mesh.el2gel[iel] "gel_id mismatch at iel=$iel"
+            mesh.ad_lvl[iel] = Int(cdata["ad_lvl"][icell])
+        end
+    end
+
+    if rank == 0
+        @info " VTK restart (giga_les) complete (npoin=$(mesh.npoin), iout=$iout)"
+    end
+end
+
 function read_vtk_restart!(q, mesh, inputs, PhysConst; output_dir="")
     comm = MPI.COMM_WORLD
     rank = MPI.Comm_rank(comm)

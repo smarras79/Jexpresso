@@ -37,6 +37,27 @@ _jb() = (_JB[] === nothing && (_JB[] = JACC.get_backend(Symbol(get(ENV, "JEXPRES
 _jarr(x) = JACC.array(_jb(), x)
 _jfor(f, n::Integer, args...) = JACC.parallel_for(f, _jb(), n, args...)
 
+# --- device-resident mirrors of the static per-call fields -------------------
+# `_jarr` on a HOST array is a pageable H2D upload, the slow path: the LST profiles
+# and the nudging targets used to cross the bus on every single rhs! call, although
+# they are read once at setup and never written again.  Keep one device copy per
+# host array (identity check) for the life of the mesh.  Under
+# JEXPRESSO_DEV_STORAGE=1 the array is already a CuArray and this is a no-op.
+# Bounded and cleared on a new generation: an IdDict here would pin every
+# re-meshed params' arrays for the life of the process (the leak ARK_FILT_BASE had).
+const _RHS_RESIDENT = Ref{Vector{Tuple{Any, Any}}}(Tuple{Any, Any}[])
+function _resident(x)
+    x isa CUDA.CuArray && return x
+    c = _RHS_RESIDENT[]
+    @inbounds for (h, d) in c
+        h === x && return d
+    end
+    d = _jarr(x)
+    length(c) >= 16 && empty!(c)              # new mesh generation: drop the old copies
+    push!(c, (x, d))
+    return d
+end
+
 struct _InvPar
     g::TFloat; cp::TFloat
     zs::TFloat; zmax::TFloat; α::TFloat; fcor::TFloat
@@ -172,10 +193,14 @@ function _gpu_rhs_inviscid!(params)
     own = Any[]                                # what this pass uploads itself (freed at its end)
     up!(x) = (d = _jarr(x); push!(own, d); d)
     smic = lmoist ? (hasproperty(c, :smic) ? c.smic : up!(mp.S_micro)) : dummy; qnd = lmoist ? c.qn : dummy
-    flw = lrad ? up!(mp.flux_lw) : dummy; fsw = lrad ? up!(mp.flux_sw) : dummy
-    rc = llst ? up!(params.LST.Rad_cool) : dummy; ta = llst ? up!(params.LST.T_adv) : dummy
-    qa = llst ? up!(params.LST.q_adv) : dummy
-    num = NU.on ? up!(NU.um) : dummy; nvm = NU.on ? up!(NU.vm) : dummy
+    # DEV_STORAGE: the forcing / nudging profiles are *static* (read at setup, never
+    # written again).  `up!` re-uploaded them on every rhs! call; `_resident` keeps
+    # one device copy for the life of the mesh (and is a no-op when the array is
+    # already on the device, i.e. under JEXPRESSO_DEV_STORAGE=1).
+    flw = lrad ? _resident(mp.flux_lw) : dummy; fsw = lrad ? _resident(mp.flux_sw) : dummy
+    rc = llst ? _resident(params.LST.Rad_cool) : dummy; ta = llst ? _resident(params.LST.T_adv) : dummy
+    qa = llst ? _resident(params.LST.q_adv) : dummy
+    num = NU.on ? _resident(NU.um) : dummy; nvm = NU.on ? _resident(NU.vm) : dummy
     Fl = JACC.zeros(_jb(), TFloat, npoin, 21); Sr = JACC.zeros(_jb(), TFloat, npoin, 7)
     t = _rg!(7, t)
     _jfor(_jk_inv_point!, npoin, Fl, Sr, Q, qd, zd, smic, qnd, flw, fsw, rc, ta, qa, num, nvm, P)
@@ -525,6 +550,98 @@ function _sgs_owner(params)
     return own
 end
 
+# --- the viscous kernel's per-mesh scratch -----------------------------------
+# Two kinds of per-call work here were pure overhead. The static element fields
+# (Δ2, the SAM directional factors Fx/Fy and the wall distance) are functions of
+# the mesh only, yet they were rebuilt as host vectors and uploaded on every
+# call; and the element scratch (Up, the three contravariant flux arrays, the SGS
+# diagnostics SD and the 7 element term arrays E) was allocated and freed on
+# every call. Both live for the life of the mesh now, keyed on the SchurGPUData
+# instance D -- _schur_gpu_data compares the host conn/metrics identity and builds
+# a new D on every remesh, so a new mesh rebuilds all of this.
+# Every array below is pure scratch: Up at every point (all 7 columns), Cx/Cy/Cz
+# at every element node for every one of the 7 equations, SD at every element node
+# for all 9 diagnostics, E at every element node -- each element is written before
+# it is read, so reusing them cannot change a result. (The device copies of the
+# static host vectors come from _resident, which keeps one copy per host array.)
+mutable struct _ViscScratch
+    D::Any                                    # the SchurGPUData this was built for (identity)
+    id_zwall::Any                             # sgs.zwall identity
+    lwall::Bool; dir::Bool; diag::Bool
+    Δ2::Vector{TFloat}; Fx::Vector{TFloat}; Fy::Vector{TFloat}; zw::Vector{TFloat}
+    Up::Any; Cx::Any; Cy::Any; Cz::Any; SD::Any; E::Any; Out::Any; own::Any
+    H::Matrix{TFloat}
+end
+const _VISC_SCRATCH = Ref{Any}(nothing)
+
+# drop the device mirrors of the scratch's host arrays (a remesh drops them; the
+# arrays themselves go when the scratch struct does)
+function _resident_drop!(xs...)
+    c = _RHS_RESIDENT[]
+    for h in xs
+        while (i = findfirst(t -> t[1] === h, c)) !== nothing
+            deleteat!(c, i)
+        end
+    end
+    return nothing
+end
+
+# build / refresh the per-mesh scratch of _gpu_rhs_viscous!
+function _visc_scratch(D, params, P::_ViscPar, diag::Bool)
+    nelem = D.nelem; N = D.ngl; npoin = D.npoin
+    mesh = params.mesh; sgs = params.sgs
+    dir = P.mom_dir || P.scalar_dir
+    S = _VISC_SCRATCH[]
+    if S !== nothing && S.D === D && S.id_zwall === sgs.zwall && S.lwall === P.lwall &&
+       S.dir === dir && S.diag === diag
+        return S
+    end
+    if S !== nothing
+        _resident_drop!(S.Δ2, S.Fx, S.Fy, S.zw)
+        empty!(_RHS_KEEP)                      # the old buffers may go back to the pool now
+        _free!(unique(objectid, Any[S.Up, S.Cx, S.Cy, S.Cz, S.SD, S.E..., S.Out, S.own])...)
+        _VISC_SCRATCH[] = nothing
+    end
+    # the filter width per element, as _viscous_rhs_el_3d!
+    nop = Int(mesh.nop); Δf = mesh.Δelem_filter
+    luse = length(Δf) == nelem && nop > 0
+    Δ2 = Vector{TFloat}(undef, nelem)
+    @inbounds for iel = 1:nelem
+        Δe = luse ? Δf[iel] / nop : calculate_effective_delta(Float64(mesh.Δeffective_l), mesh.ad_lvl[iel])
+        Δ2[iel] = Δe^2
+    end
+    # the SAM directional factors: one unless the directional splitting is on, and
+    # then still rebuilt on the current mesh so AMR cannot leave stale factors
+    Fx = ones(TFloat, nelem); Fy = ones(TFloat, nelem)
+    if dir || get(ENV, "DBG_SGS_SPLIT_CHECK", "false") == "true"
+        conn = mesh.connijk
+        @inbounds for e = 1:nelem
+            x0 = mesh.x[conn[e, 1, 1, 1]]; y0 = mesh.y[conn[e, 1, 1, 1]]; z0 = mesh.z[conn[e, 1, 1, 1]]
+            hx = max(abs(mesh.x[conn[e, N, 1, 1]] - x0), abs(mesh.x[conn[e, 1, N, 1]] - x0), abs(mesh.x[conn[e, 1, 1, N]] - x0))
+            hy = max(abs(mesh.y[conn[e, N, 1, 1]] - y0), abs(mesh.y[conn[e, 1, N, 1]] - y0), abs(mesh.y[conn[e, 1, 1, N]] - y0))
+            hz = max(abs(mesh.z[conn[e, N, 1, 1]] - z0), abs(mesh.z[conn[e, 1, N, 1]] - z0), abs(mesh.z[conn[e, 1, 1, N]] - z0))
+            Fx[e] = min(16.0, (hx / max(hz, 1.0e-12))^2)
+            Fy[e] = min(16.0, (hy / max(hz, 1.0e-12))^2)
+        end
+    end
+    zw = P.lwall ? Vector{TFloat}(sgs.zwall) : Δ2
+    Up = JACC.zeros(_jb(), TFloat, npoin, 7)
+    Cx = JACC.zeros(_jb(), TFloat, N, N, N, nelem, 7); Cy = JACC.zeros(_jb(), TFloat, N, N, N, nelem, 7)
+    Cz = JACC.zeros(_jb(), TFloat, N, N, N, nelem, 7)
+    SD = diag ? JACC.zeros(_jb(), TFloat, N, N, N, nelem, 9) : Cx
+    E = ntuple(_ -> JACC.zeros(_jb(), TFloat, N, N, N, nelem), 7)
+    Out = diag ? JACC.zeros(_jb(), TFloat, npoin, 9) : Cx
+    own = _jarr(_sgs_owner(params))
+    H = diag ? Matrix{TFloat}(undef, npoin, 9) : Matrix{TFloat}(undef, 0, 0)
+    S = _ViscScratch(D, sgs.zwall, P.lwall, dir, diag, Δ2, Fx, Fy, zw,
+                     Up, Cx, Cy, Cz, SD, E, Out, own, H)
+    # never handed back to the pool: _rhs_add_E! / _gpu_rhs_assemble! / _rhs_gpu_begin!
+    # free what they consumed, and these are reused by the next call
+    for x in (Up, Cx, Cy, Cz, SD, E..., Out, own); push!(_RHS_KEEP, x); end
+    _VISC_SCRATCH[] = S
+    return S
+end
+
 function _gpu_rhs_viscous!(params)
     D = _rhs_gpu_data(params)
     npoin = D.npoin; N = D.ngl; nelem = D.nelem
@@ -537,56 +654,29 @@ function _gpu_rhs_viscous!(params)
                  vc[1], vc[2], vc[3], vc[4], vc[5], vc[6], vc[7], size(params.uaux, 2),
                  get(params.inputs, :sgs_sam_direction_momentum, get(params.inputs, :sgs_sam_direction, false)),
                  get(params.inputs, :sgs_sam_direction_scalar, get(params.inputs, :sgs_sam_direction, false)))
-    # the filter width per element, as _viscous_rhs_el_3d!
-    nop = Int(mesh.nop); Δf = mesh.Δelem_filter
-    luse = length(Δf) == nelem && nop > 0
-    Δ2 = Vector{TFloat}(undef, nelem)
-    @inbounds for iel = 1:nelem
-        Δe = luse ? Δf[iel] / nop : calculate_effective_delta(Float64(mesh.Δeffective_l), mesh.ad_lvl[iel])
-        Δ2[iel] = Δe^2
-    end
-    # Rebuild on the current mesh so AMR cannot leave stale directional factors.
-    Fx = ones(TFloat, nelem); Fy = ones(TFloat, nelem)
-    if P.mom_dir || P.scalar_dir || get(ENV, "DBG_SGS_SPLIT_CHECK", "false") == "true"
-        conn = mesh.connijk
-        @inbounds for e = 1:nelem
-            x0 = mesh.x[conn[e, 1, 1, 1]]; y0 = mesh.y[conn[e, 1, 1, 1]]; z0 = mesh.z[conn[e, 1, 1, 1]]
-            hx = max(abs(mesh.x[conn[e, N, 1, 1]] - x0), abs(mesh.x[conn[e, 1, N, 1]] - x0), abs(mesh.x[conn[e, 1, 1, N]] - x0))
-            hy = max(abs(mesh.y[conn[e, N, 1, 1]] - y0), abs(mesh.y[conn[e, 1, N, 1]] - y0), abs(mesh.y[conn[e, 1, 1, N]] - y0))
-            hz = max(abs(mesh.z[conn[e, N, 1, 1]] - z0), abs(mesh.z[conn[e, 1, N, 1]] - z0), abs(mesh.z[conn[e, 1, 1, N]] - z0))
-            Fx[e] = min(16.0, (hx / max(hz, 1.0e-12))^2)
-            Fy[e] = min(16.0, (hy / max(hz, 1.0e-12))^2)
-        end
-    end
+    S = _visc_scratch(D, params, P, diag)
+    Up = S.Up; Cx = S.Cx; Cy = S.Cy; Cz = S.Cz; SD = S.SD; E = S.E
     t = time()
     c = _rhs_ctx!(params)
-    Δ2d = _jarr(Δ2); Fxd = _jarr(Fx); Fyd = _jarr(Fy)
-    zw = P.lwall ? _jarr(Vector{TFloat}(sgs.zwall)) : Δ2d
-    Up = JACC.zeros(_jb(), TFloat, npoin, 7)
-    Cx = JACC.zeros(_jb(), TFloat, N, N, N, nelem, 7); Cy = JACC.zeros(_jb(), TFloat, N, N, N, nelem, 7)
-    Cz = JACC.zeros(_jb(), TFloat, N, N, N, nelem, 7)
-    SD = diag ? JACC.zeros(_jb(), TFloat, N, N, N, nelem, 9) : Cx
+    Δ2d = _resident(S.Δ2); Fxd = _resident(S.Fx); Fyd = _resident(S.Fy)
+    zw = P.lwall ? _resident(S.zw) : Δ2d
     t = _rg!(9, t)
     _jfor(_jk_prim!, npoin, Up, c.Q)
     wJ = _fimp_wJ(D, params)
     _jfor(_jk_visc_v1!, N * N * N * nelem, Cx, Cy, Cz, SD, Up, c.Q, c.Tabs, c.qn, zw, Δ2d, Fxd, Fyd, D.cT, D.Gm, wJ, D.DT, P, Val(N))
     _wb_split_check!(params, D, Cx, Cy, Cz, Up, c, zw, Δ2d, Fxd, Fyd, wJ, P)
-    E = ntuple(_ -> JACC.zeros(_jb(), TFloat, N, N, N, nelem), 7)
     _jfor(_jk_visc_v2!, N * N * N * nelem, E..., Cx, Cy, Cz, D.DT, Val(N))
     _wb_capturing() && _wb_capture_viscous!(params, D, Cx, Cy, Cz)
     t = _rg!(10, t)
     if diag
-        own = _jarr(_sgs_owner(params))
-        Out = JACC.zeros(_jb(), TFloat, npoin, 9)
+        Out = S.Out; own = S.own; H = S.H
         _jfor(_jk_sgs_own!, npoin, Out, SD, own, Val(N))
-        H = Array(Out)
+        copyto!(H, 1, Out, 1, length(H))
         copyto!(sgs.μ_turb, view(H, :, 1)); copyto!(sgs.f_Ri, view(H, :, 2)); copyto!(sgs.N2, view(H, :, 3))
         copyto!(sgs.S11, view(H, :, 4)); copyto!(sgs.S22, view(H, :, 5)); copyto!(sgs.S33, view(H, :, 6))
         copyto!(sgs.S12, view(H, :, 7)); copyto!(sgs.S13, view(H, :, 8)); copyto!(sgs.S23, view(H, :, 9))
-        _free!(own, Out, SD)
         t = _rg!(11, t)
     end
-    _free!(filter(x -> x !== Δ2d, Any[zw])..., Δ2d, Fxd, Fyd, Up, Cx, Cy, Cz)
     return E
 end
 

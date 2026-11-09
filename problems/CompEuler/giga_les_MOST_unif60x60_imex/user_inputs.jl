@@ -138,7 +138,7 @@ function user_inputs()
         :lamr                 => amrlvl > 0,
         :amr_freq             => parse(Int, get(ENV, "DBG_AMR_FREQ", "125")),
         :amr_start_time       => 0.0,
-        :imex_allow_static_amr => prelvl > 0,
+        :imex_allow_static_amr => prelvl > 0 || get(ENV, "DBG_ALLOW_STATIC_AMR", "0") == "1",   # 2026-11-04: 让 0-PREADAPT 的贴体网格也能走 device rhs 路径
         :imex_allow_amr       => amrlvl > 0,
         :imex_keep_dt_amr     => lamrany && get(ENV, "DBG_KEEPDT", "true") == "true",
         #--- physics (v2 production set) --------------------------------------------
@@ -164,9 +164,9 @@ function user_inputs()
         :visc_model           => SMAG(),
         # DBG_CS: Smagorinsky constant (default 0.21, the v2 value; SAM 6.10.9 uses 0.15)
         :C_s                  => parse(Float64, get(ENV, "DBG_CS", "0.21")),
-        # DBG_LES_FW (min | geometric | max): SGS filter width. :min (default) = v2's min element edge / nop,
+        # DBG_LES_FW (min | max): SGS filter width. :geometric was DELETED 2026-11-03. :min (default) = v2's min element edge / nop,
         # set by the vertical spacing in the anisotropic cloud elements (52 m at L2); SAM uses the
-        # geometric mean (dx dy dz)^(1/3) (~2.3x larger here, nu_t x5)
+        # :max = coarsest edge. (:geometric: DELETED -- 3.8x SAM, nu_t 15x too strong)
         :les_filter_width     => Symbol(get(ENV, "DBG_LES_FW", "min")),
         # DBG_SGS_GRDF: SAM-CEM horizontal flux factors min(16,(dx/dz)^2) on the GPU SGS path.
         # Only flux directions change; def2, N2, stability, base viscosity, and weak SEM assembly stay unchanged.
@@ -215,7 +215,23 @@ function user_inputs()
         :lstretch             => false,
         :linitial_refine      => lp4est,    # IMEX refuses runtime refinement on > 1 rank
         :init_refine_lvl      => 0,
-        :ladapt               => false,
+        :ladapt               => true,
     )
+    # JEXPRESSO_DEV_STORAGE=1: allocate the storage arrays that the host only READS
+    # (the microphysics / reference-state fields the device rhs re-uploads on every
+    # call) on the GPU. The key is added only when the flag is set, so the default
+    # inputs Dict -- and therefore the default run -- is bit-for-bit unchanged.
+    #
+    # :backend MUST stay CPU(): rhs! has to keep taking the CUDA device branch
+    # (rhs.jl, `if backend == CPU() ... _build_rhs!`), not the older
+    # KernelAbstractions branch. :storage_backend only chooses where the arrays
+    # are allocated; every kernel launch, MPI and host-side algorithm still runs
+    # on :backend.
+    if get(ENV, "JEXPRESSO_DEV_STORAGE", "0") == "1"
+        isdefined(@__MODULE__, :CUDABackend) || @eval using CUDA
+        isdefined(@__MODULE__, :CUDABackend) ||
+            error("JEXPRESSO_DEV_STORAGE=1 needs CUDA.jl loaded (JEXPRESSO_SCHUR_GPU=1 or JEXPRESSO_FILTER_GPU=1)")
+        inputs[:storage_backend] = CUDABackend()
+    end
     return inputs
 end

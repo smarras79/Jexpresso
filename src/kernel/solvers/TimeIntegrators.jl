@@ -1,3 +1,7 @@
+# The explicit schemes halve Δt per AMR level (the finest element sets the acoustic
+# limit). Under IMEX the acoustics are implicit, so :imex_keep_dt_amr keeps the deck's Δt.
+amr_dt_divisor(inputs, ad_lvl_max) = get(inputs, :imex_keep_dt_amr, false) == true ? 1.0 : 2.0^ad_lvl_max
+
 using Logging: with_logger, NullLogger, current_logger
 
 """
@@ -375,8 +379,15 @@ function time_loop!(inputs, params, u, args...)
     # Period (Number -> nothing) or explicit list; see `restart_times` above.
     # A list has to be in tstops, or the integrator steps over its entries.
     restart_list = restart_times(restart_time)
+    # qn profile time series (src/io/qn_profile.jl): every :qn_profile_interval seconds
+    qn_prof_dt    = Float64(inputs[:qn_profile_interval])
+    qn_prof_times = qn_prof_dt > 0 ?
+        collect((floor(inputs[:tinit] / qn_prof_dt + 1e-6) + 1) * qn_prof_dt : qn_prof_dt : inputs[:tend]) : Float64[]
+    qn_prof_next  = Ref{Float64}(isempty(qn_prof_times) ? Inf : qn_prof_times[1])
     tstops_all   = sort(unique(vcat(flatten_times(dosetimes), flatten_times(les_stat_t),
-                                    restart_list === nothing ? Float64[] : restart_list)))
+                                    restart_list === nothing ? Float64[] : restart_list,
+                                    qn_prof_times)))
+    tstops_amr   = sort(unique(vcat(flatten_times(dosetimes), qn_prof_times)))
     idx_ref      = Ref{Int}(0)
     c            = Float64(0.0)
     stats_online_start = get(inputs, :statistics_online_start, Inf)
@@ -503,7 +514,15 @@ function time_loop!(inputs, params, u, args...)
         end
     end
 
+    # true during the integrator warm-up's throw-away step (below): the VTK dump, its p4est forest and
+    # the restart file are not written. The redirect of :output_dir to a per-rank tempdir does not cover
+    # them: p8est_save is collective and needs the same file name on all ranks (it aborted with an MPI
+    # error when the dump interval equalled dt), the pvd entry goes to the real simulation.pvd, and the
+    # restart file is copied to :restart_output_file_path.
+    in_warmup = Ref(false)
+
     function restart_condition(u, t, integrator)
+        in_warmup[] && return false
         return restart_due(t, restart_time, restart_list)
     end
     function do_restart!(integrator)
@@ -517,7 +536,7 @@ function time_loop!(inputs, params, u, args...)
             end
         end
         MPI.Barrier(comm)
-        # _UAUX_DUMP_SYNC: 从 host 状态刷新 uaux（state-on-device 路径下 uaux 不会被 rhs 更新，否则 dump 会冻在初始状态）
+        # _UAUX_DUMP_SYNC: 从 host 状态刷新 uaux（device 路径下 uaux 不会被 rhs 更新）
         u2uaux!(integrator.p.uaux, integrator.u, integrator.p.neqs, integrator.p.mesh.npoin)
         write_output(integrator.p.SD, integrator.u, params.uaux, integrator.t, idx,
                         integrator.p.mesh, integrator.p.mp,
@@ -536,7 +555,6 @@ function time_loop!(inputs, params, u, args...)
 
         println_rank(" #  writing restart ........................ DONE"; msg_rank = rank)
     end
-
 
     # LES statistics callback:
     function les_stat_condition(u, t, integrator)
@@ -621,6 +639,7 @@ function time_loop!(inputs, params, u, args...)
     # #------------------------------------------------------------------------
     ret_dosetime_ref  = Ref{Bool}(false)
     function condition(u, t, integrator)
+        in_warmup[] && return false
         idx  = findfirst(x -> x == t, dosetimes)
         if idx !== nothing
             idx_ref[] = idx
@@ -644,7 +663,7 @@ function time_loop!(inputs, params, u, args...)
             # if inputs[:ladapt] == false
 
                 ad_lvl_max = MPI.Allreduce(maximum(prob.p.mesh.ad_lvl; init=0), MPI.MAX, comm)
-                dt         = Float32(inputs[:Δt]/(2.0^(ad_lvl_max)))
+                dt         = Float32(inputs[:Δt]/amr_dt_divisor(inputs, ad_lvl_max))
                 computeCFL(integrator.p.mesh.npoin, integrator.p.qp.neqs,
                         integrator.p.mp, integrator.p.uaux[:,end], Float32(dt),
                         integrator.p.mesh.Δeffective_s,
@@ -677,7 +696,12 @@ function time_loop!(inputs, params, u, args...)
             # p8est_save is MPI-collective: all ranks call together.
             # Julia closures capture `partitioned_model` by binding — it always
             # reflects the current forest after each AMR iteration.
-            if get(inputs, :lamr, false)
+            # lpreadapt (DBG_PREADAPT=n with DBG_AMR=0) also builds the mesh with p4est, but
+            # this gate only fired for dynamic AMR -- so a preadapted run wrote NO p4est
+            # checkpoint and could never be restarted (p8est_load aborts).  The preadapted
+            # forest is static, and p8est_save(...,0) stores the topology only, so writing it
+            # at every dump costs almost nothing.
+            if get(inputs, :lamr, false) || get(inputs, :lpreadapt, false)
                 # PERF: GridapP4est is lazy-loaded; ensure it's in
                 # scope before the p8est_save underlying this call.
                 _ensure_amr_loaded!()
@@ -695,6 +719,75 @@ function time_loop!(inputs, params, u, args...)
     # call showed 306 retained arrays of exactly npoin*neqs Float64 -- u, once
     # per save. None of these callbacks wants a saved state: the output callback
     # writes its own VTK, and the rest only read and print.
+    qn_prof_condition(u, t, integrator) = t >= qn_prof_next[] - 1e-6 * qn_prof_dt
+    function do_qn_profile!(integrator)
+        # _WPROBE: 每 60 s 打印 max|w| 及其位置 + 四个角点列的 max|w|（周期角点失稳用）
+        if get(ENV, "JEXPRESSO_WPROBE", "0") == "1"
+            u2uaux!(integrator.p.uaux, integrator.u, integrator.p.neqs, integrator.p.mesh.npoin)
+            let ua = integrator.p.uaux, m = integrator.p.mesh
+                aw = abs.(@view ua[:, 4])
+                i = argmax(aw)
+                println_rank(" [_wprobe] t=", round(integrator.t, digits = 1),
+                             " max|w|=", round(aw[i], digits = 4), " at (",
+                             round(m.coords[1, i], digits = 0), ", ",
+                             round(m.coords[2, i], digits = 0), ", ",
+                             round(m.coords[3, i], digits = 0), ")")
+                xl = m.xmin; xh = m.xmax; yl = m.ymin; yh = m.ymax
+                for (nm, cx, cy) in (("SW", xl, yl), ("SE", xh, yl), ("NW", xl, yh), ("NE", xh, yh))
+                    sel = (abs.(m.coords[1, :] .- cx) .< 1700) .& (abs.(m.coords[2, :] .- cy) .< 1700)
+                    any(sel) || continue
+                    println_rank(" [_wprobe]   ", nm, "=", round(maximum(aw[sel]), digits = 4))
+                end
+            end
+        end
+        write_qn_profile(integrator.p, integrator.t, inputs)
+        # SAM-style statistics from :gstat_start on (src/io/gigales_stats.jl)
+        gstats_maybe!(integrator.p, integrator.t, integrator.u, inputs)
+        qn_prof_next[] = (floor(integrator.t / qn_prof_dt + 1e-6) + 1) * qn_prof_dt
+    end
+    cb_qn_prof     = DiscreteCallback(qn_prof_condition, do_qn_profile!; save_positions=(false,false))
+
+    # crash guard (src/io/crash_guard.jl): global NaN / ρ ≤ 0 check every step;
+    # on a hit dump the last good state and the bad nodes, then MPI.Abort instead of hanging
+    lcrash_guard = get(inputs, :lcrash_guard, false)
+    guard        = CrashGuard()
+    ltotal       = inputs[:SOL_VARS_TYPE] == TOTAL()
+    crash_inject = Float64(get(inputs, :crash_guard_inject_at, Inf))   # test only: NaN on rank 0 at this time
+    crash_guard_condition(u, t, integrator) = lcrash_guard
+    function do_crash_guard!(integrator)
+        u_modified!(integrator, false)
+        u   = integrator.u
+        p   = integrator.p
+        if integrator.t >= crash_inject && rank == 0
+            u[1] = NaN
+        end
+        bad = crash_guard_bad(u, p.mesh.npoin, ltotal)
+        if MPI.Allreduce(bad ? 1 : 0, MPI.MAX, comm) == 0
+            length(guard.uprev) == length(u) || resize!(guard.uprev, length(u))
+            copyto!(guard.uprev, u)
+            guard.tprev = integrator.t
+            guard.valid = true
+            return nothing
+        end
+        println_rank(" # CRASH GUARD: non-finite state or ρ ≤ 0 at t=", integrator.t,
+                     " (last good step t=", guard.tprev, "); writing iter_99990 and crash reports"; msg_rank = rank)
+        if guard.valid && length(guard.uprev) == length(u)
+            write_output(p.SD, guard.uprev, p.uaux, guard.tprev, 99990,
+                         p.mesh, p.mp,
+                         p.connijk_original, p.poin_in_bdy_face_original,
+                         p.x_original, p.y_original, p.z_original,
+                         inputs[:output_dir], inputs,
+                         p.qp.qvars, p.qp.qoutvars,
+                         inputs[:outformat];
+                         nvar=p.qp.neqs, qexact=p.qp.qe)
+            get(inputs, :lamr, false) && write_p4est_checkpoint(inputs[:output_dir], 99990, partitioned_model)
+        end
+        write_crash_report(p, u, guard.uprev, integrator.t, guard.tprev, ltotal, inputs[:output_dir])
+        MPI.Barrier(comm)
+        println_rank(" # CRASH GUARD: done, aborting"; msg_rank = rank)
+        MPI.Abort(comm, 1)
+    end
+    cb_guard       = DiscreteCallback(crash_guard_condition, do_crash_guard!; save_positions = (false, false))
     cb_les_stat    = DiscreteCallback(les_stat_condition, do_les_statistics!; save_positions=(false,false))
     cb_les_online  = DiscreteCallback(les_online_condition, do_les_online!; save_positions=(false,false))
 
@@ -731,7 +824,7 @@ function time_loop!(inputs, params, u, args...)
         @mystop()
     else
         ad_lvl_max = MPI.Allreduce(maximum(prob.p.mesh.ad_lvl; init=0), MPI.MAX, comm)
-        dt         = Float32(inputs[:Δt]/(2.0^(ad_lvl_max)))
+        dt         = Float32(inputs[:Δt]/amr_dt_divisor(inputs, ad_lvl_max))
         # Include cb_coupling in coupled mode so Julia's per-timestep
         # send to Alya actually fires; without it Alya's MPI.Waitall
         # blocks and its VTS output never gets written.
@@ -774,6 +867,10 @@ function time_loop!(inputs, params, u, args...)
         _hb_step_last = Ref{Int}(0)         # step index of the previous heartbeat
         _hb_tsim_last = Ref{Float64}(NaN)   # integrator.t at the previous heartbeat
         _hb_tend      = Float64(inputs[:tend])
+        # Print interval: 100 steps by default.  JEXPRESSO_HEARTBEAT_EVERY=n
+        # (env only) shortens it so a 20-step test can show its LAST step
+        # ("step 20  t = 40.0"), which the default grid never prints.
+        _hb_every     = max(1, something(tryparse(Int, get(ENV, "JEXPRESSO_HEARTBEAT_EVERY", "")), 100))
         # The wall-clock anchors live and die with the step counter: every
         # site that rewinds `_step_count` (integrator warm-up, failed
         # pre-compilation pass) must rewind these too, or the production
@@ -809,7 +906,7 @@ function time_loop!(inputs, params, u, args...)
                 _hb_step_last[] = n
                 _hb_tsim_last[] = Float64(integrator.t)
             end
-            return n <= 5 || (n % 100 == 0)
+            return n <= 5 || (n % _hb_every == 0)
         end
         function step_heartbeat_affect!(integrator)
             now    = time_ns()
@@ -927,6 +1024,8 @@ function time_loop!(inputs, params, u, args...)
             nothing
 
         _cbs = Any[cb, cb_restart, cb_les_stat, cb_les_online]
+        qn_prof_dt > 0                         && push!(_cbs, cb_qn_prof)
+        lcrash_guard                           && push!(_cbs, cb_guard)
         lrad                                  && push!(_cbs, cb_rad)
         is_coupled && cb_coupling !== nothing  && push!(_cbs, cb_coupling)
         cb_heartbeat !== nothing               && push!(_cbs, cb_heartbeat)
@@ -975,9 +1074,9 @@ function time_loop!(inputs, params, u, args...)
             dsgs_qnm1_snap = copy(params.dsgs_qnm1)
             dsgs_qnm2_snap = copy(params.dsgs_qnm2)
             dsgs_thist_snap = params.dsgs_thist[]
-            # If a callback ends up actually writing during the warmup
-            # (only possible for cases whose first dosetime falls inside
-            # [t0, t0+Δt]), redirect that output to a per-rank tempdir.
+            # The output and restart callbacks are off for this step
+            # (in_warmup). If another callback ends up writing during the
+            # warmup, redirect that output to a per-rank tempdir.
             # When `inputs` is a NamedTuple (rare; user_inputs flag
             # :use_named_tuples) we can't mutate it — that's fine, only
             # a few cases hit the affect!() inside this single step,
@@ -999,6 +1098,7 @@ function time_loop!(inputs, params, u, args...)
             # only deviation is `tstops = [t0_w + Δt_w]` (just one point)
             # to keep the warmup cheap.
             warm_saveat = range(t0_w, t0_w + Δt_w, length = inputs[:ndiagnostics_outputs])
+            in_warmup[] = true
             with_logger(NullLogger()) do
                 try
                     solve(warmup_prob,
@@ -1012,6 +1112,7 @@ function time_loop!(inputs, params, u, args...)
                     rank == 0 && @warn "integrator warm-up failed; continuing without it" exception=e
                 end
             end
+            in_warmup[] = false
             u .= u_snap
             params.qp.qnm1 .= qnm1_snap
             params.qp.qnm2 .= qnm2_snap
@@ -1205,11 +1306,11 @@ function time_loop!(inputs, params, u, args...)
         while solution.t[end] < inputs[:tend]
             @mpi_time prob, partitioned_model = amr_strategy!(inputs, prob.p, solution.u[end][:], solution.t[end], partitioned_model)
             ad_lvl_max = MPI.Allreduce(maximum(prob.p.mesh.ad_lvl; init=0), MPI.MAX, comm)
-            dt         = Float32(inputs[:Δt]/(2.0^(ad_lvl_max)))
+            dt         = Float32(inputs[:Δt]/amr_dt_divisor(inputs, ad_lvl_max))
             println_rank(" #  dt=", dt; msg_rank = rank)
             @mpi_time solution = solve(prob,
                                 inputs[:ode_solver], dt=Float32(dt),
-                                callback = CallbackSet(cb_amr, cb_restart), tstops = dosetimes,
+                                callback = CallbackSet(cb_amr, cb_restart, cb_qn_prof, cb_guard), tstops = tstops_amr,
                                 save_everystep = false,
                                 adaptive=inputs[:ode_adaptive_solver],
                                 saveat = []);

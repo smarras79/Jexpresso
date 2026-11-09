@@ -355,15 +355,15 @@ _csr(A::SparseMatrixCSC) = CuSparseMatrixCSR(SparseMatrixCSC{TFloat, Int32}(A))
 #-----------------------------------------------------------------------------
 function _kgrad!(r1, r2, r3, P, cT, Gm, DT, ::Val{N}) where {N}
     i = Int(threadIdx().x); j = Int(threadIdx().y); k = Int(threadIdx().z); e = Int(blockIdx().x)
-    Pel = CuStaticSharedArray(TFloat, (N, N, N))
-    D   = CuStaticSharedArray(TFloat, (N, N))
+    Pel = CuStaticSharedArray(TSolve, (N, N, N))
+    D   = CuStaticSharedArray(TSolve, (N, N))
     @inbounds begin
-        Pel[i, j, k] = P[cT[i, j, k, e]]
-        k == 1 && (D[i, j] = DT[i, j])
+        Pel[i, j, k] = TSolve(P[cT[i, j, k, e]])
+        k == 1 && (D[i, j] = TSolve(DT[i, j]))
     end
     sync_threads()
     @inbounds begin
-        a = zero(TFloat); b = zero(TFloat); c = zero(TFloat)
+        a = zero(TSolve); b = zero(TSolve); c = zero(TSolve)
         for m = 1:N
             a += D[i, m] * Pel[m, j, k]
             b += D[j, m] * Pel[i, m, k]
@@ -378,22 +378,22 @@ end
 
 function _kdiv!(r, vx, vy, vz, wall, wallx, wally, cT, Gm, DT, ::Val{N}) where {N}
     i = Int(threadIdx().x); j = Int(threadIdx().y); k = Int(threadIdx().z); e = Int(blockIdx().x)
-    Mx = CuStaticSharedArray(TFloat, (N, N, N))
-    My = CuStaticSharedArray(TFloat, (N, N, N))
-    Mz = CuStaticSharedArray(TFloat, (N, N, N))
-    D  = CuStaticSharedArray(TFloat, (N, N))
+    Mx = CuStaticSharedArray(TSolve, (N, N, N))
+    My = CuStaticSharedArray(TSolve, (N, N, N))
+    Mz = CuStaticSharedArray(TSolve, (N, N, N))
+    D  = CuStaticSharedArray(TSolve, (N, N))
     @inbounds begin
         ip = cT[i, j, k, e]
-        Mx[i, j, k] = wallx[ip] ? zero(TFloat) : vx[ip]
-        My[i, j, k] = wally[ip] ? zero(TFloat) : vy[ip]
-        Mz[i, j, k] = wall[ip]  ? zero(TFloat) : vz[ip]
-        k == 1 && (D[i, j] = DT[i, j])
+        Mx[i, j, k] = wallx[ip] ? zero(TSolve) : TSolve(vx[ip])
+        My[i, j, k] = wally[ip] ? zero(TSolve) : TSolve(vy[ip])
+        Mz[i, j, k] = wall[ip]  ? zero(TSolve) : TSolve(vz[ip])
+        k == 1 && (D[i, j] = TSolve(DT[i, j]))
     end
     sync_threads()
     @inbounds begin
-        axξ = zero(TFloat); axη = zero(TFloat); axζ = zero(TFloat)
-        ayξ = zero(TFloat); ayη = zero(TFloat); ayζ = zero(TFloat)
-        azξ = zero(TFloat); azη = zero(TFloat); azζ = zero(TFloat)
+        axξ = zero(TSolve); axη = zero(TSolve); axζ = zero(TSolve)
+        ayξ = zero(TSolve); ayη = zero(TSolve); ayζ = zero(TSolve)
+        azξ = zero(TSolve); azη = zero(TSolve); azζ = zero(TSolve)
         for m = 1:N
             dξm = D[i, m]; dηm = D[j, m]; dζm = D[k, m]
             axξ += dξm * Mx[m, j, k]; axη += dηm * Mx[i, m, k]; axζ += dζm * Mx[i, j, m]
@@ -1816,26 +1816,26 @@ function _kfimp!(r1, r2, r3, r4, r5, r6, r7, Vr, Vu, Vv, Vw, Vt, Vq, Vp,
                  beta, grho, gq, gp, tb, qb, pb, dtx, dty, dtz, dqx, dqy, dqz, dpx, dpy, dpz,
                  wall, wallx, wally, wJ, cT, Gm, DT, g, ::Val{N}, ::Val{LQ}, ::Val{LP}) where {N, LQ, LP}
     i = Int(threadIdx().x); j = Int(threadIdx().y); k = Int(threadIdx().z); e = Int(blockIdx().x)
-    Mx = CuStaticSharedArray(TFloat, (N, N, N))
-    My = CuStaticSharedArray(TFloat, (N, N, N))
-    Mz = CuStaticSharedArray(TFloat, (N, N, N))
-    Pp = CuStaticSharedArray(TFloat, (N, N, N))
-    D  = CuStaticSharedArray(TFloat, (N, N))
+    Mx = CuStaticSharedArray(TSolve, (N, N, N))
+    My = CuStaticSharedArray(TSolve, (N, N, N))
+    Mz = CuStaticSharedArray(TSolve, (N, N, N))
+    Pp = CuStaticSharedArray(TSolve, (N, N, N))
+    D  = CuStaticSharedArray(TSolve, (N, N))
     @inbounds begin
         ip = cT[i, j, k, e]
         dp = beta[ip] * Vt[ip] + grho[ip] * Vr[ip]
         LQ && (dp += gq[ip] * Vq[ip])
         LP && (dp += gp[ip] * Vp[ip])
-        Mx[i, j, k] = wallx[ip] ? zero(TFloat) : Vu[ip]
-        My[i, j, k] = wally[ip] ? zero(TFloat) : Vv[ip]
-        Mz[i, j, k] = wall[ip]  ? zero(TFloat) : Vw[ip]
-        Pp[i, j, k] = dp
-        k == 1 && (D[i, j] = DT[i, j])
+        Mx[i, j, k] = wallx[ip] ? zero(TSolve) : TSolve(Vu[ip])
+        My[i, j, k] = wally[ip] ? zero(TSolve) : TSolve(Vv[ip])
+        Mz[i, j, k] = wall[ip]  ? zero(TSolve) : TSolve(Vw[ip])
+        Pp[i, j, k] = TSolve(dp)
+        k == 1 && (D[i, j] = TSolve(DT[i, j]))
     end
     sync_threads()
     @inbounds begin
-        axξ = zero(TFloat); axη = zero(TFloat); axζ = zero(TFloat); ayξ = zero(TFloat); ayη = zero(TFloat); ayζ = zero(TFloat)
-        azξ = zero(TFloat); azη = zero(TFloat); azζ = zero(TFloat); pξ = zero(TFloat); pη = zero(TFloat); pζ = zero(TFloat)
+        axξ = zero(TSolve); axη = zero(TSolve); axζ = zero(TSolve); ayξ = zero(TSolve); ayη = zero(TSolve); ayζ = zero(TSolve)
+        azξ = zero(TSolve); azη = zero(TSolve); azζ = zero(TSolve); pξ = zero(TSolve); pη = zero(TSolve); pζ = zero(TSolve)
         for m = 1:N
             dξ = D[i, m]; dη = D[j, m]; dζ = D[k, m]
             axξ += dξ * Mx[m, j, k]; axη += dη * Mx[i, m, k]; axζ += dζ * Mx[i, j, m]
@@ -1861,7 +1861,16 @@ function _kfimp!(r1, r2, r3, r4, r5, r6, r7, Vr, Vu, Vv, Vw, Vt, Vq, Vp,
     return nothing
 end
 
-_free!(xs...) = (for x in xs; x isa CuArray && CUDA.unsafe_free!(x); end; nothing)
+# The per-mesh scratch buffers of the device rhs (rhs_device.jl) are reused by the
+# next call, so they must survive the call sites that free what they consumed
+# (_rhs_add_E!, _gpu_rhs_assemble! and _rhs_gpu_begin! all free the element arrays
+# they were handed).  They are released only when the mesh changes.
+# An IdSet, not an identity-tuple scan: the membership test is one hashed pointer
+# comparison, so it is free (an Any-typed closure over a tuple costs ~1 KB per
+# freed array, which showed up as +30 KB per rhs! call in the other sections).
+const _RHS_KEEP = Base.IdSet{Any}()
+@inline _rhs_keep(x) = (isempty(_RHS_KEEP) ? false : in(x, _RHS_KEEP))
+_free!(xs...) = (for x in xs; x isa CuArray && !_rhs_keep(x) && CUDA.unsafe_free!(x); end; nothing)
 
 # JEXPRESSO_SCHUR_GPU_FIMPTIME=1: per-phase seconds of _gpu_fimp! (synchronised), printed by rank 0
 const FIMP_TIME = Ref(get(ENV, "JEXPRESSO_SCHUR_GPU_FIMPTIME", "0") == "1")
@@ -1884,7 +1893,9 @@ end
 # writes du as a CuArray, so no H2D/D2H crosses the bus on the f_imp path.
 @inline function _kv_sub!(V, u, qe, uoff, qoff, n)
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
-    i <= n && (@inbounds V[i] = u[uoff + i - 1] - qe[qoff + i - 1])
+    # mixed precision: V is TFloat, u/qe are the state (TFloat).  The store must be an explicit
+    # convert or the device compiler emits a dynamic setindex! and the kernel fails to compile.
+    i <= n && (@inbounds V[i] = TFloat(u[uoff + i - 1] - qe[qoff + i - 1]))
     return nothing
 end
 const _FIMP_QED = Ref{Any}(nothing)
@@ -1943,7 +1954,7 @@ function _gpu_fimp!(du, u, params, op; dev::Bool = false)
         LQ ? E[sq] : E[sθ], LP ? E[sp] : E[sθ],
         Vd[sρ], Vd[su], Vd[sv], Vd[sw], Vd[sθ], LQ ? Vd[sq] : dummyV, LP ? Vd[sp] : dummyV,
         cb, cgr, cgq, cgp, ctb, cqb, cpb, cdt[1], cdt[2], cdt[3], cdq[1], cdq[2], cdq[3], cdp[1], cdp[2], cdp[3],
-        D.wall, D.wallx, D.wally, wJ, D.cT, D.Gm, D.DT, TFloat(PhysicalConst{Float64}().g), Val(N), Val(LQ), Val(LP))
+        D.wall, D.wallx, D.wally, wJ, D.cT, D.Gm, D.DT, TSolve(PhysicalConst{Float64}().g), Val(N), Val(LQ), Val(LP))
     t = _ft!(4, t)
     for grp in Iterators.partition(1:nimp, 3)                # rows into the (now free) state arrays
         _gpu_assemble_n!(Tuple(Vd[grp]), Tuple(E[grp]), D)

@@ -276,6 +276,10 @@ end
 
 function computeCFL(npoin, neqs, mp, p, dt, Δs, integrator, SD::Union{NSD_2D, NSD_3D}; visc=[0.0])
 
+    # JEXPRESSO_DEV_STORAGE=1: the microphysics fields are CuArrays; the wave-speed
+    # walk below (local_wave_speeds -> soundSpeed) scalar-indexes mp.Tabs on the host
+    # and runs once per diagnostic output, so one D2H per field is free.
+    mp = host_microphysics(mp)
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
 

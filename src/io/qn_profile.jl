@@ -154,7 +154,10 @@ function qn_layer_means(params, field, dz)
 end
 
 function write_qn_profile(params, t, inputs)
-    zedges, prof = qn_layer_means(params, params.mp.qn, Float64(inputs[:qn_profile_dz]))
+    # JEXPRESSO_DEV_STORAGE=1: mp.qn lives on the device; this profile is written
+    # once per :qn_profile_interval (30 s), so one D2H here is free.
+    qn = params.mp.qn isa Array ? params.mp.qn : Array(params.mp.qn)
+    zedges, prof = qn_layer_means(params, qn, Float64(inputs[:qn_profile_dz]))
     MPI.Comm_rank(MPI.COMM_WORLD) == 0 || return nothing
     fname = joinpath(inputs[:output_dir], "qn_profile.dat")
     newfile = !isfile(fname) || filesize(fname) == 0
