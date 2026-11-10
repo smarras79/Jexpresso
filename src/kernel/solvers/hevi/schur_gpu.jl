@@ -52,12 +52,12 @@ mutable struct SchurGPUData
     vx::CuVector{TFloat}; vy::CuVector{TFloat}; vz::CuVector{TFloat}; den::CuVector{TFloat}
     t1::CuVector{TFloat}; sh::CuVector{TFloat}; Pb::CuVector{TFloat}
     tb::NTuple{3, CuVector{TFloat}}         # batched projections: one halo exchange for 3 fields
-    gx::CuVector{TFloat}; gy::CuVector{TFloat}; gz::CuVector{TFloat}
+    G::CuMatrix{TFloat}                      # 3 components as columns (one batched spmv)
     rx::CuVector{TFloat}; ry::CuVector{TFloat}; rz::CuVector{TFloat}
     mx::CuVector{TFloat}; my::CuVector{TFloat}; mz::CuVector{TFloat}
     px::CuVector{TFloat}; py::CuVector{TFloat}; pz::CuVector{TFloat}
     d::CuVector{TFloat}
-    relT3::NTuple{3, CuArray{TFloat, 4}}
+    R3::CuMatrix{TFloat}                     # element gradient, 3 components as columns
     relT1::CuArray{TFloat, 4}
     # preconditioner
     pcfac::Any
@@ -353,7 +353,7 @@ _csr(A::SparseMatrixCSC) = CuSparseMatrixCSR(SparseMatrixCSC{TFloat, Int32}(A))
 #-----------------------------------------------------------------------------
 # element kernels: block = one element, thread (i,j,k) = one node
 #-----------------------------------------------------------------------------
-function _kgrad!(r1, r2, r3, P, cT, Gm, DT, ::Val{N}) where {N}
+function _kgrad!(R, P, cT, Gm, DT, ::Val{N}) where {N}
     i = Int(threadIdx().x); j = Int(threadIdx().y); k = Int(threadIdx().z); e = Int(blockIdx().x)
     Pel = CuStaticSharedArray(TSolve, (N, N, N))
     D   = CuStaticSharedArray(TSolve, (N, N))
@@ -369,9 +369,10 @@ function _kgrad!(r1, r2, r3, P, cT, Gm, DT, ::Val{N}) where {N}
             b += D[j, m] * Pel[i, m, k]
             c += D[k, m] * Pel[i, j, m]
         end
-        r1[i, j, k, e] = a * Gm[i, j, k, 1, e] + b * Gm[i, j, k, 2, e] + c * Gm[i, j, k, 3, e]
-        r2[i, j, k, e] = a * Gm[i, j, k, 4, e] + b * Gm[i, j, k, 5, e] + c * Gm[i, j, k, 6, e]
-        r3[i, j, k, e] = a * Gm[i, j, k, 7, e] + b * Gm[i, j, k, 8, e] + c * Gm[i, j, k, 9, e]
+        base = (e - 1) * N * N * N + (k - 1) * N * N + (j - 1) * N + i
+        R[base, 1] = a * Gm[i, j, k, 1, e] + b * Gm[i, j, k, 2, e] + c * Gm[i, j, k, 3, e]
+        R[base, 2] = a * Gm[i, j, k, 4, e] + b * Gm[i, j, k, 5, e] + c * Gm[i, j, k, 6, e]
+        R[base, 3] = a * Gm[i, j, k, 7, e] + b * Gm[i, j, k, 8, e] + c * Gm[i, j, k, 9, e]
     end
     return nothing
 end
@@ -452,6 +453,8 @@ function _schur_gpu_data(params, op, sch)
     S = sparse(rows, cols, vals, max(nh, 1), npoin)
     z() = CUDA.zeros(TFloat, npoin)
     e4() = CUDA.zeros(TFloat, ngl, ngl, ngl, nelem)
+    G3() = CUDA.zeros(TFloat, npoin, 3)
+    R3M() = CUDA.zeros(TFloat, ngl * ngl * ngl * nelem, 3)
     b = sch.pc.base
     nu = b.nu
     m = sch.ws.m
@@ -477,8 +480,8 @@ function _schur_gpu_data(params, op, sch)
                      CuArray(Vector{Bool}(op.wall)),
                      z(), z(), z(), z(), z(), z(),
                      z(), CUDA.zeros(TFloat, max(nh, 1)), z(), (z(), z(), z()),
-                     z(), z(), z(), z(), z(), z(), z(), z(), z(), z(), z(), z(), z(),
-                     (e4(), e4(), e4()), e4(),
+                     G3(), z(), z(), z(), z(), z(), z(), z(), z(), z(), z(),
+                     R3M(), e4(),
                      nothing, CuArray{Int32}(b.rep), CuArray{Int32}(b.uid), nothing, nothing, nothing, nothing,
                      sch.pc.co === nothing ? nothing : GPUCO(sch.pc.co, nu),
                      CUDA.zeros(Int32, nu), CUDA.zeros(Int32, nu), CUDA.zeros(TFloat, nu),
@@ -499,6 +502,65 @@ function _schur_gpu_data(params, op, sch)
                 nnz(A.Bin), nnz(A.Bout), m, time() - t0)
     flush(stdout)
     get(ENV, "JEXPRESSO_SCHUR_GPU_MEM", "1") == "1" && _gpu_memline("setup", D)
+    return D
+end
+
+#-----------------------------------------------------------------------------
+# Rebuild the device operator from a dump written by _schur_dump (single rank,
+# no MPI, no preconditioner).  Used by tools/schur_gpu_bench.jl to time _gpu_H!
+# without paying the full case setup and driver JIT.  Only the fields _gpu_H!
+# reads are filled; everything the preconditioner / GMRES / MPI needs is a
+# dummy.  KEEP IN SYNC with the SchurGPUData constructor in _schur_gpu_data.
+#-----------------------------------------------------------------------------
+function _schur_gpu_data_from_dump(d; m::Int = 40)
+    npoin = Int(d.npoin); nelem = Int(d.nelem); ngl = Int(d.ngl)
+    nh = length(d.Sh); nu = length(d.rep)
+    z() = CUDA.zeros(TFloat, npoin)
+    e4() = CUDA.zeros(TFloat, ngl, ngl, ngl, nelem)
+    G3() = CUDA.zeros(TFloat, npoin, 3)
+    R3M() = CUDA.zeros(TFloat, ngl * ngl * ngl * nelem, 3)
+    rows = Int[]; cols = Int[]; vals = TFloat[]
+    for r = 1:nh, kk = d.Sptr[r]:d.Sptr[r + 1] - 1
+        push!(rows, r); push!(cols, d.Scol[kk]); push!(vals, d.Sval[kk])
+    end
+    S = sparse(rows, cols, vals, max(nh, 1), npoin)
+    grp = Dict{Int, Vector{Int}}()
+    for ip = 1:npoin
+        push!(get!(grp, Int(d.ip2gip[ip]), Int[]), ip)
+    end
+    qI = Int[]; qJ = Int[]
+    for (_, ips) in grp, a in ips, b in ips
+        push!(qI, a); push!(qJ, b)
+    end
+    Qseam = length(qI) > npoin ? _csr(sparse(qI, qJ, ones(length(qI)), npoin, npoin)) : nothing
+    D = SchurGPUData(nothing, nothing, (plan = nothing,), npoin, nelem, ngl, nh, nu,
+                     CuArray{Int32}(d.cT), CuArray(d.Gm), CuArray(d.DT),
+                     CuArray(d.Minv),
+                     _csr(d.Bin), _csr(d.Bout), _csr(S), CuArray{Int32}(d.Sh),
+                     Qseam, CUDA.zeros(TFloat, npoin),
+                     MPI.COMM_SELF, 1,
+                     nothing, nothing, nothing, nothing, nothing, nothing,
+                     nothing, nothing, nothing, nothing, zeros(TFloat, 0), zeros(TFloat, 0),
+                     nothing, nothing,
+                     CuArray(Vector{Bool}(d.wallx)), CuArray(Vector{Bool}(d.wally)),
+                     CuArray(Vector{Bool}(d.wall)),
+                     CuArray(d.beta), CuArray(d.ibt), CuArray(d.vx), CuArray(d.vy),
+                     CuArray(d.vz), CuArray(d.den),
+                     z(), CUDA.zeros(TFloat, max(nh, 1)), z(), (z(), z(), z()),
+                     G3(), z(), z(), z(), z(), z(), z(), z(), z(), z(), z(),
+                     R3M(), e4(),
+                     nothing, CuArray{Int32}(d.rep), CuArray{Int32}(d.uid),
+                     nothing, nothing, nothing, nothing,
+                     nothing,
+                     CUDA.zeros(Int32, nu), CUDA.zeros(Int32, nu), CUDA.zeros(TFloat, nu),
+                     CUDA.zeros(TFloat, nu), CUDA.zeros(TFloat, nu), CUDA.zeros(TFloat, nu),
+                     z(),
+                     m, CUDA.zeros(TFloat, npoin, m + 1), z(), z(), z(), z(), z(),
+                     CuArray(d.w), z(), CUDA.zeros(TFloat, m + 1),
+                     CUDA.zeros(TFloat, npoin, 2), CUDA.zeros(TFloat, 2 * (m + 1)),
+                     CUDA.zeros(TFloat, m + 1), CUDA.zeros(TFloat, m + 1),
+                     zeros(5), zeros(Int, 5), nothing)
+    copyto!(D.B, d.B)
     return D
 end
 
@@ -720,24 +782,24 @@ const D_ghost_c = Ref{Any}(nothing)
     return t
 end
 
-function _gpu_project!(x, D::SchurGPUData)
+function _gpu_project!(x, D::SchurGPUData; inplace::Bool = true)
     if D.ncx !== nothing
         t0 = _gtic(); mul!(D.t1, D.Bin, x); D.Bin_g === nothing || mul!(D.ncx.hb[1], D.Bin_g, x); _gtoc!(1, t0)
         _ncx_apply!((D.t1,), D.ncx, D)
-        copyto!(x, D.t1)
-        return x
+        inplace && copyto!(x, D.t1)
+        return inplace ? x : D.t1
     end
     t0 = _gtic(); mul!(D.t1, D.Bin, x); _gtoc!(1, t0)
     _gpu_ghost_gather!(D.t1, D.Bin_g, x, D)
     _gpu_dss!((D.t1,), D)
     D.t1 .*= D.Minv
     _gpu_scatter!(D.t1, D)
-    copyto!(x, D.t1)
-    return x
+    inplace && copyto!(x, D.t1)
+    return inplace ? x : D.t1
 end
 
 # Pi on 2-3 fields at once (one assemble_mpi! exchange for all of them)
-function _gpu_project_n!(xs::Tuple, D::SchurGPUData)
+function _gpu_project_n!(xs::Tuple, D::SchurGPUData; inplace::Bool = true)
     n = length(xs)
     if D.ncx !== nothing
         t0 = _gtic()
@@ -746,8 +808,8 @@ function _gpu_project_n!(xs::Tuple, D::SchurGPUData)
         end
         _gtoc!(1, t0)
         _ncx_apply!(ntuple(k -> D.tb[k], n), D.ncx, D)
-        for k = 1:n; copyto!(xs[k], D.tb[k]); end
-        return xs
+        inplace && for k = 1:n; copyto!(xs[k], D.tb[k]); end
+        return inplace ? xs : ntuple(k -> D.tb[k], n)
     end
     for k = 1:n
         t0 = _gtic(); mul!(D.tb[k], D.Bin, xs[k]); _gtoc!(1, t0)
@@ -757,19 +819,40 @@ function _gpu_project_n!(xs::Tuple, D::SchurGPUData)
     for k = 1:n
         D.tb[k] .*= D.Minv
         _gpu_scatter!(D.tb[k], D)
-        copyto!(xs[k], D.tb[k])
+        inplace && copyto!(xs[k], D.tb[k])
     end
-    return xs
+    return inplace ? xs : ntuple(k -> D.tb[k], n)
 end
 
 # the output of the 3-component gradient sweep, one exchange
+function _gpu_assemble_n!(G::CuMatrix, R3::CuMatrix, D::SchurGPUData)
+    n = size(G, 2)
+    cols = ntuple(k -> view(G, :, k), n)
+    if D.ncx !== nothing
+        t0 = _gtic()
+        for k = 1:n
+            mul!(cols[k], D.Bout, view(R3, :, k)); D.Bout_g === nothing || mul!(D.ncx.hb[k], D.Bout_g, view(R3, :, k))
+        end
+        _gtoc!(1, t0)
+        _ncx_apply!(cols, D.ncx, D)
+        return G
+    end
+    # ONE batched sparse product: the matrix is read once for all 3 components
+    t0 = _gtic(); mul!(G, D.Bout, R3); _gtoc!(1, t0)
+    for k = 1:n
+        _gpu_ghost_gather!(cols[k], D.Bout_g, view(R3, :, k), D)
+    end
+    _gpu_dss!(cols, D)
+    for k = 1:n
+        cols[k] .*= D.Minv
+        _gpu_scatter!(cols[k], D)
+    end
+    return G
+end
+
+# tuple form, kept for the diagnostic / W2-budget / check paths (dispatch on the type)
 function _gpu_assemble_n!(Rs::Tuple, relTs::Tuple, D::SchurGPUData)
     n = length(Rs)
-    if get(ENV, "JEXPR_TPRINT", "0") == "1"
-        println(" [tprint] Bout=", typeof(D.Bout), " Bout_g=", typeof(D.Bout_g),
-                " Rs1=", typeof(Rs[1]), " vec(relTs1)=", typeof(vec(relTs[1])),
-                " ncx=", D.ncx === nothing ? "nothing" : string(typeof(D.ncx.hb[1])))
-    end
     if D.ncx !== nothing
         t0 = _gtic()
         for k = 1:n
@@ -809,41 +892,48 @@ function _gpu_H!(HP, P, D::SchurGPUData, λ::Real)
     g = PhysicalConst{Float64}().g
     N = D.ngl
     t0 = _gtic(); D.Pb .= P ./ D.beta; _gtoc!(8, t0)
-    _gpu_project!(D.Pb, D)
+    PbP = _gpu_project!(D.Pb, D; inplace = false)
     t0 = _gtic()
-    D.Pb .*= D.beta
-    @cuda threads = (N, N, N) blocks = D.nelem _kgrad!(D.relT3[1], D.relT3[2], D.relT3[3], D.Pb,
+    PbP .*= D.beta
+    @cuda threads = (N, N, N) blocks = D.nelem _kgrad!(D.R3, PbP,
                                                      D.cT, D.Gm, D.DT, Val(N))
     _gtoc!(7, t0)
     if get(ENV, "JEXPRESSO_SCHUR_GPU_BATCH", "1") == "1"
-        _gpu_assemble_n!((D.gx, D.gy, D.gz), D.relT3, D)
+        _gpu_assemble_n!(D.G, D.R3, D)
     else
-        _gpu_assemble!(D.gx, D.relT3[1], D); _gpu_assemble!(D.gy, D.relT3[2], D); _gpu_assemble!(D.gz, D.relT3[3], D)
-    end
-    if HEVI_DIRICHLET_WALLS[]
-        D.gx .= ifelse.(D.wallx, 0.0, D.gx); D.gy .= ifelse.(D.wally, 0.0, D.gy); D.gz .= ifelse.(D.wall, 0.0, D.gz)
+        _gpu_assemble!(view(D.G, :, 1), view(D.R3, :, 1), D)
+        _gpu_assemble!(view(D.G, :, 2), view(D.R3, :, 2), D)
+        _gpu_assemble!(view(D.G, :, 3), view(D.R3, :, 3), D)
     end
     t0 = _gtic()
     λg = λ * g; λ2g = λ^2 * g
-    D.rx .= -λ .* D.gx
-    D.ry .= -λ .* D.gy
-    D.rz .= -λ .* D.gz .- λg .* (P .* D.ibt)
-    D.mx .= D.rx; D.my .= D.ry
-    D.mz .= D.rz .+ (-λ2g .* (D.vx .* D.rx .+ D.vy .* D.ry .+ D.vz .* D.rz)) ./ D.den
-    D.px .= D.mx; D.py .= D.my; D.pz .= D.mz
-    _gtoc!(8, t0)
-    if get(ENV, "JEXPRESSO_SCHUR_GPU_BATCH", "1") == "1"
-        _gpu_project_n!((D.px, D.py, D.pz), D)
+    if HEVI_DIRICHLET_WALLS[]
+        # the wall mask folded into the -λ scaling: same values, three broadcasts fewer
+        D.rx .= -λ .* ifelse.(D.wallx, 0.0, view(D.G, :, 1))
+        D.ry .= -λ .* ifelse.(D.wally, 0.0, view(D.G, :, 2))
+        D.rz .= -λ .* ifelse.(D.wall, 0.0, view(D.G, :, 3)) .- λg .* (P .* D.ibt)
     else
+        D.rx .= -λ .* view(D.G, :, 1)
+        D.ry .= -λ .* view(D.G, :, 2)
+        D.rz .= -λ .* view(D.G, :, 3) .- λg .* (P .* D.ibt)
+    end
+    D.mz .= D.rz .+ (-λ2g .* (D.vx .* D.rx .+ D.vy .* D.ry .+ D.vz .* D.rz)) ./ D.den
+    _gtoc!(8, t0)
+    local qx, qy, qz
+    if get(ENV, "JEXPRESSO_SCHUR_GPU_BATCH", "1") == "1"
+        qx, qy, qz = _gpu_project_n!((D.rx, D.ry, D.mz), D; inplace = false)
+    else
+        D.px .= D.rx; D.py .= D.ry; D.pz .= D.mz
         _gpu_project!(D.px, D); _gpu_project!(D.py, D); _gpu_project!(D.pz, D)
+        qx, qy, qz = D.px, D.py, D.pz
     end
     t0 = _gtic()
-    @cuda threads = (N, N, N) blocks = D.nelem _kdiv!(D.relT1, D.px, D.py, D.pz, D.wall, D.wallx, D.wally,
+    @cuda threads = (N, N, N) blocks = D.nelem _kdiv!(D.relT1, qx, qy, qz, D.wall, D.wallx, D.wally,
                                                     D.cT, D.Gm, D.DT, Val(N))
     _gtoc!(7, t0)
     _gpu_assemble!(D.d, D.relT1, D)
     t0 = _gtic()
-    HP .= P .* D.ibt .+ λ .* (D.mx .* D.vx .+ D.my .* D.vy .+ D.mz .* D.vz) .+ λ .* D.d
+    HP .= P .* D.ibt .+ λ .* (D.rx .* D.vx .+ D.ry .* D.vy .+ D.mz .* D.vz) .+ λ .* D.d
     _gtoc!(8, t0)
     return HP
 end
@@ -2035,14 +2125,17 @@ function _gpu_schur_momentum_P!(st::SchurState, P, params, op, λ::Real)
     D.Pb .= Pd ./ D.beta
     _gpu_project!(D.Pb, D)
     D.Pb .*= D.beta
-    @cuda threads = (N, N, N) blocks = D.nelem _kgrad!(D.relT3[1], D.relT3[2], D.relT3[3], D.Pb,
+    @cuda threads = (N, N, N) blocks = D.nelem _kgrad!(D.R3, D.Pb,
                                                      D.cT, D.Gm, D.DT, Val(N))
-    _gpu_assemble_n!((D.gx, D.gy, D.gz), D.relT3, D)
+    _gpu_assemble_n!(D.G, D.R3, D)
     if HEVI_DIRICHLET_WALLS[]
-        D.gx .= ifelse.(D.wallx, 0.0, D.gx); D.gy .= ifelse.(D.wally, 0.0, D.gy); D.gz .= ifelse.(D.wall, 0.0, D.gz)
+        D.rx .= -λ .* ifelse.(D.wallx, 0.0, view(D.G, :, 1))
+        D.ry .= -λ .* ifelse.(D.wally, 0.0, view(D.G, :, 2))
+        D.rz .= -λ .* ifelse.(D.wall, 0.0, view(D.G, :, 3)) .- (λ * g) .* (Pd .* D.ibt)
+    else
+        D.rx .= -λ .* view(D.G, :, 1); D.ry .= -λ .* view(D.G, :, 2)
+        D.rz .= -λ .* view(D.G, :, 3) .- (λ * g) .* (Pd .* D.ibt)
     end
-    D.rx .= -λ .* D.gx; D.ry .= -λ .* D.gy
-    D.rz .= -λ .* D.gz .- (λ * g) .* (Pd .* D.ibt)
     _gpu_ainv!(D, λ)
     copyto!(st.mx, D.mx); copyto!(st.my, D.my); copyto!(st.mz, D.mz)
     _free!(Pd)

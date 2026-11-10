@@ -1,4 +1,5 @@
 using Quadmath
+include(joinpath(@__DIR__, "momentum_z_filter.jl"))
 
 #---------------------------------------------------------------------------------------
 # Dummy Laguerre arguments.
@@ -95,6 +96,56 @@ function set_upper_filter!(mesh, xgl, fx, fy, inputs, rank)
 end
 
 # ξ, η, ζ contractions of one equation of one element (q_t -> fqf).
+#----------------------------------------------------------------------
+# :filter_basis => "orthogonal_xy" (LESICP "option C", 11e758d4): the orthogonal-Legendre
+# filter along an element's two horizontal local directions and the hierarchical one along its
+# vertical direction. The hierarchical top mode is P_N - P_{N-2}, so damping it feeds P_{N-2}
+# (P2 <- P4 +mu at N = 4): not a contraction, and with the implicit step it grows one-element P2
+# modes horizontally (GIGALES, v2 face streaks). The orthogonal filter has no leak but moves face
+# values; vertically that would move the wall nodes, so the vertical keeps the hierarchical
+# basis, which leaves face values alone. The vertical local direction is found per element (the
+# one with the largest z extent), so any mesh orientation and AMR level is handled.
+#----------------------------------------------------------------------
+mutable struct FilterXY
+    hb::Matrix{Float64}; ob::Matrix{Float64}      # base matrices: hierarchical (vertical, mu_z), orthogonal (horizontal, mu_x)
+    h::Matrix{Float64};  h_t::Matrix{Float64}     # current (possibly folded to a power by the ARK step filter)
+    o::Matrix{Float64};  o_t::Matrix{Float64}
+    n::Int
+end
+const FILTER_XY = Ref{Union{Nothing, FilterXY}}(nothing)
+
+function set_filter_xy!(nop, xgl, mesh, inputs, rank)
+    set_momentum_z_filter!(nop, xgl, mesh, inputs, rank)
+    if string(get(inputs, :filter_basis, "hierarchical")) != "orthogonal_xy" || !inputs[:lfilter]
+        FILTER_XY[] = nothing
+        return nothing
+    end
+    hb = Float64.(init_filter(nop, xgl, inputs[:mu_z], mesh, inputs, rank; basis = "hierarchical"))
+    ob = Float64.(init_filter(nop, xgl, inputs[:mu_x], mesh, inputs, rank; basis = "orthogonal"))
+    FILTER_XY[] = FilterXY(hb, ob, copy(hb), Matrix(transpose(hb)), copy(ob), Matrix(transpose(ob)), 1)
+    rank == 0 && println(" # filter basis: orthogonal_xy (orthogonal Legendre horizontally, hierarchical vertically, per element)")
+    return nothing
+end
+
+# the ARK step filter folds its matrices to the n-th power; the per-element pair follows
+function fold_filter_xy!(n)
+    F = FILTER_XY[]
+    (F === nothing || F.n == n) && return nothing
+    F.h .= F.hb^n; F.h_t .= transpose(F.h)
+    F.o .= F.ob^n; F.o_t .= transpose(F.o)
+    F.n = n
+    return nothing
+end
+
+# local direction (1, 2, 3) of element e along which z changes most
+@inline function _elem_vertical_dir(connijk, z, e, ngl)
+    @inbounds begin
+        z0 = z[connijk[e,1,1,1]]
+        d1 = abs(z[connijk[e,ngl,1,1]] - z0); d2 = abs(z[connijk[e,1,ngl,1]] - z0); d3 = abs(z[connijk[e,1,1,ngl]] - z0)
+    end
+    return d3 >= d1 && d3 >= d2 ? 3 : (d2 >= d1 ? 2 : 1)
+end
+
 @inline function _filter_elem_3d!(fqf, q_t, q_ti, q_tij, fx, fy_t, fz_t, m, ngl, ::Type{TF}) where TF
     @inbounds begin
         ## KSI derivative
@@ -535,15 +586,16 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_3D, ::PERT;
     DSS_global_RHS!(B, params.g_dss_cache, neqs)
     for ieq = 1:neqs
         divide_by_mass_matrix!(@view(B[:,ieq]), params.vaux, params.Minv, neqs, npoin, AD)
-        if ladapt == true
-            DSS_nc_scatter_rhs!(@view(B[:,ieq]), SD, QT,
-                                params.mesh.non_conforming_facets,
-                                params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
-                                params.q_el, params.q_el_pro, params.q_ghost_c,
-                                params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
-                                params.mesh.gip2ip, params.mesh.cgip_local,
-                                ngl-1, params.interp)
-        end
+    end
+    if ladapt == true
+        # all equations in one ghost exchange
+        DSS_nc_scatter_rhs_cols!(@view(B[:,1:neqs]), SD, QT,
+                                 params.mesh.non_conforming_facets,
+                                 params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
+                                 params.q_el_pro,
+                                 params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
+                                 params.mesh.gip2ip, params.mesh.cgip_local,
+                                 ngl-1, params.interp)
     end
 
     @views uaux[:,1:neqs] .= B[:,1:neqs]
@@ -551,6 +603,11 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_3D, ::PERT;
     uaux2u!(u, @view(uaux[:,:]), neqs, npoin)
 end
 
+
+# --- filter phase profiler (bench, JEXPRESSO_FILTER_TIME=1) -----------------
+const FILT_PROF = zeros(8)
+const FILT_PROF_N = Ref(0)
+@inline _fp_on() = hevi_prof_on() && get(ENV, "JEXPRESSO_FILTER_TIME", "0") == "1"
 
 function filter!(u, params, t, uaux, connijk, Je, SD::NSD_3D, ::TOTAL;
                  connijk_lag = FILTER_NO_CONN_LAG_3D, Je_lag = FILTER_NO_JE_LAG_3D, ladapt = false)
@@ -585,14 +642,27 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_3D, ::TOTAL;
 
     TF    = eltype(B)
 
+    _fp = _fp_on(); _tA = time_ns()
     u2uaux!(@view(uaux[:,:]), u, neqs, npoin)
 
     ## Subtract reference state from ALL prognostic variables (ρ, ρu, ρv, ρw,
     ## ρE for TOTAL) before filtering — see 2D ::TOTAL comment for rationale.
-    @views uaux[:,1:neqs] .-= qe[:,1:neqs]
+    ## :filter_dev_eqs restricts that to a subset; (2:4) reproduces the older
+    ## filter (hw/giga_les_sgsfix), which filtered ρ, ρE and the tracers as
+    ## TOTALS and only the momenta as deviations.
+    devr = get(params.inputs, :filter_dev_eqs, 1:neqs)
+    for m in devr
+        @views uaux[:,m] .-= qe[:,m]
+    end
 
+    _fp && (FILT_PROF[1] += (time_ns() - _tA) * 1e-9); _tA = time_ns()
     uf = UPPER_FILTER[]     # nothing unless :lfilter_upper (set_upper_filter!)
+    FXY = FILTER_XY[]       # nothing unless :filter_basis => "orthogonal_xy" (set_filter_xy!)
+    MZF = MOMENTUM_Z_FILTER[]
+    MZF !== nothing && !isfinite(MZF.dt) && error("momentum_z_filter not prepared with accepted-step dt")
+    zc  = params.mesh.z
 
+    _fp && (FILT_PROF[2] += (time_ns() - _tA) * 1e-9); _tA = time_ns()
     ## Loop through the elements
     @inbounds for e = 1:nelem
 
@@ -611,12 +681,26 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_3D, ::TOTAL;
             end
         end
 
+        fxs, fys_t, fzs_t = fx, fy_t, fz_t
+        if FXY !== nothing
+            dv = _elem_vertical_dir(connijk, zc, e, ngl)
+            fxs   = dv == 1 ? FXY.h   : FXY.o
+            fys_t = dv == 2 ? FXY.h_t : FXY.o_t
+            fzs_t = dv == 3 ? FXY.h_t : FXY.o_t
+        end
+
         ### Construct local derivatives for prognostic variables
         for m = 1:neqs
-            if re > 0.0 && m in uf.eqs
+            if MZF !== nothing && (m == 2 || m == 3)
+                # Replace only the physical vertical matrix for horizontal momentum.
+                # FXY matrices in both horizontal directions retain the baseline fold.
+                _filter_elem_3d!(fqf, q_t, q_ti, q_tij,
+                    dv == 1 ? MZF.F : fxs, dv == 2 ? MZF.Ft : fys_t,
+                    dv == 3 ? MZF.Ft : fzs_t, m, ngl, TF)
+            elseif re > 0.0 && m in uf.eqs
                 _filter_elem_3d!(fqf, q_t, q_ti, q_tij, uf.fxe, uf.fye_t, fz_t, m, ngl, TF)
             else
-                _filter_elem_3d!(fqf, q_t, q_ti, q_tij, fx, fy_t, fz_t, m, ngl, TF)
+                _filter_elem_3d!(fqf, q_t, q_ti, q_tij, fxs, fys_t, fzs_t, m, ngl, TF)
             end
         end
 
@@ -641,6 +725,7 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_3D, ::TOTAL;
         end
     end
 
+    _fp && (FILT_PROF[3] += (time_ns() - _tA) * 1e-9); _tA = time_ns()
     if ladapt == true
         DSS_nc_gather_rhs!(B, SD, QT, b,
                            params.mesh.non_conforming_facets,
@@ -652,25 +737,44 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_3D, ::TOTAL;
                            ngl-1, neqs, params.interp)
         DSS_rhs!(B, b, connijk, nelem, ngl, neqs, SD, AD)
     end
+    _fp && (FILT_PROF[4] += (time_ns() - _tA) * 1e-9); _tA = time_ns()
 
+    _fp && (FILT_PROF[5] += (time_ns() - _tA) * 1e-9); _tA = time_ns()
     DSS_global_RHS!(B, params.g_dss_cache, neqs)
+    _fp && (FILT_PROF[6] += (time_ns() - _tA) * 1e-9); _tA = time_ns()
     for ieq = 1:neqs
         divide_by_mass_matrix!(@view(B[:,ieq]), params.vaux, params.Minv, neqs, npoin, AD)
-        if ladapt == true
-            DSS_nc_scatter_rhs!(@view(B[:,ieq]), SD, QT,
-                                params.mesh.non_conforming_facets,
-                                params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
-                                params.q_el, params.q_el_pro, params.q_ghost_c,
-                                params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
-                                params.mesh.gip2ip, params.mesh.cgip_local,
-                                ngl-1, params.interp)
-        end
+    end
+    if ladapt == true
+        # all equations in one ghost exchange
+        DSS_nc_scatter_rhs_cols!(@view(B[:,1:neqs]), SD, QT,
+                                 params.mesh.non_conforming_facets,
+                                 params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
+                                 params.q_el_pro,
+                                 params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
+                                 params.mesh.gip2ip, params.mesh.cgip_local,
+                                 ngl-1, params.interp)
     end
 
+    MZF !== nothing && audit_momentum_z_filter!(params, t, uaux, B, connijk, Je)
+
+    _fp && (FILT_PROF[7] += (time_ns() - _tA) * 1e-9); _tA = time_ns()
     @views uaux[:,1:neqs] .= B[:,1:neqs]
-    @views uaux[:,1:neqs] .+= qe[:,1:neqs]
+    for m in devr
+        @views uaux[:,m] .+= qe[:,m]
+    end
 
     uaux2u!(u, @view(uaux[:,:]), neqs, npoin)
+    if _fp
+        FILT_PROF[8] += (time_ns() - _tA) * 1e-9
+        FILT_PROF_N[] += 1
+        if FILT_PROF_N[] % 50 == 0
+            n = FILT_PROF_N[]; v = 1e3 .* FILT_PROF ./ n
+            @printf(" [filter split] %d calls, ms: prep %.2f elem %.2f gather %.2f dss %.2f global %.2f divide %.2f scatter %.2f tail %.2f | sum %.2f\n",
+                    n, v..., sum(v))
+            flush(stdout)
+        end
+    end
 end
 
 
@@ -761,7 +865,7 @@ end
 end
 
 
-function init_filter(nop,xgl,mu_x,mesh,inputs, rank; vertical = false)
+function init_filter(nop,xgl,mu_x,mesh,inputs, rank; basis = nothing)
     
     if rank == 0
         println(" # Legendre filter")
@@ -802,22 +906,22 @@ function init_filter(nop,xgl,mu_x,mesh,inputs, rank; vertical = false)
                 end
             end
         end
-        # :filter_basis => "orthogonal" filters in the plain Legendre basis;
-        # "orthogonal_xy" does so in the horizontal directions only and keeps
-        # the hierarchical basis in the vertical, which never moves a face
-        # value, so wall nodes are left alone.
-        # In the hierarchical one the top mode is the bubble P_N - P_{N-2}, so
-        # damping it moves its P_N amplitude into P_{N-2}: at N = 4, mu 0.15,
-        # P2 <- P4 is +0.15, and the filter is not a contraction in the LGL
-        # mass-weighted norm (max singular value 1.028). Times the L-stable
-        # ARS343 implicit step that grows a one-element P2 mode under IMEX
-        # (GIGALES linear experiment, A + implicit step + filter only, 10x2,
-        # dt 0.8: xi/eta hierarchical 6e-7 -> 2180 in 9000 s; orthogonal
-        # decays). The orthogonal filter is an exact contraction in that norm;
-        # it changes face values, which the DSS average that follows restores.
-        basis = get(inputs, :filter_basis, "hierarchical")
-        if basis == "orthogonal" || (basis == "orthogonal_xy" && !vertical)
+        # :filter_basis => "orthogonal": weight the orthogonal Legendre modes P_k
+        # instead of the hierarchical ones. The hierarchical top mode is P_N - P_{N-2},
+        # so damping it adds mu*c_N to P_{N-2} on every application: at N = 4,
+        # mu = 0.15 the filter maps P4 -> 0.85 P4 + 0.15 P2 and is not contractive in
+        # the LGL mass norm (largest singular value 1.028). Under the IMEX implicit
+        # step that leak grows a horizontal P2 element mode (GIGALES upper levels,
+        # Bloch K = 2pi/60 km). The orthogonal version is an orthogonal projection
+        # in that norm; it changes face values (P_N(+-1) = 1), which the DSS that
+        # follows averages back to continuity.
+        # basis: this call's basis ("hierarchical" | "orthogonal"); nothing = :filter_basis
+        # ("orthogonal_xy" builds the default hierarchical matrices here and the per-element
+        # pair in set_filter_xy!)
+        bas = basis === nothing ? string(get(inputs, :filter_basis, "hierarchical")) : basis
+        if bas == "orthogonal"
             leg2 .= leg
+            rank == 0 && basis === nothing && println(" # filter basis: orthogonal Legendre")
         end
     elseif (nop+1 == mesh.ngr)
         
@@ -860,7 +964,7 @@ function init_filter(nop,xgl,mu_x,mesh,inputs, rank; vertical = false)
     filter_type = inputs[:filter_type]
     if (filter_type == "erf")   
         if rank == 0
-            println(" # erf filtering on (", get(inputs, :filter_basis, "hierarchical"), " basis", vertical ? ", vertical)" : ")")
+            println(" # erf filtering on")
         end
         
         for k=1:nop+1
@@ -907,6 +1011,15 @@ function init_filter(nop,xgl,mu_x,mesh,inputs, rank; vertical = false)
             f[i,j] = mu_x * sum
         end
         f[i,i] = f[i,i] + (1.0 - mu_x)
+    end
+    # :filter_power => n: the 1D filter applied n times, folded into one matrix (f^n), so
+    # one application per step damps the grid scale as n per-step applications would --
+    # the explicit run filters once per STAGE, 5 stages per step at a step 10x smaller
+    # than IMEX's, so matching it per unit time takes n ~ 50 at IMEX dt 2.
+    npow = Int(get(inputs, :filter_power, 1))
+    if npow > 1
+        f = f^npow
+        rank == 0 && println(" # filter folded to its power ", npow)
     end
     return f
 end

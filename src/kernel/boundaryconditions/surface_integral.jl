@@ -28,6 +28,35 @@ function DSS_surface_integral!(S_flux, S_face, M_surf_inv, nfaces, ngl, z, zmin,
 
 end
 
+# S_face (face integrals of the boundary fluxes) onto the element nodes of each face's
+# element, rhs_el[iel, i, j, k, ieq]; the node is found by its point id in the element
+function surface_integral_to_el!(rhs_el, S_face, connijk, poin_in_bdy_face, bdy_face_in_elem, nfaces, ngl, neqs)
+    @inbounds for iface = 1:nfaces
+        e = bdy_face_in_elem[iface]
+        for j = 1:ngl, i = 1:ngl
+            ip = poin_in_bdy_face[iface, i, j]
+            a = 0; b = 0; c = 0
+            for k = (1, ngl), jj = 1:ngl, ii = 1:ngl          # floor and lid first
+                if connijk[e, ii, jj, k] == ip
+                    a = ii; b = jj; c = k; break
+                end
+            end
+            if a == 0
+                for k = 1:ngl, jj = 1:ngl, ii = 1:ngl
+                    if connijk[e, ii, jj, k] == ip
+                        a = ii; b = jj; c = k; break
+                    end
+                end
+            end
+            a == 0 && error("surface_integral_to_el!: face $iface node ($i,$j) = point $ip is not in element $e")
+            for ieq = 1:neqs
+                rhs_el[e, a, b, c, ieq] += S_face[iface, i, j, ieq]
+            end
+        end
+    end
+    return rhs_el
+end
+
 function build_surface_mass_matrix(nfaces, npoin, ω, ψ, ngl, Jac_face, poin_in_bdy_face, T, Δx, inputs)
 
     Mface = zeros(T, ngl^2, ngl^2, nfaces)

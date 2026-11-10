@@ -3,7 +3,8 @@ abstract type AbstractSGSModel end
 #----------------------------------------------------------------------
 # Smagorinsky
 #----------------------------------------------------------------------
-Base.@kwdef mutable struct SGS_SMAG{T <: AbstractFloat, dims1, backend, VT} <: AbstractSGSModel
+Base.@kwdef mutable struct SGS_SMAG{T <: AbstractFloat, backend, VT} <: AbstractSGSModel
+    dims1::Any   # array size: a field, not a type parameter, so the type does not change with the mesh
 
     # physical constants — no defaults; set by allocator from PhysicalConst
     Pr_t::T
@@ -75,7 +76,8 @@ end
 #----------------------------------------------------------------------
 # Vreman
 #----------------------------------------------------------------------
-Base.@kwdef mutable struct SGS_VREM{T <: AbstractFloat, dims1, backend, VT} <: AbstractSGSModel
+Base.@kwdef mutable struct SGS_VREM{T <: AbstractFloat, backend, VT} <: AbstractSGSModel
+    dims1::Any   # array size: a field, not a type parameter, so the type does not change with the mesh
 
     # physical constants — no defaults; set by allocator from PhysicalConst
     Pr_t::T
@@ -180,7 +182,8 @@ function allocate_SGS(npoin, T, backend, PhysConst, ::SMAG; C_s = PhysConst.C_s,
                       kwargs...)
     dims1 = (Int64(npoin),)
     VT    = typeof(KernelAbstractions.zeros(backend, T, dims1))
-    return SGS_SMAG{T, dims1, backend, VT}(
+    return SGS_SMAG{T, backend, VT}(
+        dims1 = dims1,
         Pr_t    = T(PhysConst.Pr_t),
         Sc_t    = T(PhysConst.Sc_t),
         μ_mol   = T(PhysConst.μ_mol),
@@ -223,7 +226,8 @@ function allocate_SGS(npoin, T, backend, PhysConst, ::VREM; C_s = PhysConst.C_s,
                       kwargs...)
     dims1 = (Int64(npoin),)
     VT    = typeof(KernelAbstractions.zeros(backend, T, dims1))
-    return SGS_VREM{T, dims1, backend, VT}(
+    return SGS_VREM{T, backend, VT}(
+        dims1 = dims1,
         Pr_t    = T(PhysConst.Pr_t),
         Sc_t    = T(PhysConst.Sc_t),
         μ_mol   = T(PhysConst.μ_mol),
@@ -295,7 +299,9 @@ end
 # for the SAME element, so every value the viscous kernel reads inside that
 # element is that element's own.
 #
-Base.@kwdef mutable struct SGS_DSGS{T <: AbstractFloat, dims1, dimsE, backend, VT} <: AbstractSGSModel
+Base.@kwdef mutable struct SGS_DSGS{T <: AbstractFloat, backend, VT} <: AbstractSGSModel
+    dims1::Any   # array size: a field, not a type parameter, so the type does not change with the mesh
+    dimsE::Any   # array size: a field, not a type parameter, so the type does not change with the mesh
 
     # physical constants — no defaults; set by allocator from PhysicalConst
     Pr_t::T
@@ -422,7 +428,9 @@ function allocate_SGS(npoin, T, backend, PhysConst, ::DSGS;
     dims1 = (Int64(npoin),)
     dimsE = (Int64(nelem),)
     VT    = typeof(KernelAbstractions.zeros(backend, T, dims1))
-    return SGS_DSGS{T, dims1, dimsE, backend, VT}(
+    return SGS_DSGS{T, backend, VT}(
+        dims1 = dims1,
+        dimsE = dimsE,
         avg     = zeros(T, Int64(neqs)),
         denom   = zeros(T, Int64(neqs)),
         scale   = zeros(T, Int64(neqs)),

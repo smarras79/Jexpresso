@@ -201,7 +201,8 @@ end
 @inline function _kdev_dst!(dst, Xq, qed, doff, qoff, n)
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i <= n || return nothing
-    @inbounds dst[doff + i - 1] = Xq[i] + qed[qoff + i - 1]
+    # mixed precision: Xq is TFloat, dst is the state (TFloat) -- widen explicitly
+    @inbounds dst[doff + i - 1] = TFloat(Xq[i] + qed[qoff + i - 1])
     return nothing
 end
 
@@ -245,15 +246,17 @@ function _schur_dev_momentum_P!(D::SchurGPUData, P, λ::Real)
     D.Pb .= P ./ D.beta
     _gpu_project!(D.Pb, D)
     D.Pb .*= D.beta
-    @cuda threads = (N, N, N) blocks = D.nelem _kgrad!(D.relT3[1], D.relT3[2], D.relT3[3],
+    @cuda threads = (N, N, N) blocks = D.nelem _kgrad!(D.R3,
         D.Pb, D.cT, D.Gm, D.DT, Val(N))
-    _gpu_assemble_n!((D.gx, D.gy, D.gz), D.relT3, D)
+    _gpu_assemble_n!(D.G, D.R3, D)
     if HEVI_DIRICHLET_WALLS[]
-        D.gx .= ifelse.(D.wallx, 0.0, D.gx); D.gy .= ifelse.(D.wally, 0.0, D.gy)
-        D.gz .= ifelse.(D.wall, 0.0, D.gz)
+        D.rx .= -λ .* ifelse.(D.wallx, 0.0, view(D.G, :, 1))
+        D.ry .= -λ .* ifelse.(D.wally, 0.0, view(D.G, :, 2))
+        D.rz .= -λ .* ifelse.(D.wall, 0.0, view(D.G, :, 3)) .- (λ * g) .* (P .* D.ibt)
+    else
+        D.rx .= -λ .* view(D.G, :, 1); D.ry .= -λ .* view(D.G, :, 2)
+        D.rz .= -λ .* view(D.G, :, 3) .- (λ * g) .* (P .* D.ibt)
     end
-    D.rx .= -λ .* D.gx; D.ry .= -λ .* D.gy
-    D.rz .= -λ .* D.gz .- (λ * g) .* (P .* D.ibt)
     _gpu_ainv!(D, λ)
     return D
 end
@@ -293,6 +296,7 @@ const _DEV_T = zeros(2)      # (GMRES seconds, solves) on the device path
 with every point-sized loop on the device. The drop-in for
 `imex3d_solve_schur!` on device-resident state (see schur_dev.jl's header).
 """
+const _KP = Ref(0); const _KP_T = Ref(0.0)
 function imex3d_solve_schur_dev!(d_dst::CuArray, d_src::CuArray, params, gdt::Real)
 
     imex  = params.imex
@@ -350,6 +354,14 @@ function imex3d_solve_schur_dev!(d_dst::CuArray, d_src::CuArray, params, gdt::Re
     end
     copyto!(W.P, D.X)
     hevi_trace("    IMEX/Schur dev: GMRES done in ", iters, " iterations, rel. residual ", rel)
+    if get(ENV, "JEXPR_KPROBE", "0") == "1"
+        # JEXPRESSO_PREC probe: iteration count and wall time of the scalar solve
+        _KP[] += 1
+        _KP_T[] += (time_ns() - _tg) * 1e-9
+        (_KP[] <= 6 || _KP[] % 100 == 0) && (println(" [kprobe] solve ", _KP[],
+            " iters=", iters, " rel=", rel, " converged=", converged,
+            " t=", round(1e3 * (time_ns() - _tg) * 1e-9; digits = 1), " ms"); flush(stdout))
+    end
     # JEXPRESSO_PREC=32: on failure _gpu_gmres_* returns X = 0 (or garbage). Recovering the
     # five fields from that poisons the state for every later stage; leave d_dst untouched
     # so the FIRST bad stage is the one that shows up.

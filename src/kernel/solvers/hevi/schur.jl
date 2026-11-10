@@ -225,6 +225,42 @@ end
  the matrix Giraldo writes as A = I + lam^2 (g/theta0) (grad theta0)^T.
 =============================================================================#
 
+#=============================================================================
+ MOISTURE (equation 6 implicit, advective rho*qt row). With Q = rho*qt and
+ P = beta*Theta + gammarho*rho + gq*Q, the row Q + lam*(qb*Div[W m] + (W m).grad(qb))
+ = b_Q gives s := Q - qb*rho = b_Q - qb*b_rho - lam*(W m).grad(qb), pointwise in m
+ like q. Then P = beta*(q + (gq/beta)*s) + beta*tpe*rho with
+     tpe = thetap + gq*qb/beta,      G = grad(tb) + (gq/beta)*grad(qb)
+ so the reduction is the same with q -> q + (gq/beta)*s, thetap -> tpe and
+ grad(tb) -> G. Without equation 6 these are thetap and grad(tb), bit for bit.
+=============================================================================#
+#
+# PRECIPITATION (equation 7, R = rho*qp) enters the same way with its own gp, pb:
+# u := R - pb*rho is pointwise in m, P gains gp*R, so tpe and G gain gp*pb/beta and
+# (gp/beta)*grad(pb), and q -> q + (gq/beta)*s + (gp/beta)*u.
+#
+# `_sch_lqt` is a bit mask: 1 = rho*qt implicit, 2 = rho*qp implicit, 0 = neither.
+@inline _sch_lqt(op) = (op.slot[6] > 0 && length(op.dqbdx) > 0 ? 1 : 0) |
+                       (op.slot[7] > 0 && length(op.dpbdx) > 0 ? 2 : 0)
+@inline function _sch_tpe(op, ip, m::Integer)
+    t = op.thetap[ip]
+    (m & 1) != 0 && (t += op.gq[ip] * op.qtbar[ip] / op.beta[ip])
+    (m & 2) != 0 && (t += op.gp[ip] * op.qpbar[ip] / op.beta[ip])
+    return t
+end
+@inline function _sch_G(op, ip, m::Integer)
+    Gx = op.dtbdx[ip]; Gy = op.dtbdy[ip]; Gz = op.dtbdz[ip]
+    if (m & 1) != 0
+        a = op.gq[ip] / op.beta[ip]
+        Gx += a * op.dqbdx[ip]; Gy += a * op.dqbdy[ip]; Gz += a * op.dqbdz[ip]
+    end
+    if (m & 2) != 0
+        a = op.gp[ip] / op.beta[ip]
+        Gx += a * op.dpbdx[ip]; Gy += a * op.dpbdy[ip]; Gz += a * op.dpbdz[ip]
+    end
+    return (Gx, Gy, Gz)
+end
+
 """
     schur_amat_inv!(mx, my, mz, rx, ry, rz, op, lam)
 
@@ -257,12 +293,15 @@ answer.
 @inline function schur_amat_inv!(mx, my, mz, rx, ry, rz, op::HEVIOperator, lam::Real)
     g  = PhysicalConst{Float64}().g
     λ2g = Float64(lam)^2 * g
-    tb = op.thetabar
+    # ENERGY: rho = P/(beta*tp) - q/tp with q advected by grad(tb), so the
+    # rank-one coupling is grad(tb)/tp. tp == tb for θ (see operator.jl).
     wz = op.wall
+    lqt = _sch_lqt(op)
     @inbounds for ip in eachindex(rx)
-        vx = op.wallx[ip] ? 0.0 : op.dtbdx[ip] / tb[ip]
-        vy = op.wally[ip] ? 0.0 : op.dtbdy[ip] / tb[ip]
-        vz = wz[ip]       ? 0.0 : op.dtbdz[ip] / tb[ip]
+        tpe = _sch_tpe(op, ip, lqt); Gx, Gy, Gz = _sch_G(op, ip, lqt)
+        vx = op.wallx[ip] ? 0.0 : Gx / tpe
+        vy = op.wally[ip] ? 0.0 : Gy / tpe
+        vz = wz[ip]       ? 0.0 : Gz / tpe
         den = 1.0 + λ2g * vz
         # den = 1 + lam^2*N^2. Positive for stable stratification; it can only
         # vanish where N^2 < 0, i.e. convective overturning at the step size.
@@ -326,11 +365,14 @@ struct SchurState{TF <: AbstractFloat}
     # NOT m - c. Getting that wrong gives a recovery that looks right and is
     # wrong only where grad(tb) is large.
     mbx::Vector{TF}; mby::Vector{TF}; mbz::Vector{TF}
+    # the KNOWN parts b_Theta - tb*b_rho and b_Q - qb*b_rho, kept apart for the recovery
+    qk::Vector{TF}; sk::Vector{TF}
+    pk::Vector{TF}                    # b_R - pb*b_rho (precipitation, equation 7)
 end
 function SchurState(npoin::Int, nimp::Int; kern = nothing)
     z() = zeros(Float64, npoin)
     SchurState(SchurWork(npoin, nimp; kern = kern), z(), z(), z(), z(), z(), z(), z(),
-               z(), z(), z(), z(), z(), z(), z())
+               z(), z(), z(), z(), z(), z(), z(), z(), z(), z())
 end
 
 """
@@ -345,9 +387,10 @@ cannot drift apart.
 function schur_momentum!(st::SchurState, P, params, op, lam::Real; known::Bool = false)
     λ = Float64(lam); g = PhysicalConst{Float64}().g
     schur_grad!(st.w.gx, st.w.gy, st.w.gz, P, params, op, st.w)
-    tb, β = op.thetabar, op.beta
+    β = op.beta
+    lqt = _sch_lqt(op)
     @inbounds for ip in eachindex(P)
-        bp = P[ip] / (β[ip] * tb[ip])
+        bp = P[ip] / (β[ip] * _sch_tpe(op, ip, lqt))
         st.rx[ip] = -λ * st.w.gx[ip]                + (known ? st.cx[ip] : 0.0)
         st.ry[ip] = -λ * st.w.gy[ip]                + (known ? st.cy[ip] : 0.0)
         st.rz[ip] = -λ * st.w.gz[ip] - λ * g * bp   + (known ? st.cz[ip] : 0.0)
@@ -370,13 +413,15 @@ function schur_H!(HP, P, params, op, lam::Real, st::SchurState)
     λ = Float64(lam)
     schur_momentum!(st, P, params, op, λ; known = false)
     schur_divW!(st.d, st.mx, st.my, st.mz, params, op, st.w)
-    tb, β = op.thetabar, op.beta
+    β = op.beta
+    lqt = _sch_lqt(op)
     @inbounds for ip in eachindex(P)
         mx = op.wallx[ip] ? 0.0 : st.mx[ip]
         my = op.wally[ip] ? 0.0 : st.my[ip]
         mz = op.wall[ip]  ? 0.0 : st.mz[ip]
-        adv = mx*op.dtbdx[ip] + my*op.dtbdy[ip] + mz*op.dtbdz[ip]
-        HP[ip] = P[ip] / (β[ip] * tb[ip]) + λ * adv / tb[ip] + λ * st.d[ip]
+        tpe = _sch_tpe(op, ip, lqt); Gx, Gy, Gz = _sch_G(op, ip, lqt)
+        adv = mx*Gx + my*Gy + mz*Gz
+        HP[ip] = P[ip] / (β[ip] * tpe) + λ * adv / tpe + λ * st.d[ip]
     end
     return HP
 end
@@ -394,14 +439,19 @@ with `m_b = A^-1 c`, `c = b_m + lam*g*zhat*(b_Theta - tb.*b_rho)./tb`.
 """
 function schur_setup_rhs!(rhs, st::SchurState, B::AbstractMatrix, params, op, lam::Real)
     λ = Float64(lam); g = PhysicalConst{Float64}().g
-    sρ, su, sv, sw, sθ = op.slot
+    sρ, su, sv, sw, sθ, sq, sp = op.slot
     tb = op.thetabar
-    # c = b_m + lam*g*zhat*(b_Theta - tb*b_rho)/tb
+    lqt = _sch_lqt(op)
+    # c = b_m + lam*g*zhat*(b_Theta - tb*b_rho [+ gq/beta*(b_Q - qb*b_rho)])/tpe
     @inbounds for ip in eachindex(rhs)
-        st.qb[ip] = B[ip, sθ] - tb[ip] * B[ip, sρ]        # b_Theta - tb*b_rho
+        st.qk[ip] = B[ip, sθ] - tb[ip] * B[ip, sρ]        # b_Theta - tb*b_rho
+        st.sk[ip] = (lqt & 1) != 0 ? B[ip, sq] - op.qtbar[ip] * B[ip, sρ] : 0.0
+        st.pk[ip] = (lqt & 2) != 0 ? B[ip, sp] - op.qpbar[ip] * B[ip, sρ] : 0.0
+        st.qb[ip] = st.qk[ip] + ((lqt & 1) != 0 ? op.gq[ip] / op.beta[ip] * st.sk[ip] : 0.0) +
+                                ((lqt & 2) != 0 ? op.gp[ip] / op.beta[ip] * st.pk[ip] : 0.0)
         st.cx[ip] = B[ip, su]
         st.cy[ip] = B[ip, sv]
-        st.cz[ip] = B[ip, sw] + λ * g * st.qb[ip] / tb[ip]
+        st.cz[ip] = B[ip, sw] + λ * g * st.qb[ip] / _sch_tpe(op, ip, lqt)
     end
     # m_b = A^-1 c  (P = 0, known = true)
     fill!(st.w.d, 0.0)
@@ -411,10 +461,11 @@ function schur_setup_rhs!(rhs, st::SchurState, B::AbstractMatrix, params, op, la
         mx = op.wallx[ip] ? 0.0 : st.mx[ip]
         my = op.wally[ip] ? 0.0 : st.my[ip]
         mz = op.wall[ip]  ? 0.0 : st.mz[ip]
-        qb = st.qb[ip] - λ * (mx*op.dtbdx[ip] + my*op.dtbdy[ip] + mz*op.dtbdz[ip])
+        Gx, Gy, Gz = _sch_G(op, ip, lqt)
+        qb = st.qb[ip] - λ * (mx*Gx + my*Gy + mz*Gz)
         st.qb[ip] = qb                                     # cached for recovery
         st.mbx[ip] = st.mx[ip]; st.mby[ip] = st.my[ip]; st.mbz[ip] = st.mz[ip]
-        rhs[ip] = B[ip, sρ] - λ * st.d[ip] + qb / tb[ip]
+        rhs[ip] = B[ip, sρ] - λ * st.d[ip] + qb / _sch_tpe(op, ip, lqt)
     end
     return rhs
 end
@@ -434,22 +485,51 @@ Rebuild the five prognostic fields from the pressure, undoing the elimination:
 function schur_recover!(U::AbstractMatrix, P, st::SchurState, B::AbstractMatrix,
                         params, op, lam::Real)
     λ = Float64(lam)
-    sρ, su, sv, sw, sθ = op.slot
+    sρ, su, sv, sw, sθ, sq, sp = op.slot
     tb, β = op.thetabar, op.beta
+    lqt = _sch_lqt(op)
     # P-DRIVEN momentum only: known = false gives A^-1 applied to the P terms
     # alone, which is what q needs -- m_b's contribution is already inside q_b.
-    schur_momentum!(st, P, params, op, λ; known = false)
+    if schur_gpu_stage_on(op, params)
+        _gpu_schur_momentum_P!(st, P, params, op, λ)         # JEXPRESSO_SCHUR_GPU_FIMP=1
+    else
+        schur_momentum!(st, P, params, op, λ; known = false)
+    end
     @inbounds for ip in eachindex(P)
         mx = op.wallx[ip] ? 0.0 : st.mx[ip]
         my = op.wally[ip] ? 0.0 : st.my[ip]
         mz = op.wall[ip]  ? 0.0 : st.mz[ip]
-        q  = st.qb[ip] - λ * (mx*op.dtbdx[ip] + my*op.dtbdy[ip] + mz*op.dtbdz[ip])
-        Θ  = P[ip] / β[ip]
-        U[ip, sρ] = (Θ - q) / tb[ip]
+        Gx, Gy, Gz = _sch_G(op, ip, lqt)
+        qe_ = st.qb[ip] - λ * (mx*Gx + my*Gy + mz*Gz)       # q + (gq/beta) s
+        Pβ = P[ip] / β[ip]
+        ρ  = (Pβ - qe_) / _sch_tpe(op, ip, lqt)
+        U[ip, sρ] = ρ
+        # the Theta and Q parts apart, from the FULL momentum (P-driven + m_b)
+        fx = op.wallx[ip] ? 0.0 : st.mx[ip] + st.mbx[ip]
+        fy = op.wally[ip] ? 0.0 : st.my[ip] + st.mby[ip]
+        fz = op.wall[ip]  ? 0.0 : st.mz[ip] + st.mbz[ip]
+        q  = lqt != 0 ? st.qk[ip] - λ * (fx*op.dtbdx[ip] + fy*op.dtbdy[ip] + fz*op.dtbdz[ip]) : qe_
+        # θ: P = beta*Theta, so Theta = P/beta exactly (kept bit-identical).
+        # Energy: P = beta*Theta + gammarho*rho (+ gq*Q), so Theta = q + tb*rho.
+        Θ  = iszero(op.gammarho[ip]) ? Pβ : q + tb[ip] * ρ
+        if (lqt & 1) != 0
+            sres = st.sk[ip] - λ * (fx*op.dqbdx[ip] + fy*op.dqbdy[ip] + fz*op.dqbdz[ip])
+            U[ip, sq] = sres + op.qtbar[ip] * ρ
+        end
+        if (lqt & 2) != 0
+            ures = st.pk[ip] - λ * (fx*op.dpbdx[ip] + fy*op.dpbdy[ip] + fz*op.dpbdz[ip])
+            U[ip, sp] = ures + op.qpbar[ip] * ρ
+        end
         # the FULL momentum is the P-driven part plus the cached m_b
         U[ip, su] = st.mx[ip] + st.mbx[ip]
         U[ip, sv] = st.my[ip] + st.mby[ip]
         U[ip, sw] = st.mz[ip] + st.mbz[ip]
+        # wall-normal momentum rows are identity rows under HEVI_DIRICHLET_WALLS
+        if HEVI_DIRICHLET_WALLS[]
+            op.wall[ip]  && (U[ip, sw] = B[ip, sw])
+            op.wallx[ip] && (U[ip, su] = B[ip, su])
+            op.wally[ip] && (U[ip, sv] = B[ip, sv])
+        end
         U[ip, sθ] = Θ
     end
     return U

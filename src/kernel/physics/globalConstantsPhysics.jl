@@ -102,7 +102,7 @@ using Parameters
     T00n::T       = 253.16   #K minimum temperature for cloud water
     T00p::T       = 268.16   #K minimum temperature for rain
     T00g::T       = 223.16   #K minimum temperature for graupel
-    VTi::T        = 0.4      #m/s terminal velocity for cloud ice
+    VTi::T        = 0.4      #m/s terminal velocity for cloud ice (unused: ice_sed_flux, Heymsfield fit)
     α::T          = 0.001    #s^(-1) autoconversion rate
     β::T          = 0.001    #s^(-1) ice aggregation rate
     ρ0::T         = 1.29     #kg/m^3 reference air density

@@ -534,11 +534,6 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if(!haskey(inputs, :filter_type))
         inputs[:filter_type] = "erf"
     end
-    # modal basis of the Legendre filter (filter.jl, init_filter):
-    # "hierarchical" (default, P_k - P_{k-2} bubbles) or "orthogonal"
-    if(!haskey(inputs, :filter_basis))
-        inputs[:filter_basis] = "hierarchical"
-    end
     #
     # Plotting parameters:
     #
@@ -637,6 +632,49 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
 
     if(!haskey(inputs, :statistics_online_start))
         inputs[:statistics_online_start] = Inf
+    end
+
+    # qn profile time series (src/io/qn_profile.jl); 0 = off
+    if(!haskey(inputs, :qn_profile_interval))
+        inputs[:qn_profile_interval] = 0.0
+    end
+    if(!haskey(inputs, :qn_profile_dz))
+        inputs[:qn_profile_dz] = 100.0
+    end
+    # SAM-style GIGALES statistics (src/io/gigales_stats.jl), sampled from the qn-profile callback
+    if(!haskey(inputs, :gstat_start))
+        inputs[:gstat_start] = Inf
+    end
+    if(!haskey(inputs, :gstat_interval))
+        inputs[:gstat_interval] = 60.0
+    end
+    if(!haskey(inputs, :gstat_dz))
+        inputs[:gstat_dz] = 100.0
+    end
+    # uv nudging of the mean wind to the sounding (src/kernel/physics/uv_nudging.jl); 0 = off
+    if(!haskey(inputs, :uv_nudge_tau))
+        inputs[:uv_nudge_tau] = 0.0
+    end
+    if(!haskey(inputs, :uv_nudge_dz))
+        inputs[:uv_nudge_dz] = 100.0
+    end
+    if(!haskey(inputs, :uv_nudge_interval))
+        inputs[:uv_nudge_interval] = 2.0
+    end
+    # water-vapour (virtual temperature) buoyancy in the clear-air SGS N² (physics/SGS.jl)
+    if(!haskey(inputs, :sgs_n2_virtual))
+        inputs[:sgs_n2_virtual] = true
+    end
+    # surface flux of the moist MOST faces: :most (z0 MOST solve) or :ccm (SAM CCM ocean flux)
+    if(!haskey(inputs, :most_sfc_scheme))
+        inputs[:most_sfc_scheme] = :most
+    end
+    # crash guard (src/io/crash_guard.jl)
+    if(!haskey(inputs, :lcrash_guard))
+        inputs[:lcrash_guard] = false
+    end
+    if inputs[:qn_profile_interval] > 0 && !get(inputs, :lmoist, false)
+        error(" :qn_profile_interval > 0 needs :lmoist => true (qn comes from the microphysics)")
     end
 
     if(!haskey(inputs, :statistics_online_interval))
@@ -1415,7 +1453,8 @@ function build_tspan(inputs, TFloat)
     if get(inputs, :lamr, false) == true
         amr_freq = inputs[:amr_freq]
         Δt_amr   = amr_freq * inputs[:Δt]
-        [TFloat(inputs[:tinit]), TFloat(inputs[:tinit] + inputs[:amr_start_time] + Δt_amr)]
+        # clamped to tend (a short test otherwise runs a whole first AMR window)
+        [TFloat(inputs[:tinit]), TFloat(min(inputs[:tinit] + inputs[:amr_start_time] + Δt_amr, inputs[:tend]))]
     else
         [TFloat(inputs[:tinit]), TFloat(inputs[:tend])]
     end
@@ -1428,6 +1467,7 @@ function mod_inputs_print_welcome(rank = 0)
         print(BLUE_FG(" # Welcome to ", RED_FG("jexpresso\n")))
         print(BLUE_FG(" # A Julia code to solve conservation laws with continuous spectral elements\n"))
         print(BLUE_FG(" #--------------------------------------------------------------------------------\n"))
+        Base.flush(stdout)
     end
 
 end

@@ -171,6 +171,12 @@ function build_mass_matrix!(Me, SD::NSD_2D, QT::Inexact, ψ, ω, nelem, Je, Δx,
 end
 
 function build_mass_matrix!(Me, SD::NSD_3D, QT::Inexact, ψ, ω, nelem, Je, Δx, N, Q, T)
+    # LGL collocation (psi the identity on the nodes): every off-diagonal term below is an exact 0 and
+    # the diagonal is omega*J at the node, so write just that (typed barrier; the 125^3 sum per element
+    # took ~10 s per AMR mesh at 2k elements per rank). Bitwise the same as the loop.
+    if N == Q && Me isa Array{Float64, 3} && all(ψ[i, l] == (i == l ? 1.0 : 0.0) for i = 1:N+1, l = 1:Q+1)
+        return _mass_matrix_3d_colloc!(Me, Vector{Float64}(ω), Je, Int(nelem), Int(N) + 1)
+    end
     
     MN = N + 1
     QN = Q + 1
@@ -211,6 +217,14 @@ function build_mass_matrix!(Me, SD::NSD_3D, QT::Inexact, ψ, ω, nelem, Je, Δx,
         end
         
     end
+end
+
+function _mass_matrix_3d_colloc!(Me::Array{Float64, 3}, ω::Vector{Float64}, Je, nelem::Int, N1::Int)
+    @inbounds for iel = 1:nelem, o = 1:N1, n = 1:N1, m = 1:N1
+        I = m + (n - 1) * N1 + (o - 1) * N1 * N1
+        Me[I, I, iel] += (ω[m] * ω[n] * ω[o] * Je[iel, m, n, o]) * 1.0 * 1.0
+    end
+    return nothing
 end
 
 @kernel function build_mass_matrix_1d_gpu!(Me, ψ, ω, Je, Q)
@@ -1214,8 +1228,10 @@ function matrix_wrapper(::ContGal, SD, QT, basis::St_Lagrange, ω, mesh, metrics
     elseif typeof(SD) == NSD_3D
         Me = KernelAbstractions.zeros(backend, TFloat, (N+1)^3, (N+1)^3, Int64(mesh.nelem))
     end
+    _amrt!("    matrix: element mass allocation")
     if (backend == CPU())
         build_mass_matrix!(Me, SD, QT, basis.ψ, ω, mesh.nelem, metrics.Je, mesh.Δx, N, Q, TFloat)
+        _amrt!("    matrix: element mass matrices")
     else
         if (SD == NSD_1D())
             k = build_mass_matrix_1d_gpu!(backend, (N+1))
@@ -1244,7 +1260,9 @@ function matrix_wrapper(::ContGal, SD, QT, basis::St_Lagrange, ω, mesh, metrics
 
         end
 
+        _amrt!("    matrix: nc gather of the mass")
         DSS_mass!(M, SD, QT, Me, mesh.connijk, mesh.nelem, mesh.npoin, N, TFloat; llump=inputs[:llump])
+        _amrt!("    matrix: DSS of the mass")
     else
         # backend -> GPU
         if SD == NSD_1D()
@@ -1263,6 +1281,7 @@ function matrix_wrapper(::ContGal, SD, QT, basis::St_Lagrange, ω, mesh, metrics
     end
     
     g_dss_cache = DSS_global_mass!(SD, M, mesh.ip2gip, mesh.gip2owner, mesh.parts, mesh.npoin, mesh.gnpoin)
+    _amrt!("    matrix: global DSS (assembler setup + exchange)")
 
     # A lumped mass summed over UNIQUELY-OWNED nodes equals the domain volume
     # on any partition, so it is an exact expected value with no serial
@@ -1286,11 +1305,13 @@ function matrix_wrapper(::ContGal, SD, QT, basis::St_Lagrange, ω, mesh, metrics
     end
 
     DSS_global_normals!(metrics.nx, metrics.ny, metrics.nz, mesh, SD)
+    _amrt!("    matrix: global normals")
     
     if (inputs[:ladapt] == true)
         DSS_nc_scatter_mass!(M, SD, QT, Me, mesh.connijk, mesh.poin_in_edge, mesh.non_conforming_facets,
                                    mesh.non_conforming_facets_children_ghost, mesh.ip2gip, mesh.gip2ip, mesh.cgip_ghost, mesh.cgip_owner, N, interp)
     end
+    _amrt!("    matrix: nc scatter of the mass")
     if (inputs[:bdy_fluxes])
         if SD == NSD_3D()
             M_surf = build_surface_mass_matrix(mesh.nfaces_bdy, mesh.npoin, ω, basis.ψ, mesh.ngl, metrics.Jef, mesh.poin_in_bdy_face, TFloat, mesh.Δx, inputs)
@@ -1311,6 +1332,7 @@ function matrix_wrapper(::ContGal, SD, QT, basis::St_Lagrange, ω, mesh, metrics
         M_edge_inv = KernelAbstractions.zeros(backend, TFloat, 1)
     end
     
+    _amrt!("    matrix: surface mass")
     mass_inverse!(Minv, M, QT)
     Le = KernelAbstractions.zeros(backend,TFloat, 1, 1)
     L  = KernelAbstractions.zeros(backend, TFloat, 1,1)

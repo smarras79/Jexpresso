@@ -198,6 +198,8 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
 
             # Build OctreeDistributedDiscreteModel from the loaded forest
             @outputrootonly loaded_model = load_p4est_checkpoint_model(partitioned_model, forest_file)
+            # a different rank count loads uniformly partitioned: keep columns whole (IMEX)
+            @outputrootonly loaded_model = restart_column_repartition(loaded_model, inputs)
 
             # Build Jexpresso mesh struct from loaded model using the AMR-adapt path
             # with no-op flags (all nothing_flag = no further adaptation).
@@ -222,6 +224,7 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
         end
     else
         mesh, partitioned_model, uaux_new = mod_mesh_mesh_driver(inputs, nparts, distribute, args...)
+        _amrt!("sem_setup: mesh driver (p4est adapt, mesh build, interpolation)")
     end
     if (inputs[:xscale] != 1.0 && inputs[:xdisp] != 0.0)
         mesh.x .= (@view(mesh.x[:]) .+ TFloat(inputs[:xdisp])) .*TFloat(inputs[:xscale]*0.5)
@@ -420,22 +423,23 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
             if (inputs[:lfilter])
                 if (inputs[:backend] == CPU())
                     fx = init_filter(mesh.ngl-1,ξ,inputs[:mu_x],mesh,inputs, rank)
-                    fy = init_filter(mesh.ngl-1,ξ,inputs[:mu_y],mesh,inputs, rank; vertical = mesh.nsd == 2)
+                    fy = init_filter(mesh.ngl-1,ξ,inputs[:mu_y],mesh,inputs, rank)
                     if (mesh.nsd >2)
-                        fz = init_filter(mesh.ngl-1,ξ,inputs[:mu_z],mesh,inputs, rank; vertical = true)
+                        fz = init_filter(mesh.ngl-1,ξ,inputs[:mu_z],mesh,inputs, rank)
+                        set_filter_xy!(mesh.ngl-1, ξ, mesh, inputs, rank)   # :filter_basis "orthogonal_xy"
                     end
                 else
                     inputs[:lfilter_upper] && error(":lfilter_upper is implemented for the CPU filter only")
                     ξ_temp = KernelAbstractions.zeros(CPU(), Float64, Int64(mesh.ngl))
                     KernelAbstractions.copyto!(CPU(),ξ_temp,ξ)
                     fx_1 = init_filter(mesh.ngl-1,ξ_temp,inputs[:mu_x],mesh,inputs, rank)
-                    fy_1 = init_filter(mesh.ngl-1,ξ_temp,inputs[:mu_y],mesh,inputs, rank; vertical = mesh.nsd == 2)
+                    fy_1 = init_filter(mesh.ngl-1,ξ_temp,inputs[:mu_y],mesh,inputs, rank)
                     fx = KernelAbstractions.allocate(inputs[:backend], TFloat, Int64(mesh.ngl), Int64(mesh.ngl))
                     fy = KernelAbstractions.allocate(inputs[:backend], TFloat, Int64(mesh.ngl), Int64(mesh.ngl))
                     KernelAbstractions.copyto!(inputs[:backend], fx, fx_1)
                     KernelAbstractions.copyto!(inputs[:backend], fy, fy_1)
                     if (mesh.nsd > 2)
-                        fz_1 = init_filter(mesh.ngl-1,ξ_temp,inputs[:mu_z],mesh,inputs, rank; vertical = true)
+                        fz_1 = init_filter(mesh.ngl-1,ξ_temp,inputs[:mu_z],mesh,inputs, rank)
                         fz = KernelAbstractions.allocate(inputs[:backend], TFloat, Int64(mesh.ngl), Int64(mesh.ngl))
                         KernelAbstractions.copyto!(inputs[:backend], fz, fz_1)
                     end
@@ -481,10 +485,12 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
                     atmos_data = Atmosphere_State{TFloat, mesh.npoin}()
                 end
             else
+                _amrt!("sem_setup: bases, filters")
                 if (rank == 0) println(" # Build metrics ......") end
                 metrics = allocate_metrics(SD, mesh.nelem, mesh.nedges_bdy, Qξ, TFloat, inputs[:backend])
                 @mpi_time build_metric_terms!(metrics, mesh, basis, Nξ, Qξ, ξ, ω, TFloat, COVAR(), SD; backend = inputs[:backend])
                 if (rank == 0) println(" # Build metrics ...... END") end
+                _amrt!("sem_setup: metric terms")
 
                 if (inputs[:lphysics_grid])
                     phys_grid = init_phys_grid(mesh, inputs,inputs[:nlay_pg],inputs[:nx_pg],inputs[:ny_pg],mesh.xmin,mesh.xmax,mesh.ymin,mesh.ymax,mesh.zmin,mesh.zmax,inputs[:backend])
@@ -494,10 +500,12 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
                 end
                 if (rank == 0) println(" # Build periodicity infrastructure ......") end
 
+                _amrt!("sem_setup: phys grid, periodicity")
                 if (rank == 0) println(" # Matrix wrapper ......") end
                 matrix = matrix_wrapper(AD, SD, QT, basis, ω, mesh, metrics, Nξ, Qξ, TFloat; ldss_laplace=inputs[:ldss_laplace],
                             ldss_differentiation=inputs[:ldss_differentiation], backend = inputs[:backend], interp)
                 if (rank == 0)  println(" # Matrix wrapper ...... END") end
+                _amrt!("sem_setup: matrix wrapper (mass, DSS, nc gather plan)")
                 isnothing(adapt_flags) && _save_sem_cache(preprocess_cache, metrics, matrix; inputs=inputs, nparts=nparts)
             end
         end

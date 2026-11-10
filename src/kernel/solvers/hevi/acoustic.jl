@@ -61,8 +61,10 @@ function build_hevi_fast_operator(params, topo::ColumnTopology; lwall_flux::Bool
                                   wallx::Union{Nothing, AbstractVector{Bool}} = nothing,
                                   wally::Union{Nothing, AbstractVector{Bool}} = nothing,
                                   vdiff::Bool = false,
-                                  theta_advective::Bool = false)
-    return build_hevi_operator(params, topo, [1, 2, 3, 4, 5];
+                                  theta_advective::Bool = false,
+                                  implicit_qt::Bool = false, implicit_qp::Bool = false)
+    vars = implicit_qp ? [1, 2, 3, 4, 5, 6, 7] : implicit_qt ? [1, 2, 3, 4, 5, 6] : [1, 2, 3, 4, 5]
+    return build_hevi_operator(params, topo, vars;
                                lwall_flux = lwall_flux, full = true,
                                wallx = wallx, wally = wally, vdiff = vdiff,
                                theta_advective = theta_advective)
@@ -79,6 +81,24 @@ be used in the same run (a substepping scheme wants the fast operator for the
 substeps and the vertical one for the implicit half of each substep).
 """
 function hevi_fast_rhs!(du, u, params, op::HEVIOperator)
+    # JEXPRESSO_SCHUR_GPU_FIMP=1: on the device (schur_gpu.jl, _gpu_fimp!)
+    if fimp_gpu_ok(op, params)
+        _gpu_fimp!(du, u, params, op)
+        if FIMP_CHECK[] && !FIMP_CHECKED[]
+            FIMP_CHECKED[] = true
+            ref = similar(du); _hevi_fast_rhs_host!(ref, u, params, op)
+            np_ = Int(params.mesh.npoin)
+            for ieq in op.vars
+                r = (ieq - 1) * np_ + 1:ieq * np_
+                _fimp_compare("f_imp eq $ieq", view(du, r), view(ref, r), op, params)
+            end
+        end
+        return du
+    end
+    return _hevi_fast_rhs_host!(du, u, params, op)
+end
+
+function _hevi_fast_rhs_host!(du, u, params, op::HEVIOperator)
 
     npoin = Int(params.mesh.npoin)
     qe    = params.qp.qe

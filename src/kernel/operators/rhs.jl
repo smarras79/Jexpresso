@@ -699,6 +699,11 @@ function _build_rhs!(RHS, u, params, time)
     # 而 _gpu_rhs_front! 里的 _rhs_ctx! 会用 host 的 params.uaux 覆盖 c.Q（device 状态下它是陈旧的）。
     # 这里在 _rhs_gpu_begin!() 之后把真实状态 u 重新灌进 c.Q。
     if u isa CUDA.CuArray
+        # PERF: the block below overwrites all of c.Q from `u`, so the upload of the
+        # stale host mirror that _rhs_ctx! would do (npoin*neqs*T = 6.6 MB/rank per
+        # rhs! call) is pure waste.  FRESH=true skips exactly that copy; the ctx is
+        # still rebuilt if the mesh changed (that path sets FRESH itself).
+        _RHS_CTX_FRESH[] = true
         let c2 = _rhs_ctx!(params), np2 = params.mesh.npoin
             for q = 1:params.neqs
                 copyto!(c2.Q, (q - 1) * np2 + 1, u, (q - 1) * np2 + 1, np2)

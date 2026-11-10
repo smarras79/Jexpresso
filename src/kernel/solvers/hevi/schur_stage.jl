@@ -57,6 +57,24 @@ same memory, because `gmres_solve!` takes matrices while the Schur kernels take
 vectors. A reshape shares storage, so there is no copy on either side of the
 call.
 """
+# set by schur_gpu.jl when it is loaded (JEXPRESSO_SCHUR_GPU=1)
+const SCHUR_GPU_ON = Ref(false)
+# set by schur_dev.jl when the device-in/device-out stage solve is loaded: the
+# `_ark_step_dev!` bridge (JEXPRESSO_STATE_DEV=1) is replaced by
+# imex3d_solve_schur_dev! when this is on. False without schur_dev.jl, so the
+# device state step keeps its host bridge.
+const SCHUR_DEV_ON = Ref(false)
+# f_imp and the Schur set-up / recovery on the device: the operator tests themselves
+# (_fimp_gpu_ok, _schur_gpu_stage_on) are in schur_gpu.jl and are reached only when it is loaded,
+# so a CPU-only IMEX run (JEXPRESSO_SCHUR_GPU=0) takes the host path
+fimp_gpu_ok(op, params) = SCHUR_GPU_ON[] && _fimp_gpu_ok(op, params)
+schur_gpu_stage_on(op, params) = SCHUR_GPU_ON[] && _schur_gpu_stage_on(op, params)
+# rhs! on the device (JEXPRESSO_RHS_GPU=1, set by schur_gpu.jl): needs the IMEX3D Schur cache,
+# whose device data (geometry, nc matrices, assemblers) the rhs! kernels share
+const RHS_GPU = Ref(false)
+rhs_gpu_on(params) = RHS_GPU[] && hasproperty(params, :imex) && params.imex !== nothing &&
+                     hasproperty(params.imex, :schur) && params.imex.schur !== nothing
+
 struct IMEX3DSchur{PCT}
     st::SchurState{Float64}
     pc::PCT                      # SchurColumnPrecond, or nothing
@@ -92,9 +110,9 @@ function build_imex3d_schur(params, topo::ColumnTopology, comm::MPI.Comm, inputs
               "is on; reaching this means the operator was built elsewhere.")
 
     pcmode  = Symbol(get(inputs, :imex_precond, :column))
-    pcmode in (:column, :none, :custom) ||
+    pcmode in (:column, :none, :custom, :algebraic) ||
         error("IMEX3D/Schur: :imex_precond must be :column (the default), :none, ",
-              "or :custom; got $pcmode.")
+              ":custom or :algebraic; got $pcmode.")
     rtol    = Float64(get(inputs, :imex_rtol, 1.0e-8))
     restart = Int(get(inputs, :imex_restart, 20))
     maxiter = Int(get(inputs, :imex_maxiter, 200))
@@ -113,9 +131,14 @@ function build_imex3d_schur(params, topo::ColumnTopology, comm::MPI.Comm, inputs
     # statement of the same operator to compare against. That is the only thing
     # it is for; there is no accuracy reason to turn it off.
     usekern = Bool(get(inputs, :imex_schur_kernel, true))
+    # On an AMR mesh the bespoke sweeps apply the same nc projection, gather and
+    # scatter as hevi_apply_A! (schur_kernel.jl); JEXPRESSO_SCHUR_KCHECK=1 compares
+    # them with the reference form at setup.
 
+    _amrt!("      schur: setup checks")
     ws = GMRESWorkspace(npoin, 1, inner; m = restart, maxiter = maxiter,
                         rtol = rtol, atol = 1.0e-30)
+    _amrt!("      schur: GMRES workspace")
 
     # `:custom` here preconditions the SCALAR system: the field is npoin x 1 and
     # the operator is H, not (I - gdt*A). `ctx.schur` says so, and is the one
@@ -123,6 +146,8 @@ function build_imex3d_schur(params, topo::ColumnTopology, comm::MPI.Comm, inputs
     pc = pcmode === :column ?
          build_schur_column_precond(params, topo, comm, gdt;
                                     lwall_flux = lwall_flux) :
+         pcmode === :algebraic ?
+         build_alg_schur_precond(params, inputs, op, topo, comm, gdt; lwall_flux = lwall_flux) :
          pcmode === :custom ?
          build_custom_precond(
              imex_precond_context(params = params, inputs = inputs, op = op,
@@ -130,16 +155,82 @@ function build_imex3d_schur(params, topo::ColumnTopology, comm::MPI.Comm, inputs
                                   nimp = 1, schur = true,
                                   lwall_flux = lwall_flux)) : nothing
 
+    _amrt!("      schur: preconditioner (lean under NOPC)")
     P = zeros(Float64, npoin); R = zeros(Float64, npoin)
     # The PRECONDITIONER deliberately gets no kernel: it runs on a vertical-only
     # operator, and the kernel is the full 3D form. `_schur_kernel` in schur.jl
     # turns that combination into an error rather than a quiet wrong band.
     kern = usekern ? SchurKernel(params) : nothing
 
-    return IMEX3DSchur(SchurState(npoin, op.nimp; kern = kern), pc, ws, P, R,
+    _amrt!("      schur: kernel (element geometry, nc matrices)")
+    st = SchurState(npoin, op.nimp; kern = kern)
+    _amrt!("      schur: state")
+    if kern !== nothing && get(ENV, "JEXPRESSO_SCHUR_KCHECK", "0") == "1"
+        stref = SchurState(npoin, op.nimp; kern = nothing)
+        Pt = [sin(1.0e-3 * Float64(params.mesh.ip2gip[ip]) * 1.37) * 1.0e3 for ip = 1:npoin]
+        H1 = zeros(npoin); H2 = zeros(npoin)
+        schur_H!(H1, Pt, params, op, Float64(gdt), st)
+        schur_H!(H2, Pt, params, op, Float64(gdt), stref)
+        dn = MPI.Allreduce(sum(abs2, H1 .- H2), MPI.SUM, params.mesh.parts.comm)
+        hn = MPI.Allreduce(sum(abs2, H2), MPI.SUM, params.mesh.parts.comm)
+        MPI.Comm_rank(params.mesh.parts.comm) == 0 &&
+            @printf(" # Schur kernel vs reference H: relative difference %.3e\n", sqrt(dn / hn))
+    end
+    if get(params.inputs, :ladapt, false) == true && get(ENV, "JEXPRESSO_SCHUR_NCMAT_CHECK", "0") == "1"
+        _schur_ncmat_check(params, op)
+    end
+    return IMEX3DSchur(st, pc, ws, P, R,
                        reshape(P, npoin, 1), reshape(R, npoin, 1))
 end
 
+#-----------------------------------------------------------------------------
+# per-phase timing of the stage solve, identical on both paths
+#
+# Four phases with ONE CUDA.synchronize() at each boundary, printed every 30
+# solves under JEXPRESSO_HEVI_PROFILE=1:
+#   setup_rhs = B build + the five-field -> scalar reduction (cached q_b, m_b)
+#   gmres     = the Krylov solve
+#   recover   = pressure -> five fields
+#   dst       = the write-back
+# `_PH_DEV` is filled here, `_PH_HOST` by imex3d_solve_schur! (schur_stage.jl),
+# so a single process can report both and the two are directly comparable.
+#-----------------------------------------------------------------------------
+const _PH_DEV  = zeros(4); const _PH_DEV_N  = Ref(0)
+const _PH_HOST = zeros(4); const _PH_HOST_N = Ref(0)
+const _PH_NAMES = ("setup_rhs", "gmres", "recover", "dst")
+# `_PH_SYNC` is `CUDA.synchronize` when the GPU paths are loaded and `nothing`
+# otherwise, so this file stays valid for a CPU-only IMEX run.
+const _PH_SYNC = Ref{Any}(nothing)
+@inline function _ph_tick()
+    hevi_prof_on() || return UInt64(0)
+    sy = _PH_SYNC[]
+    sy === nothing || sy()
+    return time_ns()
+end
+@inline function _ph_add!(tab, n, p0, p1, p2, p3, p4)
+    tab[1] += (p1 - p0) * 1e-9; tab[2] += (p2 - p1) * 1e-9
+    tab[3] += (p3 - p2) * 1e-9; tab[4] += (p4 - p3) * 1e-9
+    n[] += 1
+    return nothing
+end
+function _ph_report!(tab, n, tag, comm)
+    (n > 0 && n % 30 == 0) || return nothing
+    MPI.Comm_rank(comm) == 0 || return nothing
+    @printf(" [schur phases %s] %d solves, s each: setup %.4f | gmres %.4f | recover %.4f | dst %.4f\n",
+            tag, n, tab[1] / n, tab[2] / n, tab[3] / n, tab[4] / n)
+    flush(stdout)
+    return nothing
+end
+# the GMRES's own internals (the counters _gpu_gmres_ls! already keeps), device path
+function _dev_gmres_report(D, n, tg)
+    (n > 0 && n % 30 == 0) || return nothing
+    MPI.Comm_rank(D.comm) == 0 || return nothing
+    @printf(" [schur gpu dev] %d solves: %.3f s each; per iteration: matvec %.2f ms, precond %.2f ms, orth %.2f ms\n",
+            n, tg / n, 1e3 * D.tm[1] / max(D.nm[1], 1), 1e3 * D.tm[2] / max(D.nm[2], 1),
+            1e3 * D.tm[3] / max(D.nm[3], 1))
+    flush(stdout)
+    return nothing
+end
 """
     imex3d_solve_schur!(dst, src, params, gdt) -> dst
 
@@ -169,6 +260,10 @@ function imex3d_solve_schur!(dst, src, params, gdt::Real)
 
     B = imex.B
     X = imex.X
+    # per-phase timing, the same four phases and boundaries as schur_dev.jl's
+    # device path (`_ph_tick` / `_ph_add!` / `_ph_report!` live there; a no-op
+    # without JEXPRESSO_SCHUR_GPU, i.e. `_ph_tick` returns 0)
+    _p0 = _ph_tick()
     @inbounds for (q, ieq) in enumerate(op.vars)
         off = (ieq - 1) * npoin
         for ip = 1:npoin
@@ -185,10 +280,23 @@ function imex3d_solve_schur!(dst, src, params, gdt::Real)
     # H would show up second (setup_rhs is two full operator applications and
     # recover is one), which is the other reason to measure them apart.
     _tsr = hevi_tic()
-    schur_setup_rhs!(sch.R, sch.st, B, params, op, g)
+    if schur_gpu_stage_on(op, params)                      # JEXPRESSO_SCHUR_GPU_FIMP=1
+        _gpu_schur_setup_rhs!(sch.R, sch.st, B, params, op, g)
+        if FIMP_CHECK[] && !SETUP_CHECKED[]
+            SETUP_CHECKED[] = true
+            Rg = copy(sch.R); Mg = (copy(sch.st.mbx), copy(sch.st.mby), copy(sch.st.mbz)); Qg = copy(sch.st.qb)
+            schur_setup_rhs!(sch.R, sch.st, B, params, op, g)
+            _fimp_compare("schur setup rhs", Rg, sch.R, op, params)
+            _fimp_compare("schur setup m_b", vcat(Mg...), vcat(sch.st.mbx, sch.st.mby, sch.st.mbz), op, params)
+            _fimp_compare("schur setup q_b", Qg, sch.st.qb, op, params)
+        end
+    else
+        schur_setup_rhs!(sch.R, sch.st, B, params, op, g)
+    end
     if hevi_prof_on()
         HEVI_PROFILE.t_srhs += (time_ns() - _tsr) * 1e-9; HEVI_PROFILE.n_srhs += 1
     end
+    _p1 = _ph_tick()
 
     st = sch.st
     matvec! = let params = params, op = op, g = g, st = st
@@ -203,9 +311,12 @@ function imex3d_solve_schur!(dst, src, params, gdt::Real)
               end
 
     hevi_trace("    IMEX/Schur: entering GMRES on the scalar system, gdt=", g)
-    iters, rel, converged = gmres_solve!(sch.Pm, sch.Rm, sch.ws, matvec!, precon!;
-                                         warm = imex.warm_start)
+    # JEXPRESSO_SCHUR_GPU=1: the same GMRES, operator and preconditioner on the GPU (schur_gpu.jl)
+    iters, rel, converged = SCHUR_GPU_ON[] ?
+        schur_gpu_solve!(sch, params, op, g, imex.warm_start) :
+        gmres_solve!(sch.Pm, sch.Rm, sch.ws, matvec!, precon!; warm = imex.warm_start)
     hevi_trace("    IMEX/Schur: GMRES done in ", iters, " iterations, rel. residual ", rel)
+    _p2 = _ph_tick()
 
     if !converged && MPI.Comm_rank(imex.comm) == 0
         @warn string("IMEX3D/Schur: the scalar stage solve did not reach its ",
@@ -217,9 +328,17 @@ function imex3d_solve_schur!(dst, src, params, gdt::Real)
     # rebuild the five fields from the pressure
     _trc = hevi_tic()
     schur_recover!(X, sch.P, sch.st, B, params, op, g)
+    if schur_gpu_stage_on(op, params) && FIMP_CHECK[] && !RECOVER_CHECKED[]
+        RECOVER_CHECKED[] = true
+        Xg = copy(X)
+        SCHUR_GPU_FIMP[] = false; schur_recover!(X, sch.P, sch.st, B, params, op, g); SCHUR_GPU_FIMP[] = true
+        _fimp_compare("schur recover", vec(Xg), vec(X), op, params)
+        copyto!(X, Xg)
+    end
     if hevi_prof_on()
         HEVI_PROFILE.t_srec += (time_ns() - _trc) * 1e-9; HEVI_PROFILE.n_srec += 1
     end
+    _p3 = _ph_tick()
 
     dst === src || copyto!(dst, src)
     @inbounds for (q, ieq) in enumerate(op.vars)
@@ -227,6 +346,12 @@ function imex3d_solve_schur!(dst, src, params, gdt::Real)
         for ip = 1:npoin
             dst[off + ip] = X[ip, q] + qe[ip, ieq]
         end
+    end
+
+    _p4 = _ph_tick()
+    if hevi_prof_on()
+        _ph_add!(_PH_HOST, _PH_HOST_N, _p0, _p1, _p2, _p3, _p4)
+        _ph_report!(_PH_HOST, _PH_HOST_N[], "host", imex.comm)
     end
 
     if IMEX_MONITOR[] && sch.ws.nsolve % IMEX_MONITOR_EVERY[] == 0 &&

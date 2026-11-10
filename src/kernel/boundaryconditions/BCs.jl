@@ -17,6 +17,34 @@ unchanged if `ip` is not on the element's k = 1 layer.
     return i, j
 end
 
+"""
+    wall_column_node(connijk, coords, e, ip, i, j, ngl, m) -> point
+
+The m-th point (m = 1: `ip` itself) of the wall point `ip`'s own column in element `e`, counted from the
+wall, along the element-local axis that is vertical. On meshes p4est refined near the wall that axis is k
+and the wall is the k = 1 layer: connijk[e, a, b, m] with face_node_column's (a, b). Unrefined elements
+read from gmsh (DBG_P4EST without pre-refinement) can have their vertical along i or j, or the wall at
+index ngl; indexing k = m there gave a point on the wall itself (z_ref = 0 -> log(0) in the CCM flux).
+`coords` is 3 x npoin.
+"""
+@inline function wall_column_node(connijk, coords, e, ip, i, j, ngl, m)
+    a, b = face_node_column(connijk, e, ip, i, j, ngl)
+    @inbounds if connijk[e, a, b, 1] == ip && coords[3, connijk[e, a, b, ngl]] != coords[3, ip]
+        return connijk[e, a, b, m]
+    end
+    @inbounds for c = 1:ngl, bb = 1:ngl, aa = 1:ngl
+        connijk[e, aa, bb, c] == ip || continue
+        z0 = coords[3, connijk[e, 1, 1, 1]]
+        d1 = abs(coords[3, connijk[e, ngl, 1, 1]] - z0); d2 = abs(coords[3, connijk[e, 1, ngl, 1]] - z0)
+        d3 = abs(coords[3, connijk[e, 1, 1, ngl]] - z0)
+        ax = d3 >= d1 && d3 >= d2 ? 3 : (d2 >= d1 ? 2 : 1)
+        idx = ax == 1 ? aa : ax == 2 ? bb : c
+        s = idx == 1 ? m : ngl - m + 1
+        return ax == 1 ? connijk[e, s, bb, c] : ax == 2 ? connijk[e, aa, s, c] : connijk[e, aa, bb, s]
+    end
+    return connijk[e, a, b, m]
+end
+
 function apply_boundary_conditions_dirichlet!(u, uaux, t,qe,
                                               coords, 
                                               nx, ny, nz,
@@ -64,7 +92,7 @@ function apply_boundary_conditions_neumann!(u, uaux, t,qe,
                                             S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                             τ_f, wθ, wqv,
                                             Tabs, qn,
-                                            ω, neqs, inputs, AD, SD)
+                                            ω, neqs, inputs, AD, SD; to_el::Bool = false)
 
     build_custom_bcs_neumann!(SD, t,
                               @view(coords[:, :]),
@@ -75,7 +103,7 @@ function apply_boundary_conditions_neumann!(u, uaux, t,qe,
                               connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                               τ_f, wθ, wqv,
                               Tabs, qn,
-                              neqs, dirichlet!, neumann, inputs)
+                              neqs, dirichlet!, neumann, inputs; to_el = to_el)
 end
 
 
@@ -192,7 +220,7 @@ function build_custom_bcs_neumann!(::NSD_1D, t,
                                    connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                    τ_f, wθ, wqv,
                                    Tabs, qn,
-                                   neqs, dirichlet!, neumann, inputs)
+                                   neqs, dirichlet!, neumann, inputs; to_el::Bool = false)
 
     nothing
 end
@@ -304,7 +332,7 @@ function build_custom_bcs_neumann!(::NSD_2D, t,
                                    connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                    τ_f, wθ, wqv,
                                    Tabs, qn,
-                                   neqs, dirichlet!, neumann, inputs)
+                                   neqs, dirichlet!, neumann, inputs; to_el::Bool = false)
 
     # WARNING: Notice that the b.c. are applied to uaux[:,:] and NOT u[:]!
     #          That
@@ -418,8 +446,10 @@ function build_custom_bcs_neumann!(::NSD_2D, t,
                         F_surf[i, 3] = τ_f_local[3]
 
                         if (micro > 1)
-                            F_surf[i, 4] = ρ*PhysConst.cp*wθ_local[1] + ρ*PhysConst.Lc*wqv_local[1]
-                            F_surf[i, 5] = wqv_local[1]
+                            # hl is the liquid/ice static energy (no Lc qv): the surface flux is the
+                            # sensible heat only; evaporation enters through ρqt (as fluxbt/fluxbq in SAM)
+                            F_surf[i, 4] = ρ*PhysConst.cp*wθ_local[1]
+                            F_surf[i, 5] = ρ*wqv_local[1]
                         else
                             # See the 3D branch: ρθ needs the dynamic flux ρ·w'θ'.
                             F_surf[i, 4] = ρ*(wθ_local[1]*(1.0 - δhf) + user_heatflux*δhf)
@@ -686,11 +716,13 @@ function build_custom_bcs_neumann!(::NSD_3D, t, coords, nx, ny, nz, npoin, npoin
                                    τ_f, wθ, wqv,
                                    Tabs, qn,
                                    neqs, dirichlet!,
-                                   neumann, inputs)
+                                   neumann, inputs; to_el::Bool = false)
 
     PhysConst           = PhysicalConst{Float64}()
     micro               = size(Tabs,1)
     lbdy_fluxes         = inputs[:bdy_fluxes]::Bool
+    # :most_moisture_flux => false keeps the surface from evaporating (a dry test of a moist set)
+    lmost_q             = get(inputs, :most_moisture_flux, true)::Bool
     lbulk_fluxes        = inputs[:bulk_fluxes]::Bool
     SOL_VARS_TYPE       = inputs[:SOL_VARS_TYPE]
     ifirst_wall_node    = inputs[:ifirst_wall_node_index]::Int
@@ -722,8 +754,7 @@ function build_custom_bcs_neumann!(::NSD_3D, t, coords, nx, ny, nz, npoin, npoin
                         for j = 1:ngl
                             ip  = poin_in_bdy_face[iface,i,j]
                             e   = bdy_face_in_elem[iface]
-                            a, b = face_node_column(connijk, e, ip, i, j, ngl)
-                            ip1 = connijk[e,a,b,2]
+                            ip1 = wall_column_node(connijk, coords, e, ip, i, j, ngl, 2)
                             if (Tabs[ip] < 1)
                                 θ = 0.0
                                 θ1 = 0.0
@@ -754,8 +785,7 @@ function build_custom_bcs_neumann!(::NSD_3D, t, coords, nx, ny, nz, npoin, npoin
                             # inside point -- and with it the whole MOST
                             # stress and heat flux -- from another column of
                             # the element, then deposited it on this node.
-                            a, b = face_node_column(connijk, e, ip, i, j, ngl)
-                            ip1 = connijk[e,a,b,ifirst_wall_node]
+                            ip1 = wall_column_node(connijk, coords, e, ip, i, j, ngl, ifirst_wall_node)
                             
                             θ = 0.0   
                             θ1 = 0.0 
@@ -775,7 +805,7 @@ function build_custom_bcs_neumann!(::NSD_3D, t, coords, nx, ny, nz, npoin, npoin
 
                             # if (false)
                             if (bdy_face_type[iface] == "MOST")
-                                ipsfc    = connijk[e,a,b,1]      # == ip
+                                ipsfc    = ip
                                 if SOL_VARS_TYPE == TOTAL()
                                     ρ        = uaux[ip1, 1]
                                     u_inside = uaux[ip1, 2]/ρ
@@ -813,10 +843,17 @@ function build_custom_bcs_neumann!(::NSD_3D, t, coords, nx, ny, nz, npoin, npoin
                                     p_sfc    = 101200.0
                                     θ_sfc    = T_sfc*(PhysConst.pref/p_sfc)^(1/PhysConst.cpoverR)
                                     qv_in  = uaux[ip1, 6]/ρ
+                                    if MOST_SFC_CCM[]
+                                        # SAM's CCM ocean flux (CM_MOST.jl ccm_ocean_flux)
+                                        CM_CCM!(@view(τ_f[iface,i,j,:]), @view(wθ[iface,i,j,:]), @view(wqv[iface,i,j,:]),
+                                                ρ, u_inside, v_inside, w_inside, Tabs[ip1], uaux[ip1,end], qv_in,
+                                                z_inside, T_sfc, PhysConst)
+                                    else
                                     qv_sfc = PhysConst.salt_factor * qsat(T_sfc, p_sfc, PhysConst)
                                     CM_MOST!(@view(τ_f[iface,i,j,:]), @view(wθ[iface,i,j,:]), @view(wqv[iface,i,j,:]),
                                             ρ, u_inside, v_inside, w_inside, θ_inside, θ_sfc, z_inside, PhysConst,
                                             qv_in, qv_sfc, 2e-4, 2e-4)   # NaN: see wθ_bc
+                                    end
                                 else
                                     CM_MOST!(@view(τ_f[iface,i,j,:]), @view(wθ[iface,i,j,:]),
                                             ρ, u_inside, v_inside, w_inside, θ_inside, θ_sfc, z_inside, PhysConst,
@@ -828,8 +865,10 @@ function build_custom_bcs_neumann!(::NSD_3D, t, coords, nx, ny, nz, npoin, npoin
                                 F_surf[i,j,4] = τ_f[iface,i,j,3]
 
                                 if (micro > 1)
-                                    F_surf[i,j,5] = ρ*PhysConst.cp*wθ[iface,i,j,1] + ρ*PhysConst.Lc*wqv[iface,i,j,1]
-                                    F_surf[i,j,6] = wqv[iface,i,j,1]
+                                    # hl is the liquid/ice static energy (no Lc qv): the surface flux is the
+                                    # sensible heat only; evaporation enters through ρqt (as fluxbt/fluxbq in SAM)
+                                    F_surf[i,j,5] = ρ*PhysConst.cp*wθ[iface,i,j,1]
+                                    F_surf[i,j,6] = lmost_q ? ρ*wqv[iface,i,j,1] : 0.0
                                 else
                                     # The prognostic variable is ρθ, so the surface term must be the DYNAMIC
                                     # flux ρ·w'θ'. CM_MOST! returns w'θ' kinematically (K m/s) — unlike τ_f, which
@@ -862,10 +901,17 @@ function build_custom_bcs_neumann!(::NSD_3D, t, coords, nx, ny, nz, npoin, npoin
     #@info maximum(S_face[:,:,:,2]), maximum(S_face[:,:,:,5]), maximum(S_face[:,:,:,6])
     #@info minimum(S_face[:,:,:,2]), minimum(S_face[:,:,:,5]), minimum(S_face[:,:,:,6])
     if (lbdy_fluxes)
-        DSS_surface_integral!(S_flux, S_face, M_surf_inv, nfaces_bdy, ngl,
-                              @view(coords[3, :]), zmin, connijk, poin_in_bdy_face, bdy_face_in_elem, neqs)
-        #@info maximum(S_flux[:,2]), maximum(S_flux[:,5])
-        # @info minimum(S_flux[:,2]), minimum(S_flux[:,5])
-        RHS[:,:] .= @view(RHS[:,:]) .+ @view(S_flux[:,:])
+        if to_el
+            # the face integrals go to the ELEMENT right-hand side, before the non-conforming
+            # gather and the DSS (rhs!): on a refined floor the fine faces' nodes on a
+            # level transition hang, and only the gather hands their share to the parents
+            surface_integral_to_el!(rhs_el, S_face, connijk, poin_in_bdy_face, bdy_face_in_elem, nfaces_bdy, ngl, neqs)
+        else
+            DSS_surface_integral!(S_flux, S_face, M_surf_inv, nfaces_bdy, ngl,
+                                  @view(coords[3, :]), zmin, connijk, poin_in_bdy_face, bdy_face_in_elem, neqs)
+            #@info maximum(S_flux[:,2]), maximum(S_flux[:,5])
+            # @info minimum(S_flux[:,2]), minimum(S_flux[:,5])
+            RHS[:,:] .= @view(RHS[:,:]) .+ @view(S_flux[:,:])
+        end
     end
 end

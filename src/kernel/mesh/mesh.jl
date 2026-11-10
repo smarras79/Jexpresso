@@ -3895,6 +3895,40 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         restructure4periodicity_3D_sorted!(mesh, nory, "periodicy")
         restructure4periodicity_3D_sorted!(mesh, norz, "periodicz")
         _amrt!("  mesh read: periodicity restructure")
+        # _CORNER_DIAG: 用 m.x/m.y/m.z 精确定位角点，检查它的 gip 合并情况
+        if get(ENV, "JEXPRESSO_CORNER_DIAG", "0") == "1"
+            let m = mesh, comm = get_mpi_comm()
+                g = m.ip2gip
+                xl = MPI.Allreduce(minimum(m.x), MPI.MIN, comm)
+                yl = MPI.Allreduce(minimum(m.y), MPI.MIN, comm)
+                zl = MPI.Allreduce(minimum(m.z), MPI.MIN, comm)
+                d2 = (m.x .- xl).^2 .+ (m.y .- yl).^2 .+ (m.z .- zl).^2
+                i0 = argmin(d2)
+                g0 = g[i0]
+                nloc = count(==(g0), g)
+                nall = MPI.Allreduce(nloc, MPI.SUM, comm)
+                if MPI.Comm_rank(comm) == 0
+                    println(" [_CORNER] 角点搜索: xl=", xl, " yl=", yl, " zl=", zl)
+                    println(" [_CORNER] 本 rank 最近节点 i=", i0, " (x,y,z)=(", m.x[i0], ",", m.y[i0], ",", m.z[i0], ")")
+                    println(" [_CORNER] gip=", g0, " owner=", m.gip2owner[i0], " 本 rank 同 gip=", nloc, " 全局同 gip=", nall, " (角点期望 4)")
+                end
+                # 全场分布
+                cnt = Dict{Int,Int}()
+                for gi in g; cnt[gi] = get(cnt, gi, 0) + 1; end
+                loc = Dict{Int,Int}()
+                for v in values(cnt); loc[v] = get(loc, v, 0) + 1; end
+                ks = collect(keys(loc)); vs = [loc[k] for k in ks]
+                allk = MPI.Allgather(ks, comm); allv = MPI.Allgather(vs, comm)
+                tot = Dict{Int,Int}()
+                for (kk, vv) in zip(allk, allv)
+                    for (aa, bb) in zip(kk, vv); tot[aa] = get(tot, aa, 0) + bb; end
+                end
+                if MPI.Comm_rank(comm) == 0
+                    println(" [_CORNER] 映像数 -> gip 个数：", sort(collect(tot)))
+                    flush(stdout)
+                end
+            end
+        end
         # restructure_el2gel_for_periodicity_3D!(mesh, norx, "periodicx")
         # restructure_el2gel_for_periodicity_3D!(mesh, nory, "periodicy")
         # restructure_el2gel_for_periodicity_3D!(mesh, norz, "periodicz")
@@ -5842,7 +5876,9 @@ function compute_element_size_driver(mesh::St_mesh, SD, T, backend; inputs = not
     #               the COARSEST direction of its cell. On a 160 x 160 x 40 m
     #               element the volume-equivalent 100.8 m claims a horizontal
     #               resolution the grid does not have.
-    #   :geometric  REMOVED 2026-11-03 (3.8x SAM, nu_t ~15x too strong, no cloud).
+    #   :geometric  DELETED 2026-11-03 -- it is 3.8x SAM's mixing length on the
+    #               GIGALES grid and ~15x too strong in nu_t (3 h without cloud).
+    #               Asking for it is a hard error below, not a silent fallback.
     #   :min        min(dx,dy,dz). Least dissipative; here for completeness.
     #
     # Doing it in ONE place matters more than it looks: the SGS closure in
@@ -5867,16 +5903,10 @@ function compute_element_size_driver(mesh::St_mesh, SD, T, backend; inputs = not
         end
     end
     fw = inputs === nothing ? :max : Symbol(get(inputs, :les_filter_width, :max))
-    # :geometric was REMOVED on 2026-11-03. It sets Δ = (dx*dy*dz)^(1/3), which on
-    # this mesh is 3.8x SAM's mixing length (SAM uses the vertical layer thickness,
-    # Cs*dz) and makes nu_t ~15x too strong; the 2026-10-26 test produced NO cloud
-    # in 3 h and was rejected. Anything that still asks for it must fail loudly
-    # rather than fall back to a default.
-    fw === :geometric &&
-        error(" # ERROR mesh.jl: :les_filter_width => :geometric was REMOVED (2026-11-03). ",
-              "It gives Δ=(dx*dy*dz)^(1/3), ~3.8x SAM's mixing length and ~15x too much ",
-              "eddy viscosity; a 3 h test produced no cloud. Use :min (Δ = min edge / nop, ",
-              "which equals SAM's Cs*dz on this mesh) or :max.")
+    fw === :geometric && error(" # ERROR mesh.jl: :les_filter_width => :geometric was DELETED ",
+        "(2026-11-03). It gives (dx*dy*dz)^(1/3) = 191.6 m on the GIGALES grid, i.e. 3.8x SAM's ",
+        "mixing length Cs*dz and ~15x too strong in nu_t -- the 2026-10-26 test ran 3 h without ",
+        "cloud. SAM uses the VERTICAL layer thickness, which is :min here. Use :min (SAM) or :max.")
     fw in (:max, :min) ||
         error(" # ERROR mesh.jl: :les_filter_width must be :max (the default) or :min; got $fw.")
     if fw === :min
@@ -5933,7 +5963,7 @@ function compute_element_size_driver(mesh::St_mesh, SD, T, backend; inputs = not
                          "That much usually means ONE element across a direction, where ",
                          "the coarsest edge is an artefact of the setup rather than a ",
                          "resolution the run has. :max is for genuine grid anisotropy; ",
-                         "on a quasi-2D mesh prefer :les_filter_width => :min.")
+                         "on a quasi-2D mesh consider :les_filter_width => :min.")
         end
     end
 

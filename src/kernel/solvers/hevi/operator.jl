@@ -70,6 +70,26 @@ Everything the vertical implicit operator needs, built once at setup.
   `vd`       implicit vertical diffusion coefficients, or `nothing` when
              diffusion is left explicit. See vdiffusion.jl.
 """
+# Probing a rank-LOCAL operator (vprecond_algebraic.jl, several ranks): no MPI sum and
+# the rank's own mass, so the probed rows are this rank's subdomain operator.
+const HEVI_LOCAL_ASSEMBLY = Ref(false)
+# Probing the preconditioner WITHOUT the non-conforming gather/scatter: a hanging
+# node's row couples to a whole parent face (hundreds of points), which costs
+# thousands of probe colours; without it the pattern is the zeta lines alone.
+const HEVI_PROBE_NO_NC    = Ref(false)
+const HEVI_NC_SCRATCH     = Ref{Matrix{Float64}}(zeros(0, 0))
+const HEVI_NC_QEL         = Ref{Array{Float64, 5}}(zeros(0, 0, 0, 0, 0))
+const HEVI_PROBE_NCLOCAL  = Ref{Union{Nothing, Array{Float64, 3}}}(nothing)
+const HEVI_PROBE_NCFACETS = Ref{Vector{Tuple{Int, Int}}}(Tuple{Int, Int}[])   # (child element, parent facet id) per slot
+# Implicit vertical advection (JEXPRESSO_IMEX_VADV=1, full operator only): the
+# vertical flux Q w linearised about the current state ubar, beyond what the
+# acoustic part already holds, with (wb, ub, vb, hb) = (w, u, v, hl) at ubar.
+# Refreshed every step by the ARK stepper; frozen within a step.
+const HEVI_VADV_ON   = Ref(false)
+const HEVI_VADV_COEF = Ref{NTuple{4, Vector{Float64}}}((Float64[], Float64[], Float64[], Float64[]))
+const HEVI_NC_QTMP        = Ref{Matrix{Float64}}(zeros(0, 0))
+const HEVI_LOCAL_MINV     = Ref{Vector{Float64}}(Float64[])
+
 struct HEVIOperator{TF <: AbstractFloat, CT}
     vars::Vector{Int}
     nimp::Int
@@ -78,9 +98,23 @@ struct HEVIOperator{TF <: AbstractFloat, CT}
     # rather than by findfirst inside hevi_apply_A! -- findfirst returns
     # Union{Nothing,Int}, which makes the whole inner loop type-unstable and
     # would box on every node.
-    slot::NTuple{5, Int}
+    slot::NTuple{7, Int}
     beta::Vector{TF}
     thetabar::Vector{TF}
+    # ENERGY FORMULATION (see hevi_fill_coeffs!). With the θ equation the
+    # pressure depends on ρθ alone, so δp = beta*δΘ, gammarho = 0 and
+    # thetap = thetabar, and every path below is bit-identical to the
+    # θ-only code. With E = ρ hl the pressure also depends on ρ:
+    #     δp = beta*δE + gammarho*δρ,      thetap = thetabar + gammarho/beta
+    # thetabar stays the ADVECTED quantity (hl), thetap is what multiplies δρ
+    # in the pressure relation P/beta = q + thetap*ρ that the Schur
+    # elimination inverts. c^2 = beta*thetap.
+    gammarho::Vector{TF}
+    thetap::Vector{TF}
+    # the equation of state the coefficients were computed from: `nothing`
+    # for θ, else a NamedTuple (p = (ip, U) -> pressure, neqs) -- kept so that
+    # a :PS relinearisation can recompute them from the current state
+    eos::Any
     wall::Vector{Bool}
     wallx::Vector{Bool}
     wally::Vector{Bool}
@@ -148,6 +182,30 @@ struct HEVIOperator{TF <: AbstractFloat, CT}
     dtbdx::Vector{TF}
     dtbdy::Vector{TF}
     dtbdz::Vector{TF}
+    # MOISTURE IN THE ACOUSTICS (equation 6, :imex_implicit_qt). The pressure of
+    # the moist energy set depends on rho*qt -- virtual temperature, and in
+    # saturated air the latent heat of what condenses -- so with rho*qt explicit
+    # the pair rho*w <-> rho*qt is an explicit "moist sound wave" with
+    # c^2 = gq*qt (30-60 m/s): CFL 3.3-3.5 at dt 2 on a 36 m AMR level-2 grid,
+    # where ARS343's explicit half is stable to 2.8 (it blew up 25 s after
+    # every level-2 refinement). gq = dp/d(rho qt), qtbar = qt the flux carries.
+    gq::Vector{TF}
+    qtbar::Vector{TF}
+    # grad(qtbar) for the ADVECTIVE rho*qt row (theta_advective with equation 6):
+    # the Schur reduction needs that row pointwise in m, exactly as the Theta row
+    dqbdx::Vector{TF}
+    dqbdy::Vector{TF}
+    dqbdz::Vector{TF}
+    # PRECIPITATION IN THE ACOUSTICS (equation 7, :imex_implicit_qp), the same way.
+    # hl excludes the latent heat of precipitation, so T = T(hl) + (Lc/cp) qp and
+    # Tv = T (1 + 0.61 qt - qp): dp/d(rho qp) ~ 6e5, twice gq, and the explicit
+    # rho*w <-> rho*qp pair has c^2 = gp*qp. In a rain shaft on the level-2 grid
+    # that crossed ARS343's 2.8 and blew up 30 s after a refinement (t = 3032).
+    gp::Vector{TF}
+    qpbar::Vector{TF}
+    dpbdx::Vector{TF}
+    dpbdy::Vector{TF}
+    dpbdz::Vector{TF}
 end
 
 """
@@ -177,6 +235,196 @@ function hevi_choose_vars(metrics, comm)
     return (max(mx, my) <= 1.0e-10 * max(mz, eps())) ? [1, 4, 5] : [1, 2, 3, 4, 5]
 end
 
+#=============================================================================
+ REFERENCE COEFFICIENTS: θ OR ENERGY
+ -----------------------------------
+ θ equation (p = C0 (ρθ)^γ):  beta = dp/d(ρθ) = γp/ρθ,  thetabar = θ,
+                               gammarho = 0,             thetap = thetabar.
+
+ Energy equation (E = ρ hl, hl = cp T + g z - L(qn + qp), p = ρ Rd Tv, no
+ pressure-work term -- the GIGALES set):
+     beta     = ∂p/∂E |ρ,ρqt,ρqp
+     gammarho = ∂p/∂ρ |E,ρqt,ρqp
+     thetabar = hl                       (what the energy row advects)
+     thetap   = hl + gammarho/beta       (P/beta = q + thetap*ρ)
+ Unsaturated these are beta = Rd ε/cp, gammarho = -beta g z - Rd T (0.61 qt - qp),
+ ε = 1 + 0.61 qt - qp, and c^2 = beta*thetap ≈ Rd T: the ISOTHERMAL sound
+ speed, because the energy equation carries no pressure work. They are taken
+ here by central differences of the model's OWN equation of state rather than
+ from those formulae, so that saturated nodes (where compression condenses
+ and releases latent heat) and the Tv details come out consistent with the
+ pressure rhs! actually uses. The derivation is in
+ imex_rhohl_linearization.md.
+=============================================================================#
+
+# :imex_dirichlet_walls => true makes the implicit operator honour the free-slip
+# walls the explicit rhs! imposes: the NORMAL-momentum row is zeroed at floor/lid
+# (and lateral-wall) nodes, so the stage solve itself keeps the normal velocity
+# there instead of rhs! projecting it away afterwards. Without it the implicit
+# solve leaves w != 0 on the lid, rhs! zeroes it in place, and f_imp is re-evaluated
+# at the projected state -- a boundary-local inconsistency that blew up the
+# 25 km lid of GIGALES (rho ~1/40 of the surface) under IMEX. The rows coupling
+# the wall-normal momentum into mass/energy are already masked (:imex_wall_flux),
+# so A applied to a wall-normal-velocity-only field is then exactly zero.
+const HEVI_DIRICHLET_WALLS = Ref(false)
+
+@inline _hevi_q(s::AbstractMatrix, ip, ieq, npoin) = s[ip, ieq]
+@inline _hevi_q(s::AbstractVector, ip, ieq, npoin) = s[(ieq - 1) * npoin + ip]
+
+"""
+    hevi_default_eos(params) -> nothing | (p = (ip, U) -> pressure, neqs)
+
+`nothing` selects the θ coefficients. For `:energy_equation => "energy"` with
+moisture, see `hevi_energy_eos`. Anything else is refused: an operator built
+from θ coefficients on an energy state is not the acoustic subsystem of that
+state, and the IMEX split would be consistent but unstable at the step sizes
+it exists for.
+"""
+function hevi_default_eos(params)
+    hasproperty(params, :inputs) || return nothing
+    eq = get(params.inputs, :energy_equation, "theta")
+    eq == "theta" && return nothing
+    eq == "energy" ||
+        error("HEVI/IMEX: :energy_equation => \"$eq\" has no implicit acoustic ",
+              "linearisation; only \"theta\" and \"energy\" (with :lmoist) are supported.")
+    get(params.inputs, :lmoist, false) == true ||
+        error("HEVI/IMEX: :energy_equation => \"energy\" without :lmoist has no ",
+              "equation of state here (the energy pressure comes from the moist ",
+              "saturation adjustment).")
+    neqs = Int(params.neqs)
+    neqs >= 7 ||
+        error("HEVI/IMEX: the moist energy set needs ρ, ρu, ρv, ρw, ρhl, ρqt, ρqp; neqs = $neqs.")
+    return hevi_energy_eos(neqs, params.mesh.coords, MicrophysicalConst{Float64}(),
+                           PhysicalConst{Float64}())
+end
+
+"""
+    hevi_energy_eos(neqs, coords, MicroConst, PhysConst) -> (p = (ip, U) -> pressure, neqs)
+
+The pressure of the TOTAL conserved state `U` (length `neqs`) at node `ip`,
+computed by the SAME routine that fills `uaux[:,end]` on the CPU path --
+`saturation_adjustment_sam_microphysics!` (SAM's saturation adjustment, then
+p = ρ Rd Tv) -- applied to a one-point copy. Deliberately not
+`saturation_adjustment_sam_microphysics_gpu`: that one's final pressure call
+passes `Temp =` to `moistPressure`, which has no such keyword, and uses T where
+the CPU path uses Tv.
+"""
+function hevi_energy_eos(neqs::Int, coords, MicroConst, PhysConst)
+    ua  = zeros(Float64, 1, neqs + 1)
+    qe1 = zeros(Float64, 1, neqs + 1)          # only read under PERT, which HEVI refuses
+    T1, qn1, qi1, qc1, qr1, qs1, qg1, qsat1, z1 = (zeros(Float64, 1) for _ = 1:9)
+    function p(ip, U)
+        @inbounds for ieq = 1:neqs
+            ua[1, ieq] = U[ieq]
+        end
+        z1[1] = coords[3, ip]
+        saturation_adjustment_sam_microphysics!(ua, qe1, T1, qn1, qi1, qc1, qr1, qs1, qg1, qsat1,
+                                                z1, 1, MicroConst, PhysConst, NSD_3D(), false)
+        return ua[1, end]
+    end
+    return (p = p, neqs = neqs)
+end
+
+"""
+    hevi_fill_coeffs!(beta, gammarho, thetabar, thetap, state, npoin, eos) -> nbad
+
+Fill the reference coefficients from `state` (`npoin x neqs` like `qe`, or the
+flat ODE vector `u`). Nodes with a non-positive ρ (or ρθ / E), or where the
+energy linearisation is not acoustic (beta <= 0 or c^2 <= 0), keep their
+previous values; their count is returned so the caller can refuse or warn.
+
+The relative difference step 1e-4 is chosen against the saturation
+adjustment's Newton tolerance (|dT| < 1e-4 K): a pressure difference of
+O(10) Pa keeps that noise below 1e-3 relative, while the truncation error of
+the central difference stays O(1e-8).
+"""
+function hevi_fill_coeffs!(beta, gammarho, thetabar, thetap, state, npoin::Int, eos;
+                           gq = nothing, qtbar = nothing, gp = nothing, qpbar = nothing)
+    if eos === nothing
+        PhysConst = PhysicalConst{Float64}()
+        γ = PhysConst.γ
+        nbad = 0
+        @inbounds for ip = 1:npoin
+            ρ  = _hevi_q(state, ip, 1, npoin)
+            ρθ = _hevi_q(state, ip, 5, npoin)
+            if ρ > 0 && ρθ > 0
+                p = perfectGasLaw_ρθtoP(PhysConst, ρ, ρθ / ρ)
+                beta[ip]     = γ * p / ρθ         # dp/d(ρθ) = c^2/θ
+                thetabar[ip] = ρθ / ρ
+                gammarho[ip] = 0.0
+                thetap[ip]   = thetabar[ip]
+            else
+                nbad += 1
+            end
+        end
+        isdefined(@__MODULE__, :FIMP_COEF_GEN) && (FIMP_COEF_GEN[] += 1)   # f_imp device cache
+        return nbad
+    end
+    neqs = Int(eos.neqs)
+    U = zeros(Float64, neqs)
+    nbad = 0
+    rel = 1.0e-4
+    @inbounds for ip = 1:npoin
+        for ieq = 1:neqs
+            U[ieq] = _hevi_q(state, ip, ieq, npoin)
+        end
+        ρ = U[1]; E = U[5]
+        if !(ρ > 0 && E > 0)
+            nbad += 1; continue
+        end
+        hE = rel * E
+        U[5] = E + hE; pp = eos.p(ip, U)
+        U[5] = E - hE; pm = eos.p(ip, U)
+        U[5] = E
+        α = (pp - pm) / (2hE)
+        hρ = rel * ρ
+        U[1] = ρ + hρ; pp = eos.p(ip, U)
+        U[1] = ρ - hρ; pm = eos.p(ip, U)
+        U[1] = ρ
+        γρ = (pp - pm) / (2hρ)
+        hl = E / ρ
+        c2 = α * hl + γρ
+        if !(α > 0 && c2 > 0 && isfinite(α) && isfinite(γρ))
+            nbad += 1; continue
+        end
+        if gq !== nothing && neqs >= 6
+            # dp/d(rho qt) at fixed rho, E: central where rho*qt allows it, else one-sided
+            ρq = U[6]
+            # a larger step than for E: dp/d(rho qt) is ~5e4 Pa per kg/m^3, so 1e-4 rho*qt
+            # moves p by ~0.1 Pa, the size of the saturation adjustment's own noise
+            hq = max(5.0e-3 * abs(ρq), 1.0e-6 * ρ)
+            U[6] = ρq + hq; pp = eos.p(ip, U)
+            if ρq > 2hq
+                U[6] = ρq - hq; pm = eos.p(ip, U); gq[ip] = (pp - pm) / (2hq)
+            else
+                U[6] = ρq; pm = eos.p(ip, U); gq[ip] = (pp - pm) / hq
+            end
+            U[6] = ρq
+            qtbar[ip] = ρq / ρ
+        end
+        if gp !== nothing && neqs >= 7
+            # dp/d(rho qp): T carries (Lc/cp) qp directly, so ~6e5 Pa per kg/m^3; the
+            # floor keeps the step's pressure change ~1 Pa where it does not rain
+            ρp = U[7]
+            hp = max(5.0e-3 * abs(ρp), 2.0e-6 * ρ)
+            U[7] = ρp + hp; pp = eos.p(ip, U)
+            if ρp > 2hp
+                U[7] = ρp - hp; pm = eos.p(ip, U); gp[ip] = (pp - pm) / (2hp)
+            else
+                U[7] = ρp; pm = eos.p(ip, U); gp[ip] = (pp - pm) / hp
+            end
+            U[7] = ρp
+            qpbar[ip] = max(ρp, 0.0) / ρ
+        end
+        beta[ip]     = α
+        gammarho[ip] = γρ
+        thetabar[ip] = hl
+        thetap[ip]   = c2 / α
+    end
+    isdefined(@__MODULE__, :FIMP_COEF_GEN) && (FIMP_COEF_GEN[] += 1)       # f_imp device cache
+    return nbad
+end
+
 """
     build_hevi_operator(params, topo, vars; lwall_flux = true, full = false,
                         wallx = nothing, wally = nothing) -> HEVIOperator
@@ -190,7 +438,8 @@ function build_hevi_operator(params, topo::ColumnTopology, vars::Vector{Int};
                              lwall_flux::Bool = true, full::Bool = false,
                              wallx::Union{Nothing, AbstractVector{Bool}} = nothing,
                              wally::Union{Nothing, AbstractVector{Bool}} = nothing,
-                             vdiff::Bool = false, theta_advective::Bool = false)
+                             vdiff::Bool = false, theta_advective::Bool = false,
+                             eos = hevi_default_eos(params))
 
     mesh  = params.mesh
     npoin = Int(mesh.npoin)
@@ -205,29 +454,48 @@ function build_hevi_operator(params, topo::ColumnTopology, vars::Vector{Int};
     issubset([1, 4, 5], vars) ||
         error("HEVI: the implicit variable set must contain 1 (ρ), 4 (ρw) and 5 (ρθ); ",
               "got $vars. Check :hevi_vars in the deck.")
-    all(v -> 1 <= v <= 5, vars) ||
-        error("HEVI: :hevi_vars entries must be equation indices in 1:5; got $vars.")
-    PhysConst = PhysicalConst{TF}()
-    γ = PhysConst.γ
-
+    all(v -> 1 <= v <= 7, vars) ||
+        error("HEVI: :hevi_vars entries must be equation indices in 1:7; got $vars.")
+    (6 in vars && (eos === nothing || Int(params.neqs) < 6)) &&
+        error("HEVI/IMEX: rho*qt (equation 6) in the implicit set needs the moist energy set.")
+    (7 in vars && (eos === nothing || Int(params.neqs) < 7 || !(6 in vars))) &&
+        error("HEVI/IMEX: rho*qp (equation 7) in the implicit set needs the moist energy set ",
+              "with precipitation and rho*qt (equation 6) implicit as well.")
+    HEVI_DIRICHLET_WALLS[] = hasproperty(params, :inputs) &&
+                             get(params.inputs, :imex_dirichlet_walls, false) == true
     qe = params.qp.qe
     beta     = zeros(TF, npoin)
     thetabar = zeros(TF, npoin)
-    @inbounds for ip = 1:npoin
-        ρ  = qe[ip, 1]
-        ρθ = qe[ip, 5]
-        if ρ > 0 && ρθ > 0
-            p = perfectGasLaw_ρθtoP(PhysConst, ρ, ρθ / ρ)
-            beta[ip]     = γ * p / ρθ         # dp/d(ρθ) = c^2/θ
-            thetabar[ip] = ρθ / ρ
-        end
-    end
+    gammarho = zeros(TF, npoin)
+    thetap   = zeros(TF, npoin)
+    gq    = zeros(TF, 6 in vars ? npoin : 0)
+    qtbar = zeros(TF, 6 in vars ? npoin : 0)
+    gp    = zeros(TF, 7 in vars ? npoin : 0)
+    qpbar = zeros(TF, 7 in vars ? npoin : 0)
+    _amrt!("        operator: setup, allocations")
+    nbad = hevi_fill_coeffs!(beta, gammarho, thetabar, thetap, qe, npoin, eos;
+                             gq = 6 in vars ? gq : nothing, qtbar = 6 in vars ? qtbar : nothing,
+                             gp = 7 in vars ? gp : nothing, qpbar = 7 in vars ? qpbar : nothing)
+    # θ keeps its historical behaviour (zero coefficients where the reference
+    # is non-positive, e.g. a Laguerre layer); an energy reference that is not
+    # acoustic somewhere is a setup error, not something to run through.
+    eos === nothing || nbad == 0 ||
+        error("HEVI/IMEX energy linearisation: $nbad reference node(s) with ",
+              "non-positive ρ or E, or with dp/dE <= 0 or c^2 <= 0.")
 
     # Floor and lid nodes, from the column topology: level 1 is the global
     # ground, level nlev the global lid. Everything in between is interior
     # even where it sits on a rank boundary.
+    _amrt!("        operator: coefficients from qe (eos)")
     wall = falses(npoin)
-    if lwall_flux
+    if lwall_flux && HEVI_RELAXED_TOPOLOGY[]
+        # columns end at refinement interfaces under static AMR: use the flat floor/lid
+        zc = @view mesh.coords[3, :]
+        zlo = Float64(mesh.zmin); zhi = Float64(mesh.zmax); tolz = 1.0e-6 * (zhi - zlo)
+        @inbounds for ip = 1:npoin
+            (abs(zc[ip] - zlo) < tolz || abs(zc[ip] - zhi) < tolz) && (wall[ip] = true)
+        end
+    elseif lwall_flux
         @inbounds for ic = 1:topo.ncol
             for il in (1, topo.nlev)
                 ip = topo.node[il, ic]
@@ -241,9 +509,11 @@ function build_hevi_operator(params, topo::ColumnTopology, vars::Vector{Int};
     rhs_el = zeros(TF, nelem, ngl, ngl, ngl, nimp)
     RHS = zeros(TF, npoin, nimp)
     vaux = zeros(TF, npoin)
+    _amrt!("        operator: walls, RSF fields")
     cache = setup_assembler(mesh.SD, RHS, mesh.ip2gip, mesh.gip2owner)
+    _amrt!("        operator: assembler")
 
-    slot = ntuple(ieq -> something(findfirst(==(ieq), vars), 0), 5)
+    slot = ntuple(ieq -> something(findfirst(==(ieq), vars), 0), 7)
 
     # The full operator carries the horizontal acoustic terms, so it needs the
     # horizontal momenta in its variable set; refusing here beats producing an
@@ -280,7 +550,8 @@ function build_hevi_operator(params, topo::ColumnTopology, vars::Vector{Int};
 
     z4(n) = zeros(TF, n, n, n, nimp)
     op = HEVIOperator{TF, typeof(cache)}(
-        copy(vars), nimp, slot, beta, thetabar, Vector(wall), wx, wy,
+        copy(vars), nimp, slot, beta, thetabar, gammarho, thetap, eos,
+        Vector(wall), wx, wy,
         V, R, rhs_el, RHS, vaux,
         zeros(TF, ngl, nimp), zeros(TF, ngl, nimp), zeros(TF, ngl, nimp),
         cache, lwall_flux, full,
@@ -288,7 +559,15 @@ function build_hevi_operator(params, topo::ColumnTopology, vars::Vector{Int};
         vd, theta_advective,
         theta_advective ? zeros(TF, npoin) : TF[],
         theta_advective ? zeros(TF, npoin) : TF[],
-        theta_advective ? zeros(TF, npoin) : TF[])
+        theta_advective ? zeros(TF, npoin) : TF[],
+        gq, qtbar,
+        (theta_advective && 6 in vars) ? zeros(TF, npoin) : TF[],
+        (theta_advective && 6 in vars) ? zeros(TF, npoin) : TF[],
+        (theta_advective && 6 in vars) ? zeros(TF, npoin) : TF[],
+        gp, qpbar,
+        (theta_advective && 7 in vars) ? zeros(TF, npoin) : TF[],
+        (theta_advective && 7 in vars) ? zeros(TF, npoin) : TF[],
+        (theta_advective && 7 in vars) ? zeros(TF, npoin) : TF[])
     theta_advective && hevi_fill_gradthetabar!(op, params)
     return op
 end
@@ -329,6 +608,31 @@ function hevi_fill_gradthetabar!(op::HEVIOperator, params)
         op.dtbdy[ip] = -W[ip, sv]
         op.dtbdz[ip] = -W[ip, sw]
     end
+    # grad(qtbar) the same way: the same discrete gradient, nc treatment included
+    if length(op.dqbdx) == npoin
+        fill!(V, 0.0)
+        @inbounds for ip = 1:npoin
+            V[ip, sθ] = op.qtbar[ip] / op.beta[ip]
+        end
+        hevi_apply_A!(W, V, params, op)
+        @inbounds for ip = 1:npoin
+            op.dqbdx[ip] = -W[ip, su]
+            op.dqbdy[ip] = -W[ip, sv]
+            op.dqbdz[ip] = -W[ip, sw]
+        end
+    end
+    if length(op.dpbdx) == npoin
+        fill!(V, 0.0)
+        @inbounds for ip = 1:npoin
+            V[ip, sθ] = op.qpbar[ip] / op.beta[ip]
+        end
+        hevi_apply_A!(W, V, params, op)
+        @inbounds for ip = 1:npoin
+            op.dpbdx[ip] = -W[ip, su]
+            op.dpbdy[ip] = -W[ip, sv]
+            op.dpbdz[ip] = -W[ip, sw]
+        end
+    end
     return op
 end
 
@@ -343,12 +647,13 @@ barrier. Every array arrives as a positional argument so this specialises on
 its concrete type -- see the comment at the call site for why that matters
 enough to be worth a separate function.
 """
-function _hevi_A_elements!(rhs_el, V, beta, thetabar, wall, Fv, Gv, Hv,
+function _hevi_A_elements!(rhs_el, V, beta, thetabar, gammarho, wall, Fv, Gv, Hv,
                            conn, dψ, ω, Je, dζdx, dζdy, dζdz,
                            nelem::Int, ngl::Int, nimp::Int,
-                           slot::NTuple{5,Int}, g::Float64)
+                           slot::NTuple{7,Int}, g::Float64, gq = Float64[], qtbar = Float64[],
+                           gp = Float64[], qpbar = Float64[])
 
-    sρ, sρu, sρv, sρw, sρθ = slot
+    sρ, sρu, sρv, sρw, sρθ, sρq, sρp = slot
     have_h = sρu != 0
 
     @inbounds for iel = 1:nelem, j = 1:ngl, i = 1:ngl
@@ -360,6 +665,10 @@ function _hevi_A_elements!(rhs_el, V, beta, thetabar, wall, Fv, Gv, Hv,
             θb  = thetabar[ip]
             dρθ = V[ip, sρθ]
             dρw = V[ip, sρw]
+            # pressure perturbation: beta*δΘ for θ, beta*δE + gammarho*δρ for energy
+            dp  = β * dρθ + gammarho[ip] * V[ip, sρ]
+            sρq > 0 && (dp += gq[ip] * V[ip, sρq])
+            sρp > 0 && (dp += gp[ip] * V[ip, sρp])
             noflux = wall[ip]
 
             for q = 1:nimp
@@ -367,12 +676,20 @@ function _hevi_A_elements!(rhs_el, V, beta, thetabar, wall, Fv, Gv, Hv,
             end
             # vertical: mass flux, pressure gradient, potential-temperature flux
             Hv[m, sρ]  = noflux ? 0.0 : dρw
-            Hv[m, sρw] = β * dρθ
+            Hv[m, sρw] = dp
             Hv[m, sρθ] = noflux ? 0.0 : θb * dρw
+            sρq > 0 && (Hv[m, sρq] = noflux ? 0.0 : qtbar[ip] * dρw)
+            sρp > 0 && (Hv[m, sρp] = noflux ? 0.0 : qpbar[ip] * dρw)
             if have_h
                 dρu = V[ip, sρu]; dρv = V[ip, sρv]
-                Fv[m, sρ]  = dρu;  Fv[m, sρu] = β * dρθ;  Fv[m, sρθ] = θb * dρu
-                Gv[m, sρ]  = dρv;  Gv[m, sρv] = β * dρθ;  Gv[m, sρθ] = θb * dρv
+                Fv[m, sρ]  = dρu;  Fv[m, sρu] = dp;  Fv[m, sρθ] = θb * dρu
+                Gv[m, sρ]  = dρv;  Gv[m, sρv] = dp;  Gv[m, sρθ] = θb * dρv
+                if sρq > 0
+                    Fv[m, sρq] = qtbar[ip] * dρu; Gv[m, sρq] = qtbar[ip] * dρv
+                end
+                if sρp > 0
+                    Fv[m, sρp] = qpbar[ip] * dρu; Gv[m, sρp] = qpbar[ip] * dρv
+                end
             end
         end
 
@@ -437,16 +754,23 @@ so.
 Behind the same typed function barrier as the vertical kernel, and for the
 same reason (see the comment in `hevi_apply_A!`).
 """
-function _hevi_A_elements_full!(rhs_el, V, beta, thetabar, wall, wallx, wally, F, G, H,
+function _hevi_A_elements_full!(rhs_el, V, beta, thetabar, gammarho, wall, wallx, wally, F, G, H,
                                 conn, dψ, ω, Je,
                                 dξdx, dξdy, dξdz,
                                 dηdx, dηdy, dηdz,
                                 dζdx, dζdy, dζdz,
                                 nelem::Int, ngl::Int, nimp::Int,
-                                slot::NTuple{5,Int}, g::Float64,
-                                theta_adv::Bool, dtbdx, dtbdy, dtbdz)
+                                slot::NTuple{7,Int}, g::Float64,
+                                theta_adv::Bool, dtbdx, dtbdy, dtbdz,
+                                lvadv::Bool = false, wb = Float64[], ub = Float64[], vb = Float64[], hb = Float64[],
+                                gq = Float64[], qtbar = Float64[],
+                                dqbdx = Float64[], dqbdy = Float64[], dqbdz = Float64[],
+                                gp = Float64[], qpbar = Float64[],
+                                dpbdx = Float64[], dpbdy = Float64[], dpbdz = Float64[])
 
-    sρ, sρu, sρv, sρw, sρθ = slot
+    sρ, sρu, sρv, sρw, sρθ, sρq, sρp = slot
+    qadv = theta_adv && sρq > 0 && length(dqbdx) > 0
+    padv = theta_adv && sρp > 0 && length(dpbdx) > 0
 
     @inbounds for iel = 1:nelem
 
@@ -459,6 +783,9 @@ function _hevi_A_elements_full!(rhs_el, V, beta, thetabar, wall, wallx, wally, F
             dρu = V[ip, sρu]
             dρv = V[ip, sρv]
             dρw = V[ip, sρw]
+            dp  = β * dρθ + gammarho[ip] * V[ip, sρ]
+            sρq > 0 && (dp += gq[ip] * V[ip, sρq])
+            sρp > 0 && (dp += gp[ip] * V[ip, sρp])
             # Free-slip: the normal MASS flux vanishes, the pressure term in
             # the normal MOMENTUM flux does not.
             mx = wallx[ip] ? 0.0 : dρu
@@ -470,16 +797,34 @@ function _hevi_A_elements_full!(rhs_el, V, beta, thetabar, wall, wallx, wally, F
             end
             # x flux
             F[i, j, k, sρ]  = mx
-            F[i, j, k, sρu] = β * dρθ
+            F[i, j, k, sρu] = dp
             F[i, j, k, sρθ] = θb * mx
             # y flux
             G[i, j, k, sρ]  = my
-            G[i, j, k, sρv] = β * dρθ
+            G[i, j, k, sρv] = dp
             G[i, j, k, sρθ] = θb * my
             # z flux -- the vertical mass and heat fluxes vanish at floor/lid
             H[i, j, k, sρ]  = mz
-            H[i, j, k, sρw] = β * dρθ
+            H[i, j, k, sρw] = dp
             H[i, j, k, sρθ] = θb * mz
+            if sρq > 0
+                qb = qtbar[ip]
+                F[i, j, k, sρq] = qb * mx; G[i, j, k, sρq] = qb * my; H[i, j, k, sρq] = qb * mz
+            end
+            if sρp > 0
+                pb = qpbar[ip]
+                F[i, j, k, sρp] = pb * mx; G[i, j, k, sρp] = pb * my; H[i, j, k, sρp] = pb * mz
+            end
+            if lvadv
+                # Jacobian of the vertical flux Q w at ubar (dw = (d(rho w) - wbar drho)/rhobar),
+                # minus the part the acoustic rows above already carry (theta_b * d(rho w))
+                w̄ = wb[ip]; dρ = V[ip, sρ]
+                dwm = mz - w̄ * dρ                                   # rhobar * dw
+                H[i, j, k, sρu] += w̄ * dρu + ub[ip] * dwm
+                H[i, j, k, sρv] += w̄ * dρv + vb[ip] * dwm
+                H[i, j, k, sρw] += 2.0 * w̄ * mz - w̄ * w̄ * dρ
+                H[i, j, k, sρθ] += w̄ * (dρθ - hb[ip] * dρ) + (hb[ip] - θb) * mz
+            end
         end
 
         # --- all three derivative sweeps, plus the buoyancy source -----------
@@ -555,6 +900,14 @@ function _hevi_A_elements_full!(rhs_el, V, beta, thetabar, wall, wallx, wally, F
             adv = F[i,j,k,sρ]*dtbdx[ip] + G[i,j,k,sρ]*dtbdy[ip] + H[i,j,k,sρ]*dtbdz[ip]
             # overwrite what the flux sweep just wrote into the Theta row
             rhs_el[iel, i, j, k, sρθ] = -ωJac * (thetabar[ip] * divm + adv)
+            if qadv
+                advq = F[i,j,k,sρ]*dqbdx[ip] + G[i,j,k,sρ]*dqbdy[ip] + H[i,j,k,sρ]*dqbdz[ip]
+                rhs_el[iel, i, j, k, sρq] = -ωJac * (qtbar[ip] * divm + advq)
+            end
+            if padv
+                advp = F[i,j,k,sρ]*dpbdx[ip] + G[i,j,k,sρ]*dpbdy[ip] + H[i,j,k,sρ]*dpbdz[ip]
+                rhs_el[iel, i, j, k, sρp] = -ωJac * (qpbar[ip] * divm + advp)
+            end
         end
         end
     end
@@ -587,6 +940,31 @@ function hevi_apply_A!(out::AbstractMatrix, V::AbstractMatrix, params, op::HEVIO
     rhs_el = op.rhs_el
     fill!(rhs_el, 0.0)
 
+    # Non-conforming (AMR) mesh: rhs! makes its input conforming with
+    # conformity4ncf_q! (mass-weighted: M, gather, DSS, M^-1, scatter) before
+    # differentiating, so A must apply the SAME projection. Interpolating only the
+    # hanging points is not enough: on a smooth field the two differ by ~4e-3 at the
+    # parent face, which a vertical derivative turns into a 1.6% (smooth probe) to
+    # 18% (P2 probe) mismatch at level 2, and a preconditioned Krylov vector that was
+    # not exactly conforming was amplified instead of solved for. Project a COPY:
+    # V is a Krylov vector.
+    lnc = get(params.inputs, :ladapt, false) == true && !HEVI_PROBE_NO_NC[]
+    if lnc
+        W = HEVI_NC_SCRATCH[]
+        size(W) == size(V) || (W = HEVI_NC_SCRATCH[] = zeros(Float64, size(V)...))
+        copyto!(W, V)
+        nq = size(W, 2)
+        qel = HEVI_NC_QEL[]
+        size(qel) == (nelem, ngl, ngl, ngl, nq) || (qel = HEVI_NC_QEL[] = zeros(Float64, nelem, ngl, ngl, ngl, nq))
+        qtmp = HEVI_NC_QTMP[]
+        size(qtmp) == size(V) || (qtmp = HEVI_NC_QTMP[] = zeros(Float64, size(V)...))
+        conformity4ncf_q!(W, qel, qtmp, op.vaux, op.dss_cache, params.SD, params.QT, mesh.connijk,
+                          mesh, params.Minv, met.Je, params.ω, params.AD,
+                          params.q_el, params.q_el_pro, params.cache_ghost_p, params.q_ghost_p,
+                          params.cache_ghost_c, params.q_ghost_c, params.interp; neqs = nq)
+        V = W
+    end
+
     #-------------------------------------------------------------------------
     # TYPED FUNCTION BARRIER -- not optional, and not a micro-optimisation.
     #
@@ -606,7 +984,9 @@ function hevi_apply_A!(out::AbstractMatrix, V::AbstractMatrix, params, op::HEVIO
     # device rhs.jl uses for _inviscid_rhs_el_3d! -- see the comment there.
     #-------------------------------------------------------------------------
     if op.full
-        _hevi_A_elements_full!(rhs_el, V, op.beta, op.thetabar,
+        lv = HEVI_VADV_ON[] && length(HEVI_VADV_COEF[][1]) == npoin
+        cv = HEVI_VADV_COEF[]
+        _hevi_A_elements_full!(rhs_el, V, op.beta, op.thetabar, op.gammarho,
                                op.wall, op.wallx, op.wally,
                                op.F3, op.G3, op.H3,
                                mesh.connijk, params.basis.dψ, params.ω, met.Je,
@@ -614,13 +994,17 @@ function hevi_apply_A!(out::AbstractMatrix, V::AbstractMatrix, params, op::HEVIO
                                met.dηdx, met.dηdy, met.dηdz,
                                met.dζdx, met.dζdy, met.dζdz,
                                nelem, ngl, nimp, op.slot, PhysicalConst{Float64}().g,
-                               op.theta_advective, op.dtbdx, op.dtbdy, op.dtbdz)
+                               op.theta_advective, op.dtbdx, op.dtbdy, op.dtbdz,
+                               lv, cv[1], cv[2], cv[3], cv[4], op.gq, op.qtbar,
+                               op.dqbdx, op.dqbdy, op.dqbdz,
+                               op.gp, op.qpbar, op.dpbdx, op.dpbdy, op.dpbdz)
     else
-        _hevi_A_elements!(rhs_el, V, op.beta, op.thetabar, op.wall,
+        _hevi_A_elements!(rhs_el, V, op.beta, op.thetabar, op.gammarho, op.wall,
                           op.Fv, op.Gv, op.Hv,
                           mesh.connijk, params.basis.dψ, params.ω,
                           met.Je, met.dζdx, met.dζdy, met.dζdz,
-                          nelem, ngl, nimp, op.slot, PhysicalConst{Float64}().g)
+                          nelem, ngl, nimp, op.slot, PhysicalConst{Float64}().g, op.gq, op.qtbar,
+                          op.gp, op.qpbar)
     end
 
     # Implicit vertical diffusion accumulates into the SAME rhs_el, before the
@@ -634,16 +1018,64 @@ function hevi_apply_A!(out::AbstractMatrix, V::AbstractMatrix, params, op::HEVIO
                           met.Je, met.dζdz, nelem, ngl, nimp)
     end
 
+    # algebraic precond probe: keep the child elements' own (unassembled) values on
+    # every nc facet, which is what DSS_nc_gather_rhs! distributes to the parents
+    HEVI_PROBE_NCLOCAL[] !== nothing && _hevi_capture_nc_local!(HEVI_PROBE_NCLOCAL[], rhs_el, mesh, ngl, nimp)
+
     RHS = op.RHS
     fill!(RHS, 0.0)
+    # Non-conforming (AMR) mesh: the same gather before the DSS and scatter after the
+    # mass division that rhs! applies, so A stays the linearisation of rhs!.
+    if lnc
+        DSS_nc_gather_rhs!(RHS, params.SD, params.QT, rhs_el,
+                           mesh.non_conforming_facets,
+                           mesh.non_conforming_facets_parents_ghost, params.cache_ghost_p,
+                           params.q_el, params.q_el_pro, params.q_ghost_p,
+                           mesh.IPc_list, mesh.IPp_list, mesh.IPc_list_pg,
+                           mesh.ip2gip, mesh.gip2ip, mesh.pgip_ghost,
+                           mesh.pgip_local, ngl-1, nimp, params.interp)
+    end
     DSS_rhs!(RHS, rhs_el, mesh.connijk, nelem, ngl, nimp, params.SD, params.AD)
-    op.dss_cache !== nothing && assemble_mpi!(RHS, op.dss_cache)
+    op.dss_cache !== nothing && !HEVI_LOCAL_ASSEMBLY[] && assemble_mpi!(RHS, op.dss_cache)
+    Minv_use = HEVI_LOCAL_ASSEMBLY[] ? HEVI_LOCAL_MINV[] : params.Minv
 
     for q = 1:nimp
-        divide_by_mass_matrix!(@view(RHS[:, q]), op.vaux, params.Minv, nimp, npoin, params.AD)
+        divide_by_mass_matrix!(@view(RHS[:, q]), op.vaux, Minv_use, nimp, npoin, params.AD)
+        if lnc
+            DSS_nc_scatter_rhs!(@view(RHS[:, q]), params.SD, params.QT,
+                                mesh.non_conforming_facets,
+                                mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
+                                params.q_el, params.q_el_pro, params.q_ghost_c,
+                                mesh.IPc_list, mesh.IPp_list, mesh.IPp_list_cg,
+                                mesh.gip2ip, mesh.cgip_local, ngl-1, params.interp)
+        end
     end
+    HEVI_DIRICHLET_WALLS[] && _hevi_zero_wall_rows!(RHS, op)
     out === RHS || copyto!(out, RHS)
     return out
+end
+
+# B[f, i, q] = rhs_el of facet f's child element at its i-th face point (the
+# order DSS_nc_gather_rhs! reads them in)
+function _hevi_capture_nc_local!(B, rhs_el, mesh, ngl, nimp)
+    @inbounds for (f, (child, lfid)) in enumerate(HEVI_PROBE_NCFACETS[])
+        for (cnt, (i, j, k)) in enumerate(_algvp_face_nodes(lfid, ngl)), q = 1:nimp
+            B[f, cnt, q] = rhs_el[child, i, j, k, q]
+        end
+    end
+    return B
+end
+
+# Zero the wall-normal momentum rows (flat floor/lid: rho*w; lateral walls:
+# rho*u / rho*v). See HEVI_DIRICHLET_WALLS.
+function _hevi_zero_wall_rows!(R, op::HEVIOperator)
+    su, sv, sw = op.slot[2], op.slot[3], op.slot[4]
+    @inbounds for ip in axes(R, 1)
+        sw != 0 && op.wall[ip]  && (R[ip, sw] = 0.0)
+        su != 0 && op.wallx[ip] && (R[ip, su] = 0.0)
+        sv != 0 && op.wally[ip] && (R[ip, sv] = 0.0)
+    end
+    return R
 end
 
 """

@@ -1,4 +1,6 @@
-Base.@kwdef mutable struct St_metrics{TFloat <: AbstractFloat, dims1, dims2, backend}
+Base.@kwdef mutable struct St_metrics{TFloat <: AbstractFloat, backend}
+    dims1::Any   # array size: a field, not a type parameter, so the type does not change with the mesh
+    dims2::Any   # array size: a field, not a type parameter, so the type does not change with the mesh
 
     dxdξ = KernelAbstractions.zeros(backend,TFloat, dims1)
     dxdη = KernelAbstractions.zeros(backend,TFloat, dims1)
@@ -78,7 +80,7 @@ function allocate_metrics(SD, nelem, nfaces_bdy, Q, T, backend)
         dims2 = (nfaces_bdy, Q+1, Q+1)
     end
 
-    metrics = St_metrics{T, dims1, dims2, backend}()
+    metrics = St_metrics{T, backend}(dims1 = dims1, dims2 = dims2)
     
     return metrics
 end
@@ -97,7 +99,7 @@ function allocate_metrics_laguerre(SD, nelem, nfaces_bdy, Q, Qgr, T, backend)
         dims2 = (nfaces_bdy, Q+1, Q+1)
     end
 
-    metrics = St_metrics{T, dims1, dims2, backend}()
+    metrics = St_metrics{T, backend}(dims1 = dims1, dims2 = dims2)
     
     return metrics
 end
@@ -340,7 +342,59 @@ function build_metric_terms!(metrics, mesh::St_mesh, basis::St_Lagrange, N, Q, �
 
     println_rank(" # 3D metric terms "; msg_rank = rank, suppress = mesh.msg_suppress)
     
-    if (backend == CPU())
+    if (backend == CPU()) && METRIC_FAST[]
+        # typed function barrier (St_metrics' fields are untyped: the loops below used to box
+        # every access, ~27M allocations and ~5 s per AMR mesh at 2k elements per rank)
+        _metric_vol_3d!(metrics.dxdξ, metrics.dxdη, metrics.dxdζ, metrics.dydξ, metrics.dydη, metrics.dydζ,
+                        metrics.dzdξ, metrics.dzdη, metrics.dzdζ, metrics.Je,
+                        metrics.dξdx, metrics.dξdy, metrics.dξdz, metrics.dηdx, metrics.dηdy, metrics.dηdz,
+                        metrics.dζdx, metrics.dζdy, metrics.dζdz,
+                        mesh.x, mesh.y, mesh.z, mesh.connijk, Matrix{Float64}(basis.ψ), Matrix{Float64}(basis.dψ),
+                        Int(N) + 1, Int(Q) + 1, Int(mesh.nelem))
+        _metric_faces_3d!(metrics.dxdξ_f, metrics.dxdη_f, metrics.dydξ_f, metrics.dydη_f, metrics.dzdξ_f, metrics.dzdη_f,
+                          metrics.Jef, metrics.dξdx_f, metrics.dξdy_f, metrics.dξdz_f, metrics.dηdx_f, metrics.dηdy_f,
+                          metrics.dηdz_f, metrics.nx, metrics.ny, metrics.nz,
+                          mesh.x, mesh.y, mesh.z, mesh.connijk, mesh.poin_in_bdy_face, mesh.bdy_face_in_elem,
+                          Matrix{Float64}(basis.ψ), Matrix{Float64}(basis.dψ), Int(N) + 1, Int(mesh.ngl), Int(mesh.nfaces_bdy))
+        METRIC_CHECK[] && _metric_check_3d(metrics, mesh, basis, N, Q)
+    elseif (backend == CPU())
+        _metric_terms_3d_cpu_ref!(metrics, mesh, ψ, dψ, N, Q)
+    else
+        # GPU backend remains unchanged but could be optimized similarly
+        x = KernelAbstractions.allocate(backend, TFloat, Int64(mesh.npoin))
+        y = KernelAbstractions.allocate(backend, TFloat, Int64(mesh.npoin))
+        z = KernelAbstractions.allocate(backend, TFloat, Int64(mesh.npoin))
+        connijk = KernelAbstractions.allocate(backend, TInt, Int64(mesh.nelem),N+1,N+1,N+1)
+        KernelAbstractions.copyto!(backend, x, mesh.x)
+        KernelAbstractions.copyto!(backend, y, mesh.y)
+        KernelAbstractions.copyto!(backend, z, mesh.z)
+        KernelAbstractions.copyto!(backend, connijk, mesh.connijk)
+        k = build_3D_gpu_metrics!(backend,(N+1,N+1,N+1))
+        k(metrics.dxdξ,metrics.dxdη,metrics.dxdζ,metrics.dydξ,metrics.dydη,metrics.dydζ,metrics.dzdξ,metrics.dzdη,metrics.dzdζ, ψ, dψ, x, y, z, connijk, Q;
+          ndrange = (mesh.nelem*(N+1),mesh.ngl,mesh.ngl), workgroupsize = (N+1,N+1,N+1))
+        metrics.Je .= metrics.dxdξ.*(metrics.dydη.*metrics.dzdζ .- metrics.dydξ.*metrics.dzdη)
+        metrics.Je .+= metrics.dydξ.*(metrics.dxdζ.*metrics.dzdη .- metrics.dxdη.*metrics.dzdζ)
+        metrics.Je .+= metrics.dzdξ.*(metrics.dxdη.*metrics.dydζ .- metrics.dxdζ.*metrics.dydη)
+        metrics.dξdx .= (metrics.dydη.*metrics.dzdζ .- metrics.dydξ.*metrics.dzdη) ./ metrics.Je
+        metrics.dξdy .= (metrics.dxdζ.*metrics.dzdη .- metrics.dxdη.*metrics.dzdζ) ./ metrics.Je  # FIXED: was dzdη (typo)
+        metrics.dξdz .= (metrics.dxdη.*metrics.dydζ .- metrics.dxdζ.*metrics.dydη) ./ metrics.Je
+        metrics.dηdx .= (metrics.dydζ.*metrics.dzdξ .- metrics.dydξ.*metrics.dzdζ) ./ metrics.Je
+        metrics.dηdy .= (metrics.dxdξ.*metrics.dzdζ .- metrics.dxdζ.*metrics.dzdξ) ./ metrics.Je
+        metrics.dηdz .= (metrics.dxdζ.*metrics.dydξ .- metrics.dxdξ.*metrics.dydζ) ./ metrics.Je
+        metrics.dζdx .= (metrics.dydξ.*metrics.dzdη .- metrics.dydη.*metrics.dzdξ) ./ metrics.Je
+        metrics.dζdy .= (metrics.dxdη.*metrics.dzdξ .- metrics.dxdξ.*metrics.dzdη) ./ metrics.Je
+        metrics.dζdz .= (metrics.dxdξ.*metrics.dydη .- metrics.dxdη.*metrics.dydξ) ./ metrics.Je
+        nbdy_faces = size(mesh.poin_in_bdy_face,1)
+        poin_in_bdy_face = KernelAbstractions.allocate(backend, TInt, Int64(nbdy_faces), N+1,N+1)
+        KernelAbstractions.copyto!(backend, poin_in_bdy_face,mesh.poin_in_bdy_face)
+        k = build_3D_gpu_bdy_metrics!(backend)
+        k(metrics.Jef, metrics.nx, metrics.ny, metrics.nz, x, y, z, poin_in_bdy_face, N; ndrange = (nbdy_faces*(N+1),N+1), workgroupsize = (N+1,N+1))
+    end
+end
+
+# The original CPU path of build_metric_terms!(::NSD_3D) (JEXPRESSO_METRIC_FAST=0, and the reference
+# of JEXPRESSO_METRIC_CHECK=1), unchanged.
+function _metric_terms_3d_cpu_ref!(metrics, mesh, ψ, dψ, N, Q)
         
         # Precompute frequently used values
         N1 = N + 1
@@ -606,37 +660,160 @@ function build_metric_terms!(metrics, mesh::St_mesh, basis::St_Lagrange, N, Q, �
                 end
             end
         end
-    else
-        # GPU backend remains unchanged but could be optimized similarly
-        x = KernelAbstractions.allocate(backend, TFloat, Int64(mesh.npoin))
-        y = KernelAbstractions.allocate(backend, TFloat, Int64(mesh.npoin))
-        z = KernelAbstractions.allocate(backend, TFloat, Int64(mesh.npoin))
-        connijk = KernelAbstractions.allocate(backend, TInt, Int64(mesh.nelem),N+1,N+1,N+1)
-        KernelAbstractions.copyto!(backend, x, mesh.x)
-        KernelAbstractions.copyto!(backend, y, mesh.y)
-        KernelAbstractions.copyto!(backend, z, mesh.z)
-        KernelAbstractions.copyto!(backend, connijk, mesh.connijk)
-        k = build_3D_gpu_metrics!(backend,(N+1,N+1,N+1))
-        k(metrics.dxdξ,metrics.dxdη,metrics.dxdζ,metrics.dydξ,metrics.dydη,metrics.dydζ,metrics.dzdξ,metrics.dzdη,metrics.dzdζ, ψ, dψ, x, y, z, connijk, Q;
-          ndrange = (mesh.nelem*(N+1),mesh.ngl,mesh.ngl), workgroupsize = (N+1,N+1,N+1))
-        metrics.Je .= metrics.dxdξ.*(metrics.dydη.*metrics.dzdζ .- metrics.dydξ.*metrics.dzdη)
-        metrics.Je .+= metrics.dydξ.*(metrics.dxdζ.*metrics.dzdη .- metrics.dxdη.*metrics.dzdζ)
-        metrics.Je .+= metrics.dzdξ.*(metrics.dxdη.*metrics.dydζ .- metrics.dxdζ.*metrics.dydη)
-        metrics.dξdx .= (metrics.dydη.*metrics.dzdζ .- metrics.dydξ.*metrics.dzdη) ./ metrics.Je
-        metrics.dξdy .= (metrics.dxdζ.*metrics.dzdη .- metrics.dxdη.*metrics.dzdζ) ./ metrics.Je  # FIXED: was dzdη (typo)
-        metrics.dξdz .= (metrics.dxdη.*metrics.dydζ .- metrics.dxdζ.*metrics.dydη) ./ metrics.Je
-        metrics.dηdx .= (metrics.dydζ.*metrics.dzdξ .- metrics.dydξ.*metrics.dzdζ) ./ metrics.Je
-        metrics.dηdy .= (metrics.dxdξ.*metrics.dzdζ .- metrics.dxdζ.*metrics.dzdξ) ./ metrics.Je
-        metrics.dηdz .= (metrics.dxdζ.*metrics.dydξ .- metrics.dxdξ.*metrics.dydζ) ./ metrics.Je
-        metrics.dζdx .= (metrics.dydξ.*metrics.dzdη .- metrics.dydη.*metrics.dzdξ) ./ metrics.Je
-        metrics.dζdy .= (metrics.dxdη.*metrics.dzdξ .- metrics.dxdξ.*metrics.dzdη) ./ metrics.Je
-        metrics.dζdz .= (metrics.dxdξ.*metrics.dydη .- metrics.dxdη.*metrics.dydξ) ./ metrics.Je
-        nbdy_faces = size(mesh.poin_in_bdy_face,1)
-        poin_in_bdy_face = KernelAbstractions.allocate(backend, TInt, Int64(nbdy_faces), N+1,N+1)
-        KernelAbstractions.copyto!(backend, poin_in_bdy_face,mesh.poin_in_bdy_face)
-        k = build_3D_gpu_bdy_metrics!(backend)
-        k(metrics.Jef, metrics.nx, metrics.ny, metrics.nz, x, y, z, poin_in_bdy_face, N; ndrange = (nbdy_faces*(N+1),N+1), workgroupsize = (N+1,N+1))
+end
+
+const METRIC_FAST  = Ref(get(ENV, "JEXPRESSO_METRIC_FAST", "1") == "1")
+const METRIC_CHECK = Ref(get(ENV, "JEXPRESSO_METRIC_CHECK", "0") == "1")
+
+# volume metrics of all elements. With Q == N and psi the identity on the nodes (Inexact, LGL
+# collocation) the triple sum of the reference collapses to 1D derivatives, O(N^4) per element instead
+# of O(N^6), with the reference's terms added in the reference's order.
+function _metric_vol_3d!(dxdξ, dxdη, dxdζ, dydξ, dydη, dydζ, dzdξ, dzdη, dzdζ, Je,
+                         dξdx, dξdy, dξdz, dηdx, dηdy, dηdz, dζdx, dζdy, dζdz,
+                         x, y, z, connijk, ψ::Matrix{Float64}, dψ::Matrix{Float64}, N1::Int, Q1::Int, nelem::Int)
+    colloc = N1 == Q1 && all(ψ[i, l] == (i == l ? 1.0 : 0.0) for i = 1:N1, l = 1:Q1)
+    X = zeros(N1, N1, N1); Y = zeros(N1, N1, N1); Z = zeros(N1, N1, N1)
+    @inbounds for iel = 1:nelem
+        for k = 1:N1, j = 1:N1, i = 1:N1
+            ip = connijk[iel, i, j, k]
+            X[i, j, k] = x[ip]; Y[i, j, k] = y[ip]; Z[i, j, k] = z[ip]
+        end
+        if colloc
+            for n = 1:Q1, m = 1:Q1, l = 1:Q1
+                a1 = dxdξ[iel, l, m, n]; a2 = dydξ[iel, l, m, n]; a3 = dzdξ[iel, l, m, n]
+                b1 = dxdη[iel, l, m, n]; b2 = dydη[iel, l, m, n]; b3 = dzdη[iel, l, m, n]
+                c1 = dxdζ[iel, l, m, n]; c2 = dydζ[iel, l, m, n]; c3 = dzdζ[iel, l, m, n]
+                for i = 1:N1
+                    d = dψ[i, l]
+                    a1 = fma(d, X[i, m, n], a1); a2 = fma(d, Y[i, m, n], a2); a3 = fma(d, Z[i, m, n], a3)
+                end
+                for j = 1:N1
+                    d = dψ[j, m]
+                    b1 = fma(d, X[l, j, n], b1); b2 = fma(d, Y[l, j, n], b2); b3 = fma(d, Z[l, j, n], b3)
+                end
+                for k = 1:N1
+                    d = dψ[k, n]
+                    c1 = fma(d, X[l, m, k], c1); c2 = fma(d, Y[l, m, k], c2); c3 = fma(d, Z[l, m, k], c3)
+                end
+                dxdξ[iel, l, m, n] = a1; dydξ[iel, l, m, n] = a2; dzdξ[iel, l, m, n] = a3
+                dxdη[iel, l, m, n] = b1; dydη[iel, l, m, n] = b2; dzdη[iel, l, m, n] = b3
+                dxdζ[iel, l, m, n] = c1; dydζ[iel, l, m, n] = c2; dzdζ[iel, l, m, n] = c3
+            end
+        else
+            for k = 1:N1, j = 1:N1, i = 1:N1
+                xi = X[i, j, k]; yi = Y[i, j, k]; zi = Z[i, j, k]
+                for n = 1:Q1, m = 1:Q1, l = 1:Q1
+                    a = dψ[i, l] * ψ[j, m] * ψ[k, n]
+                    b = ψ[i, l] * dψ[j, m] * ψ[k, n]
+                    c = ψ[i, l] * ψ[j, m] * dψ[k, n]
+                    dxdξ[iel, l, m, n] = fma(a, xi, dxdξ[iel, l, m, n]); dxdη[iel, l, m, n] = fma(b, xi, dxdη[iel, l, m, n])
+                    dxdζ[iel, l, m, n] = fma(c, xi, dxdζ[iel, l, m, n])
+                    dydξ[iel, l, m, n] = fma(a, yi, dydξ[iel, l, m, n]); dydη[iel, l, m, n] = fma(b, yi, dydη[iel, l, m, n])
+                    dydζ[iel, l, m, n] = fma(c, yi, dydζ[iel, l, m, n])
+                    dzdξ[iel, l, m, n] = fma(a, zi, dzdξ[iel, l, m, n]); dzdη[iel, l, m, n] = fma(b, zi, dzdη[iel, l, m, n])
+                    dzdζ[iel, l, m, n] = fma(c, zi, dzdζ[iel, l, m, n])
+                end
+            end
+        end
+        for n = 1:Q1, m = 1:Q1, l = 1:Q1
+            xξ = dxdξ[iel, l, m, n]; yη = dydη[iel, l, m, n]; zζ = dzdζ[iel, l, m, n]
+            yξ = dydξ[iel, l, m, n]; zη = dzdη[iel, l, m, n]; xζ = dxdζ[iel, l, m, n]
+            xη = dxdη[iel, l, m, n]; yζ = dydζ[iel, l, m, n]; zξ = dzdξ[iel, l, m, n]
+            c1 = yη * zζ - yζ * zη
+            c2 = xζ * zη - xη * zζ
+            c3 = xη * yζ - xζ * yη
+            c4 = yζ * zξ - yξ * zζ
+            c5 = xξ * zζ - xζ * zξ
+            c6 = xζ * yξ - xξ * yζ
+            c7 = yξ * zη - yη * zξ
+            c8 = xη * zξ - xξ * zη
+            c9 = xξ * yη - xη * yξ
+            J = xξ * c1 + yξ * c2 + zξ * c3
+            Je[iel, l, m, n] = J
+            Ji = 1.0 / J
+            dξdx[iel, l, m, n] = c1 * Ji; dξdy[iel, l, m, n] = c2 * Ji; dξdz[iel, l, m, n] = c3 * Ji
+            dηdx[iel, l, m, n] = c4 * Ji; dηdy[iel, l, m, n] = c5 * Ji; dηdz[iel, l, m, n] = c6 * Ji
+            dζdx[iel, l, m, n] = c7 * Ji; dζdy[iel, l, m, n] = c8 * Ji; dζdz[iel, l, m, n] = c9 * Ji
+        end
     end
+    return nothing
+end
+
+# boundary-face metrics and outward normals, as the reference's face loop
+function _metric_faces_3d!(dxdξ_f, dxdη_f, dydξ_f, dydη_f, dzdξ_f, dzdη_f, Jef,
+                           dξdx_f, dξdy_f, dξdz_f, dηdx_f, dηdy_f, dηdz_f, nx, ny, nz,
+                           x, y, z, connijk, poin_in_bdy_face, bdy_face_in_elem,
+                           ψ::Matrix{Float64}, dψ::Matrix{Float64}, N1::Int, ngl::Int, nfaces::Int)
+    X = zeros(ngl, ngl); Y = zeros(ngl, ngl); Z = zeros(ngl, ngl)
+    @inbounds for iface = 1:nfaces
+        for j = 1:ngl, i = 1:ngl
+            ip = poin_in_bdy_face[iface, i, j]
+            X[i, j] = x[ip]; Y[i, j] = y[ip]; Z[i, j] = z[ip]
+        end
+        for j = 1:ngl, i = 1:ngl
+            x1 = X[i, j]; y1 = Y[i, j]; z1 = Z[i, j]
+            for l = 1:ngl, k = 1:ngl
+                a = dψ[i, k] * ψ[j, l]
+                b = ψ[i, k] * dψ[j, l]
+                dxdξ_f[iface, k, l] = fma(a, x1, dxdξ_f[iface, k, l]); dxdη_f[iface, k, l] = fma(b, x1, dxdη_f[iface, k, l])
+                dydξ_f[iface, k, l] = fma(a, y1, dydξ_f[iface, k, l]); dydη_f[iface, k, l] = fma(b, y1, dydη_f[iface, k, l])
+                dzdξ_f[iface, k, l] = fma(a, z1, dzdξ_f[iface, k, l]); dzdη_f[iface, k, l] = fma(b, z1, dzdη_f[iface, k, l])
+            end
+        end
+        e = bdy_face_in_elem[iface]
+        ip3 = connijk[e, 2, 2, 2]
+        for j = 1:ngl, i = 1:ngl
+            x1 = X[i, j]; y1 = Y[i, j]; z1 = Z[i, j]
+            i_nb = (i < N1) ? i + 1 : i - 1
+            j_nb = (j < N1) ? j + 1 : j - 1
+            ip = poin_in_bdy_face[iface, i, j]
+            ip1 = poin_in_bdy_face[iface, i_nb, j]
+            ip2 = poin_in_bdy_face[iface, i, j_nb]
+            dx1 = x1 - x[ip1]; dy1 = y1 - y[ip1]; dz1 = z1 - z[ip1]
+            dx2 = x1 - x[ip2]; dy2 = y1 - y[ip2]; dz2 = z1 - z[ip2]
+            nxc = dy1 * dz2 - dz1 * dy2
+            nyc = dz1 * dx2 - dx1 * dz2
+            nzc = dx1 * dy2 - dy1 * dx2
+            ninv = 1.0 / sqrt(nxc * nxc + nyc * nyc + nzc * nzc)
+            xξ = dxdξ_f[iface, i, j]; yη = dydη_f[iface, i, j]; yξ = dydξ_f[iface, i, j]
+            xη = dxdη_f[iface, i, j]; zξ = dzdξ_f[iface, i, j]; zη = dzdη_f[iface, i, j]
+            J = sqrt((yη * zξ - yξ * zη)^2 + (xξ * zη - xη * zξ)^2 + (xη * yξ - xξ * yη)^2)
+            Jef[iface, i, j] = J
+            Ji = 1.0 / J
+            dξdx_f[iface, i, j] = (yη * zξ - yξ * zη) * Ji
+            dξdy_f[iface, i, j] = (xξ * zη - xη * zξ) * Ji
+            dξdz_f[iface, i, j] = (xη * yξ - xξ * yη) * Ji
+            dηdx_f[iface, i, j] = (yξ * zη - yη * zξ) * Ji
+            dηdy_f[iface, i, j] = (xη * zξ - xξ * zη) * Ji
+            dηdz_f[iface, i, j] = (xξ * yη - xη * yξ) * Ji
+            nx[iface, i, j] = nxc * ninv; ny[iface, i, j] = nyc * ninv; nz[iface, i, j] = nzc * ninv
+            if nx[iface, i, j] * (x[ip3] - x[ip]) + ny[iface, i, j] * (y[ip3] - y[ip]) + nz[iface, i, j] * (z[ip3] - z[ip]) > 0
+                nx[iface, i, j] = -nx[iface, i, j]; ny[iface, i, j] = -ny[iface, i, j]; nz[iface, i, j] = -nz[iface, i, j]
+            end
+        end
+    end
+    return nothing
+end
+
+# JEXPRESSO_METRIC_CHECK=1: the reference on a fresh copy of the metrics, max |new - ref| / max |ref|
+function _metric_check_3d(metrics, mesh, basis, N, Q)
+    names = (:dxdξ, :dydη, :dzdζ, :Je, :dξdx, :dζdz, :Jef, :nz, :dξdz_f)
+    ref = deepcopy(metrics)
+    for f in fieldnames(typeof(ref))
+        v = getfield(ref, f)
+        v isa AbstractArray{<:AbstractFloat} && f != :vⁱ && fill!(v, 0.0)
+    end
+    t = @elapsed _metric_terms_3d_cpu_ref!(ref, mesh, @view(basis.ψ[:, :]), @view(basis.dψ[:, :]), N, Q)
+    comm = get_mpi_comm()
+    out = String[]
+    for f in names
+        a = getfield(metrics, f); b = getfield(ref, f)
+        d = MPI.Allreduce(maximum(abs, a .- b; init = 0.0), MPI.MAX, comm)
+        m = MPI.Allreduce(maximum(abs, b; init = 0.0), MPI.MAX, comm)
+        push!(out, @sprintf("%s %.1e", f, d / max(m, 1e-300)))
+    end
+    MPI.Comm_rank(comm) == 0 && println(" # [metric check] new vs reference (reference took $(round(t, digits = 2)) s on rank 0): ", join(out, ", "))
+    return nothing
 end
 
 @kernel function build_2D_gpu_metrics!(dxdξ, dxdη, dydξ, dydη, ψ, dψ, x, y, connijk, Q)

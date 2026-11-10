@@ -651,6 +651,44 @@ function imex3d_rates(params, u, spec, umax_deck::Float64; vdiff_implicit::Bool 
 end
 
 """
+    ark_refresh_fluxes!(params, imex, u)
+
+`:RSF`: keep the PRESSURE coefficients (beta, gammarho, gq) at the reference state and
+take the FLUX coefficients -- what the linearised mass flux carries into E and rho*qt,
+thetabar = hl and qtbar = qt -- from the current state; thetap = thetabar + gammarho/beta
+and the advective-row gradients follow.
+
+Why: in saturated air the EOS partials move far from an unsaturated reference (beta
+halves, gq grows 4-5x, gammarho changes sign) while c^2 barely does. The explicit
+remainder J - A then holds both a scalar -> momentum part (d beta, d gq) and a momentum
+-> scalar part (d hl, d qt), and the two close into an EXPLICIT wave with
+c_E^2 ~ d beta d hl + d gq d qt: 43 m/s in a qn = 2.7 g/kg updraft whose qt is 40% above
+the reference, CFL 3.0 at dt 2 on 36 m (ARS343: 2.83) -- the t = 3032 level-2 blow-up.
+With the fluxes from the state the momentum -> scalar part vanishes, E^2 = 0, and no
+explicit wave is left (local Fourier analysis: stable at dt 2 at every node). Pointwise
+and EOS-free, unlike :PS, whose finite-difference partials are noisy across the
+saturation kink.
+"""
+function ark_refresh_fluxes!(params, imex::IMEX3DCache, u)
+    op = imex.op; npoin = Int(params.mesh.npoin)
+    lqt = 6 in op.vars && length(op.qtbar) == npoin
+    lqp = 7 in op.vars && length(op.qpbar) == npoin
+    @inbounds for ip = 1:npoin
+        ρ = u[ip]
+        (ρ > 0 && isfinite(ρ)) || continue
+        hl = u[4 * npoin + ip] / ρ
+        isfinite(hl) || continue
+        op.thetabar[ip] = hl
+        op.thetap[ip]   = hl + op.gammarho[ip] / op.beta[ip]
+        lqt && (op.qtbar[ip] = max(u[5 * npoin + ip], 0.0) / ρ)
+        lqp && (op.qpbar[ip] = max(u[6 * npoin + ip], 0.0) / ρ)
+    end
+    op.theta_advective && hevi_fill_gradthetabar!(op, params)
+    isdefined(@__MODULE__, :FIMP_COEF_GEN) && (FIMP_COEF_GEN[] += 1)   # f_imp device cache
+    return nothing
+end
+
+"""
     ark_relinearize!(params, imex, u)
 
 The `:PS` linearisation for the 3D IMEX: refresh `β` and `θ̄` from the current
@@ -665,24 +703,14 @@ slower and nobody changed anything".
 function ark_relinearize!(params, imex::IMEX3DCache, u)
 
     npoin = Int(params.mesh.npoin)
-    PhysConst = PhysicalConst{Float64}()
-    γ = PhysConst.γ
 
     op = imex.op
-    ρoff  = 0 * npoin
-    ρθoff = 4 * npoin
-    @inbounds for ip = 1:npoin
-        ρ  = u[ρoff + ip]
-        ρθ = u[ρθoff + ip]
-        if ρ > 0 && ρθ > 0
-            p = perfectGasLaw_ρθtoP(PhysConst, ρ, ρθ / ρ)
-            op.beta[ip]     = γ * p / ρθ
-            op.thetabar[ip] = ρθ / ρ
-        end
-        # A non-positive ρ or ρθ means the state is already broken; keeping the
-        # previous coefficients there beats writing a NaN into the operator and
-        # losing the error message.
-    end
+    # θ or energy coefficients from the current state (hevi_fill_coeffs!). A
+    # broken node keeps its previous coefficients; that beats writing a NaN
+    # into the operator and losing the error message.
+    hevi_fill_coeffs!(op.beta, op.gammarho, op.thetabar, op.thetap, u, npoin, op.eos;
+                      gq = 6 in op.vars ? op.gq : nothing, qtbar = 6 in op.vars ? op.qtbar : nothing,
+                      gp = 7 in op.vars ? op.gp : nothing, qpbar = 7 in op.vars ? op.qpbar : nothing)
 
     # The eddy viscosity moves far more than beta and thetabar do -- from its
     # molecular floor to tens of m^2/s as the boundary layer spins up -- so on
@@ -705,6 +733,8 @@ function ark_relinearize!(params, imex::IMEX3DCache, u)
         spc = imex.schur.pc
         copyto!(spc.opv.beta,     op.beta)
         copyto!(spc.opv.thetabar, op.thetabar)
+        copyto!(spc.opv.gammarho, op.gammarho)
+        copyto!(spc.opv.thetap,   op.thetap)
         spc.opv.theta_advective && hevi_fill_gradthetabar!(spc.opv, params)
         refactorize_schur!(spc, params, spc.lam[])
     end
@@ -712,6 +742,14 @@ function ark_relinearize!(params, imex::IMEX3DCache, u)
     if imex.pc isa IMEX3DPrecond
         copyto!(imex.pc.opv.beta,     op.beta)
         copyto!(imex.pc.opv.thetabar, op.thetabar)
+        copyto!(imex.pc.opv.gammarho, op.gammarho)
+        copyto!(imex.pc.opv.thetap,   op.thetap)
+        if 6 in imex.pc.opv.vars
+            copyto!(imex.pc.opv.gq, op.gq); copyto!(imex.pc.opv.qtbar, op.qtbar)
+        end
+        if 7 in imex.pc.opv.vars
+            copyto!(imex.pc.opv.gp, op.gp); copyto!(imex.pc.opv.qpbar, op.qpbar)
+        end
         imex.pc.opv.vd === nothing ||
             vdiff_refresh!(imex.pc.opv.vd, params, imex.pc.opv.vars, u)
         refactorize!(imex.pc.fac, params, imex.pc.opv, imex.pc.cc, imex.pc.topo,
@@ -945,7 +983,14 @@ function build_imex3d(params, inputs)
         error("IMEX3D does not support the Laguerre semi-infinite elements: u carries ",
               "points beyond mesh.npoin, which the column topology does not cover.")
 
+    # :ladapt is also switched on by :lpreadapt (refine once at setup, then keep the
+    # mesh). That static non-conforming case is let through under
+    # :imex_allow_static_amr (experimental); :lamr, which re-adapts mid-run, is not.
+    # :imex_allow_amr: dynamic AMR as well -- amr_strategy! calls params_setup after
+    # every adaptation, which rebuilds this whole cache on the new mesh.
     get(inputs, :ladapt, false) == true &&
+        !(get(inputs, :imex_allow_static_amr, false) == true && get(inputs, :lamr, false) != true) &&
+        get(inputs, :imex_allow_amr, false) != true &&
         error("IMEX3D does not support :ladapt. Adaptive mesh refinement changes the ",
               "column structure mid-run, and the preconditioner's column matrices, its ",
               "gather/scatter plan and the level catalogue would all be stale after the ",
@@ -957,15 +1002,16 @@ function build_imex3d(params, inputs)
     # Deriving γΔt from inputs[:Δt] instead would be off in the last bits and
     # the first stage solve would refactorise the preconditioner for nothing.
     ad_lvl_max = MPI.Allreduce(maximum(mesh.ad_lvl; init = 0), MPI.MAX, comm)
-    Δt  = Float64(Float32(inputs[:Δt] / (2.0^ad_lvl_max)))
+    Δt  = Float64(Float32(inputs[:Δt] / amr_dt_divisor(inputs, ad_lvl_max)))
     gdt = tab.γ * Δt
 
     lin_mode = Symbol(get(inputs, :imex_linearization, :RS))
-    lin_mode in (:RS, :PS) ||
-        error("IMEX3D: :imex_linearization must be :RS (reference state, the default) ",
-              "or :PS (previous solution); got $lin_mode.")
+    lin_mode in (:RS, :PS, :RSF) ||
+        error("IMEX3D: :imex_linearization must be :RS (reference state, the default), ",
+              ":PS (previous solution) or :RSF (reference pressure coefficients, fluxes ",
+              "from the solution); got $lin_mode.")
     update_freq = Int(get(inputs, :imex_update_freq, 5))
-    lin_mode === :PS && update_freq < 1 &&
+    lin_mode in (:PS, :RSF) && update_freq < 1 &&
         error("IMEX3D: :imex_update_freq must be >= 1 when :imex_linearization => :PS; ",
               "got $update_freq.")
 
@@ -997,9 +1043,14 @@ function build_imex3d(params, inputs)
     end
     _say(msg) = rank == 0 && (print(msg); flush(stdout))
 
+    _amrt!("    imex3d: preamble (checks, dt, trace init)")
     _say(" # IMEX3D setup:")
+    HEVI_RELAXED_TOPOLOGY[] = (get(inputs, :imex_allow_static_amr, false) == true ||
+                              get(inputs, :imex_allow_amr, false) == true) &&
+                             get(inputs, :ladapt, false) == true
     topo = build_column_topology(mesh, comm)
     _say(@sprintf(" topology %.1fs", _lap()))
+    _amrt!("    imex3d: column topology")
     hevi_trace("build_imex3d: topology done (", topo.ncol, " local columns, ",
                topo.nlev, " levels)")
 
@@ -1018,10 +1069,17 @@ function build_imex3d(params, inputs)
     # the Theta row this call asks for -- the reduction needs the advective
     # form and the five-field solve does not.
     lschur = imex_resolve_schur_vdiff!(inputs, lschur, lvdiff, rank)
+    # :imex_implicit_qt -- rho*qt joins the acoustics (see HEVIOperator.gq)
+    limpqt = get(inputs, :imex_implicit_qt, false) == true
+    # :imex_implicit_qp -- rho*qp too (see HEVIOperator.gp); implies rho*qt
+    limpqp = get(inputs, :imex_implicit_qp, false) == true
+    limpqp && (limpqt = true; inputs[:imex_implicit_qt] = true)
     op = build_hevi_fast_operator(params, topo; lwall_flux = lwall,
                                   wallx = wallx, wally = wally, vdiff = lvdiff,
-                                  theta_advective = lschur)
+                                  theta_advective = lschur || get(ENV, "JEXPRESSO_IMEX_THETA_ADV", "0") == "1",
+                                  implicit_qt = limpqt, implicit_qp = limpqp)
     _say(@sprintf(" | 3D operator %.1fs", _lap()))
+    _amrt!("    imex3d: 3D operator")
 
     #-------------------------------------------------------------------------
     # The preconditioner: HEVI's vertical operator over all five equations.
@@ -1034,8 +1092,8 @@ function build_imex3d(params, inputs)
     # without a second code path.
     #-------------------------------------------------------------------------
     pcmode = Symbol(get(inputs, :imex_precond, :column))
-    pcmode in (:column, :none, :custom) ||
-        error("IMEX3D: :imex_precond must be :column (the default), :none, or ",
+    pcmode in (:column, :none, :custom, :algebraic) ||
+        error("IMEX3D: :imex_precond must be :column (the default), :none, :algebraic, or ",
               ":custom; got $pcmode. `:custom` takes the preconditioner from ",
               ":imex_precond_build => f, a callable f(ctx) -> pc -- see ",
               "src/kernel/solvers/hevi/precond_api.jl.")
@@ -1063,6 +1121,8 @@ function build_imex3d(params, inputs)
     # those two rows unpreconditioned, and the iteration count would go with
     # the viscous CFL of the horizontal momenta.
     build5 && (pvars = vdiff_vars(params, inputs, pvars))
+    build5 && get(inputs, :imex_implicit_qt, false) == true && !(6 in pvars) && (pvars = vcat(pvars, 6))
+    build5 && get(inputs, :imex_implicit_qp, false) == true && !(7 in pvars) && (pvars = vcat(pvars, 7))
     if build5
         opv = build_hevi_operator(params, topo, pvars; lwall_flux = lwall,
                                   full = false, vdiff = lvdiff)
@@ -1110,6 +1170,13 @@ function build_imex3d(params, inputs)
     # build_imex3d_schur, because there is no five-field solve left to
     # precondition. Everything the builder gets is in `ctx`; everything it has
     # to answer is in precond_api.jl.
+    # :algebraic -- the vertical operator as one sparse LU, no column topology
+    # (vprecond_algebraic.jl); the five-field path's preconditioner on AMR meshes.
+    if pcmode === :algebraic && !lschur
+        pc = build_alg_vert_precond(params, inputs, op, topo, comm, gdt;
+                                    lwall_flux = lwall, lvdiff = lvdiff)
+        _say(@sprintf(" | algebraic precond %.1fs", _lap()))
+    end
     if pcmode === :custom && !lschur
         pc = build_custom_precond(
                  imex_precond_context(params = params, inputs = inputs, op = op,
@@ -1125,11 +1192,20 @@ function build_imex3d(params, inputs)
     #-------------------------------------------------------------------------
     npoin   = Int(mesh.npoin)
     inner   = build_distributed_inner(op.dss_cache, npoin, comm)
+    _amrt!("    imex3d: distributed inner product")
     restart = Int(get(inputs, :imex_restart, 20))
     maxiter = Int(get(inputs, :imex_maxiter, 200))
     rtol    = Float64(get(inputs, :imex_rtol, 1.0e-8))
     atol    = Float64(get(inputs, :imex_atol, 1.0e-30))
-    ws = GMRESWorkspace(npoin, op.nimp, inner;
+    # On the Schur path nothing solves with the five-field workspace unless the
+    # self-check runs (imex_verify_solve); it is (m+4)*npoin*nimp doubles, ~0.4 GB
+    # per rank at m = 40 on the 60x60 L2 mesh, and allocating it after every AMR
+    # step cost a full GC sweep. Keep a minimal one (its `inner` and settings are
+    # still read) unless the check needs the real thing.
+    ws = (lschur && !verify) ?
+         GMRESWorkspace(npoin, op.nimp, inner; m = 1, maxiter = max(maxiter, 1),
+                        rtol = rtol, atol = atol) :
+         GMRESWorkspace(npoin, op.nimp, inner;
                         m = restart, maxiter = maxiter, rtol = rtol, atol = atol)
 
     schur = nothing
@@ -1139,6 +1215,7 @@ function build_imex3d(params, inputs)
                                    lwall_flux = lwall)
         _say(@sprintf(" | Schur setup %.1fs", _lap()))
     end
+    _amrt!("    imex3d: precond / inner product / Schur setup")
 
     warm = get(inputs, :imex_warm_start, true) == true
     imex = IMEX3DCache(topo, op, pc, schur, ws,
@@ -1313,6 +1390,7 @@ function build_imex3d(params, inputs)
         u0[(ieq - 1) * npoin + ip] = params.qp.qn[ip, ieq]
     end
     umax_deck = Float64(get(inputs, :imex_umax, 0.0))
+    _amrt!("    imex3d: cache, self-checks")
     R = imex3d_rates(params, u0, spec, umax_deck;
                      vdiff_implicit = opv !== nothing && opv.vd !== nothing)
     mach = Float64(get(inputs, :imex_mach, R.mach))
@@ -1321,15 +1399,20 @@ function build_imex3d(params, inputs)
     # would collapse it onto the zI axis and report a limit that is not one.
     mach = clamp(mach, 1.0e-3, 1.0)
 
+    _amrt!("    imex3d: imex3d_rates")
     wamp = ark_wedge_amplification(tab, Δt * R.rate_exp, Δt * R.rate_imp, mach)
+    _amrt!("    imex3d: wedge amplification")
     wdt  = ark_wedge_dt_max(tab, R.rate_exp, R.rate_imp, mach)
+    _amrt!("    imex3d: wedge dt max")
     # The rectangle figure too, for contrast: it is what HEVI is judged on and
     # what would (wrongly) rule ARS343 out here.
     jamp = ark_joint_amplification(tab, Δt * R.rate_exp, Δt * R.rate_imp; n = 161)
 
+    _amrt!("    imex3d: joint amplification (161x161)")
     hcfl = imex_horizontal_cfl(gdt, R.limits)
-
-    imex3d_report(params, topo, op, pc, ws, tab, Δt, gdt,
+    _amrt!("    imex3d: horizontal CFL")
+    # the report describes the solve that actually runs: the scalar one on the Schur path
+    imex3d_report(params, topo, op, pc, schur === nothing ? ws : schur.ws, tab, Δt, gdt,
                   (vfast, sres, siter, ssv, wb, spec, sinf, sconc),
                   (R, mach, wamp, jamp, wdt),
                   (wallsrc, nwall_g), (time_ns() - t0) / 1e9;
@@ -1342,6 +1425,35 @@ function build_imex3d(params, inputs)
         error(length(failures) == 1 ? failures[1] :
               string(length(failures), " IMEX3D self-checks failed.\n\n",
                      join(failures, "\n\n")))
+
+    get(ENV, "JEXPRESSO_PROBE_XYZ", "") != "" && imex_probe_point(params)
+    get(ENV, "JEXPRESSO_EDGE_HANG", "0") == "1" && imex_edge_hanging_check(params)
+    get(ENV, "JEXPRESSO_FACET_CHECK", "0") == "1" && imex_facet_geometry_check(params)
+    if get(ENV, "JEXPRESSO_WALL_CHECK", "0") == "1"
+        zc = @view params.mesh.coords[3, :]; comm_ = params.mesh.parts.comm
+        zl = MPI.Allreduce(minimum(zc), MPI.MIN, comm_); zh = MPI.Allreduce(maximum(zc), MPI.MAX, comm_)
+        nin = 0; nfl = 0; zs = Float64[]
+        for ip = 1:length(op.wall)
+            op.wall[ip] || continue
+            if abs(zc[ip] - zl) > 1.0 && abs(zc[ip] - zh) > 1.0
+                nin += 1; length(zs) < 5 && push!(zs, zc[ip])
+            else
+                nfl += 1
+            end
+        end
+        @printf(" [wallcheck] rank %d: %d wall points on floor/lid, %d INTERIOR wall points %s; mesh.zmin %.1f zmax %.1f (global %.1f %.1f)\n",
+                MPI.Comm_rank(comm_), nfl, nin, string(zs), Float64(params.mesh.zmin), Float64(params.mesh.zmax), zl, zh)
+        flush(stdout)
+    end
+    # JEXPRESSO_IMEX_JACCHECK_SKIP=n: check the (n+1)-th build instead (n AMR rebuilds later)
+    IMEX_JACCHECK_BUILDS[] += 1
+    if get(ENV, "JEXPRESSO_IMEX_JACCHECK", "0") == "1" &&
+       IMEX_JACCHECK_BUILDS[] > parse(Int, get(ENV, "JEXPRESSO_IMEX_JACCHECK_SKIP", "0"))
+        imex_jacobian_check(params, op)
+        MPI.Barrier(comm)
+        MPI.Comm_rank(comm) == 0 && println(" [jaccheck] done -- exiting")
+        flush(stdout); exit(0)
+    end
 
     # THE COST GUARD. Distinct from the stability guard below: nothing here is
     # unstable, it is merely unaffordable, and unaffordable in a way that has no
@@ -1385,6 +1497,7 @@ function build_imex3d(params, inputs)
               "HEVI ranking. Set :imex_stability_guard => :warn to run anyway.")
     end
 
+    _amrt!("    imex3d: report, filter fold, rest")
     return imex
 end
 
@@ -1508,6 +1621,8 @@ function imex3d_report(params, topo, op, pc, ws, tab, Δt, gdt, checks, stab, wa
     @printf(" │  linearisation: %s\n",
             lin === :PS ?
               "PS -- coefficients refreshed from the solution every $(ufreq) steps" :
+            lin === :RSF ?
+              "RSF -- pressure coefficients at qe, flux coefficients (hl, qt) from the solution every $(ufreq) steps" :
               "RS -- coefficients frozen at the reference state qe")
     if op.vd !== nothing
         # What the operator carries is worth naming, because the deck key is a
@@ -1679,6 +1794,384 @@ function imex3d_report(params, topo, op, pc, ws, tab, Δt, gdt, checks, stab, wa
 
     @printf(" │  setup took %.2f s\n", secs)
     println(" └", "─"^66)
+    flush(stdout)
+    return nothing
+end
+
+"""
+    imex_jacobian_check(params, op)
+
+Diagnostic (JEXPRESSO_IMEX_JACCHECK=1): compare the implicit operator `A` with the
+linearisation of the full `rhs!`, `J v = [rhs(u0 + v) - rhs(u0 - v)] / 2`, on a few
+probe fields, at u0 = qe and at qe with the momenta zeroed (no advection by the
+background wind). `f_exp = rhs - A` carries `J - A`, so a probe on which the two
+disagree by O(1) is a mode the explicit half sees at acoustic rate.
+
+Probes (all × s(z), s = sin(pi (z - 2 km)/(z_top - 2 km)) above 2 km, 0 below):
+  smooth_w   rho*w  ~ sin(2 pi x / Lx)
+  bumpP2_w   rho*w  ~ P2(xi_x) in every element (continuous: 1 on faces)
+  bumpP2_u   rho*u  ~ P2(xi_x)
+  bumpP2_E   E      ~ P2(xi_x)
+  bumpP2_rho rho    ~ P2(xi_x)
+Printed per row over 3 km < z < z_top - 3 km: |A v|, |J v - A v| / |A v|, and
+sigma = <v_r0, (J - A) v>_r0 / <v_r0, v_r0> on the probed row r0 (1/s).
+The in-rhs filter is switched off for the evaluations.
+"""
+const IMEX_JACCHECK_BUILDS = Ref(0)
+
+# JEXPRESSO_FACET_CHECK=1: does every nc facet pair a child face with the parent face
+# it actually lies on? For each facet: the largest distance of the child face points
+# from the plane of the parent face points, and whether they fall inside its box.
+# Ghost-parent facets: only parent points that exist on this rank can be checked.
+function imex_facet_geometry_check(params)
+    m = params.mesh; ngl = Int(m.ngl); ng2 = ngl^2; C = m.coords; comm = m.parts.comm
+    rank = MPI.Comm_rank(comm)
+    gid2ip = Dict{Int, Int}(Int(m.ip2gip[ip]) => ip for ip = 1:Int(m.npoin))
+    function report(kind, f, cips, pips)
+        P = hcat([C[:, p] for p in pips]...); Q = hcat([C[:, c] for c in cips]...)
+        lo = minimum(P; dims = 2); hi = maximum(P; dims = 2); span = hi .- lo
+        d = argmin(vec(span))                       # the face normal direction
+        off = maximum(abs.(Q[d, :] .- 0.5 * (lo[d] + hi[d])))
+        out = maximum(max.(lo .- Q, Q .- hi, 0.0))
+        (off > 1.0 || out > 1.0) || return 0
+        @printf(" [facetcheck] rank %d %s facet %d: child face off the parent plane by %.1f m, outside its box by %.1f m; parent %s..%s child z %.1f..%.1f\n",
+                rank, kind, f, off, out, string(round.(vec(lo))), string(round.(vec(hi))), minimum(Q[3, :]), maximum(Q[3, :]))
+        return 1
+    end
+    nbad = 0
+    for f = 1:length(m.non_conforming_facets)
+        nbad += report("local", f, m.IPc_list[:, f], m.IPp_list[:, f])
+    end
+    npg = 0; nbadpg = 0
+    if hasproperty(m, :non_conforming_facets_parents_ghost)
+        for f = 1:length(m.non_conforming_facets_parents_ghost)
+            pips = [get(gid2ip, Int(m.pgip_ghost[(f - 1) * ng2 + j]), 0) for j = 1:ng2]
+            have = filter(!iszero, pips); npg += 1
+            length(have) >= 2 || continue
+            # with only a few parent points known the plane test still applies along the normal
+            cips = m.IPc_list_pg[:, f]
+            Q = hcat([C[:, c] for c in cips]...); P = hcat([C[:, p] for p in have]...)
+            spanQ = maximum(Q; dims = 2) .- minimum(Q; dims = 2); d = argmin(vec(spanQ))
+            off = maximum(abs.(P[d, :] .- Q[d, 1]))
+            if off > 1.0
+                nbadpg += 1
+                nbadpg <= 6 && @printf(" [facetcheck] rank %d ghost-parent facet %d: known parent points off the child plane (dir %d) by %.1f m; child plane at %.1f\n",
+                                       rank, f, d, off, Q[d, 1])
+            end
+        end
+    end
+    tot = MPI.Allreduce([nbad, nbadpg, length(m.non_conforming_facets), npg], MPI.SUM, comm)
+    rank == 0 && println(" [facetcheck] bad local facets ", tot[1], " of ", tot[3], ", bad ghost-parent facets ", tot[2], " of ", tot[4])
+    flush(stdout)
+    return nothing
+end
+
+# JEXPRESSO_EDGE_HANG=1: points that sit on an EDGE of a coarser element without being
+# one of its nodes, and that no nc facet lists as hanging -- an element that touches a
+# finer one only along an edge (2:1 across an edge, not a face) leaves them free
+function imex_edge_hanging_check(params)
+    m = params.mesh; ngl = Int(m.ngl); npoin = Int(m.npoin); comm = m.parts.comm
+    C = m.coords; rank = MPI.Comm_rank(comm)
+    key(x, y, z) = (round(Int, x * 100), round(Int, y * 100), round(Int, z * 100))
+    pt = Dict{NTuple{3, Int}, Int}()
+    for ip = 1:npoin; pt[key(C[1, ip], C[2, ip], C[3, ip])] = ip; end
+    hang = falses(npoin)
+    for f = 1:length(m.non_conforming_facets), i = 1:ngl^2
+        c = m.IPc_list[i, f]; c != 0 && c != m.IPp_list[i, f] && (hang[c] = true)
+    end
+    if hasproperty(m, :non_conforming_facets_parents_ghost)
+        for f = 1:length(m.non_conforming_facets_parents_ghost), i = 1:ngl^2
+            c = m.IPc_list_pg[i, f]
+            c != 0 && Int(m.ip2gip[c]) != Int(m.pgip_ghost[(f - 1) * ngl^2 + i]) && (hang[c] = true)
+        end
+    end
+    ξ = _algvp_lgl_nodes(ngl)
+    sub = sort(unique(vcat([(x - 1) / 2 for x in ξ], [(x + 1) / 2 for x in ξ])))   # child nodes on [-1, 1]
+    sub = [x for x in sub if all(abs(x - y) > 1e-10 for y in ξ)]                  # not parent nodes
+    corners = ((1, 1, 1), (ngl, 1, 1), (1, ngl, 1), (ngl, ngl, 1), (1, 1, ngl), (ngl, 1, ngl), (1, ngl, ngl), (ngl, ngl, ngl))
+    edges = [(a, b) for a = 1:8, b = 1:8 if a < b && count(corners[a] .!= corners[b]) == 1]
+    nfree = 0; shown = 0
+    for e = 1:Int(m.nelem)
+        eset = Set(m.connijk[e, i, j, k] for k = 1:ngl, j = 1:ngl, i = 1:ngl)
+        for (a, b) in edges
+            pa = m.connijk[e, corners[a]...]; pb = m.connijk[e, corners[b]...]
+            for x in sub
+                t = (x + 1) / 2
+                q = key((1 - t) * C[1, pa] + t * C[1, pb], (1 - t) * C[2, pa] + t * C[2, pb], (1 - t) * C[3, pa] + t * C[3, pb])
+                ip = get(pt, q, 0)
+                (ip == 0 || ip in eset || hang[ip]) && continue
+                nfree += 1
+                if shown < 12
+                    shown += 1
+                    @printf(" [edgehang] rank %d elem %d lvl %d: point ip %d at x %.0f y %.0f z %.0f lies on its edge, not hanging in any facet\n",
+                            rank, e, Int(m.ad_lvl[e]), ip, C[1, ip], C[2, ip], C[3, ip])
+                end
+            end
+        end
+    end
+    nfree = MPI.Allreduce(nfree, MPI.SUM, comm)
+    rank == 0 && println(" [edgehang] unconstrained edge points (counted per coarse edge): ", nfree)
+    flush(stdout)
+    return nothing
+end
+
+# JEXPRESSO_PROBE_XYZ="x,y,z": at every IMEX build, what the mesh looks like at that
+# point -- the elements around it (level, box), every local point there (ip, gid), and
+# every nc facet that lists one of them (child or parent side, hanging or not)
+function imex_probe_point(params)
+    xyz = parse.(Float64, split(ENV["JEXPRESSO_PROBE_XYZ"], ","))
+    m = params.mesh; ngl = Int(m.ngl); npoin = Int(m.npoin); rank = MPI.Comm_rank(m.parts.comm)
+    C = m.coords; tol = 1.0
+    near(ip) = abs(C[1, ip] - xyz[1]) < tol && abs(C[2, ip] - xyz[2]) < tol && abs(C[3, ip] - xyz[3]) < tol
+    ips = [ip for ip = 1:npoin if near(ip)]
+    isempty(ips) && return nothing
+    out = IOBuffer()
+    println(out, " [probe] rank $rank point $(xyz): ips ", join(["$ip(gid $(Int(m.ip2gip[ip])))" for ip in ips], ", "))
+    for e = 1:Int(m.nelem)
+        lo = fill(Inf, 3); hi = fill(-Inf, 3)
+        for k = 1:ngl, j = 1:ngl, i = 1:ngl
+            ip = m.connijk[e, i, j, k]
+            for d = 1:3; lo[d] = min(lo[d], C[d, ip]); hi[d] = max(hi[d], C[d, ip]); end
+        end
+        all(lo[d] - tol <= xyz[d] <= hi[d] + tol for d = 1:3) || continue
+        has = [ip for ip in ips if any(m.connijk[e, i, j, k] == ip for k = 1:ngl, j = 1:ngl, i = 1:ngl)]
+        @printf(out, "   elem %5d lvl %d  x %.0f..%.0f y %.0f..%.0f z %.0f..%.0f  holds %s\n",
+                e, Int(m.ad_lvl[e]), lo[1], hi[1], lo[2], hi[2], lo[3], hi[3], string(has))
+    end
+    for (f, ncf) in enumerate(m.non_conforming_facets), i = 1:ngl^2
+        c = m.IPc_list[i, f]; p = m.IPp_list[i, f]
+        (c in ips || p in ips) || continue
+        println(out, "   facet $f (child $(ncf[1]) parent $(ncf[2]) lfid $(ncf[3])) slot $i: child ip $c parent ip $p", c == p ? "" : "  HANGING")
+    end
+    if hasproperty(m, :non_conforming_facets_parents_ghost)
+        for (f, ncf) in enumerate(m.non_conforming_facets_parents_ghost), i = 1:ngl^2
+            m.IPc_list_pg[i, f] in ips && println(out, "   ghost-parent facet $f (child $(ncf[1]) lfid $(ncf[2])) slot $i: child ip $(m.IPc_list_pg[i, f])")
+        end
+    end
+    print(String(take!(out))); flush(stdout)
+    return nothing
+end
+
+function imex_jacobian_check(params, op::HEVIOperator)
+    npoin = Int(params.mesh.npoin); neqs = Int(params.neqs)
+    nelem = Int(params.mesh.nelem); ngl = Int(params.mesh.ngl)
+    qe = params.qp.qe; comm = params.mesh.parts.comm; rank = MPI.Comm_rank(comm)
+    X = @view params.mesh.coords[1, :]; Z = @view params.mesh.coords[3, :]
+    _ar(v, o) = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(v, o, comm) : v
+    xmin = _ar(minimum(X), MPI.MIN); xmax = _ar(maximum(X), MPI.MAX)
+    ztop = _ar(maximum(Z), MPI.MAX)
+    Lx = xmax - xmin
+    # P2 along x inside each element, from the element's own x extent
+    p2 = zeros(Float64, npoin)
+    conn = params.mesh.connijk
+    @inbounds for e = 1:nelem
+        x0 = Inf; x1 = -Inf
+        for k = 1:ngl, j = 1:ngl, i = 1:ngl
+            ip = conn[e,i,j,k]; x0 = min(x0, X[ip]); x1 = max(x1, X[ip])
+        end
+        xc = 0.5 * (x0 + x1); hx = 0.5 * (x1 - x0)
+        for k = 1:ngl, j = 1:ngl, i = 1:ngl
+            ip = conn[e,i,j,k]; ξ = (X[ip] - xc) / hx
+            p2[ip] = 0.5 * (3ξ^2 - 1)
+        end
+    end
+    s = [Z[ip] > 2000.0 ? sinpi((Z[ip] - 2000.0) / (ztop - 2000.0)) : 0.0 for ip = 1:npoin]
+    win = [(Z[ip] > 3000.0 && Z[ip] < ztop - 3000.0) for ip = 1:npoin]
+    ρs = _ar(maximum(abs, @view qe[:, 1]), MPI.MAX)
+    Es = _ar(maximum(abs, @view qe[:, 5]), MPI.MAX)
+    cs = 300.0
+    ε = 1.0e-6
+    probes = [("smooth_w",   4, [ε*ρs*cs*sinpi(2(X[ip]-xmin)/Lx)*s[ip] for ip = 1:npoin]),
+              ("bumpP2_w",   4, [ε*ρs*cs*p2[ip]*s[ip] for ip = 1:npoin]),
+              ("bumpP2_u",   2, [ε*ρs*cs*p2[ip]*s[ip] for ip = 1:npoin]),
+              ("bumpP2_E",   5, [ε*Es*p2[ip]*s[ip] for ip = 1:npoin]),
+              ("bumpP2_rho", 1, [ε*ρs*p2[ip]*s[ip] for ip = 1:npoin]),
+              # the same bumps modulated by the gravest x harmonic of the domain (Bloch K = 2pi/Lx)
+              ("P2K1_w",     4, [ε*ρs*cs*p2[ip]*cospi(2(X[ip]-xmin)/Lx)*s[ip] for ip = 1:npoin]),
+              ("P2K1_u",     2, [ε*ρs*cs*p2[ip]*cospi(2(X[ip]-xmin)/Lx)*s[ip] for ip = 1:npoin]),
+              ("P2K1_E",     5, [ε*Es*p2[ip]*cospi(2(X[ip]-xmin)/Lx)*s[ip] for ip = 1:npoin]),
+              ("P2K1_rho",   1, [ε*ρs*p2[ip]*cospi(2(X[ip]-xmin)/Lx)*s[ip] for ip = 1:npoin]),
+              ("P2K3_E",     5, [ε*Es*p2[ip]*cospi(6(X[ip]-xmin)/Lx)*s[ip] for ip = 1:npoin])]
+    # JEXPRESSO_IMEX_JACFLOOR=1: probes that live at the floor (exp(-z/1500)), window z < 3 km
+    if get(ENV, "JEXPRESSO_IMEX_JACFLOOR", "0") == "1"
+        sf = [exp(-Z[ip] / 1500.0) for ip = 1:npoin]
+        win .= [Z[ip] < 3000.0 for ip = 1:npoin]
+        probes = [("floor_E",   5, [ε*Es*sinpi(2(X[ip]-xmin)/Lx)*sf[ip] for ip = 1:npoin]),
+                  ("floor_rho", 1, [ε*ρs*sinpi(2(X[ip]-xmin)/Lx)*sf[ip] for ip = 1:npoin]),
+                  ("floor_u",   2, [ε*ρs*cs*sinpi(2(X[ip]-xmin)/Lx)*sf[ip] for ip = 1:npoin]),
+                  ("floor_w",   4, [ε*ρs*cs*sinpi(2(X[ip]-xmin)/Lx)*sf[ip]*min(1.0, Z[ip]/500.0) for ip = 1:npoin]),
+                  ("floorP2_E", 5, [ε*Es*p2[ip]*sf[ip] for ip = 1:npoin]),
+                  ("floorP2_u", 2, [ε*ρs*cs*p2[ip]*sf[ip] for ip = 1:npoin])]
+    end
+    ljacloc = get(ENV, "JEXPRESSO_IMEX_JACLOC", "0") == "1"
+    ljacloc && get(ENV, "JEXPRESSO_IMEX_JACFLOOR", "0") != "1" && (probes = [probes[1], ("smooth_E", 5, [ε*Es*sinpi(2(X[ip]-xmin)/Lx)*s[ip] for ip = 1:npoin]),
+                          ("smooth_E0", 5, [ε*Es*s[ip] for ip = 1:npoin]), ("smooth_w0", 4, [ε*ρs*cs*s[ip] for ip = 1:npoin])])
+    # JEXPRESSO_IMEX_JACLOC=1: where does J v - A v live? 0 away from nc facets,
+    # 1 in an element of an nc facet, 2 parent-face point, 3 hanging point
+    cls = zeros(Int8, npoin)
+    if ljacloc && hasproperty(params.mesh, :non_conforming_facets)
+        m = params.mesh
+        for ncf in m.non_conforming_facets, e in (ncf[1], ncf[2]), k = 1:ngl, j = 1:ngl, i = 1:ngl
+            ip = conn[e,i,j,k]; cls[ip] = max(cls[ip], Int8(1))
+        end
+        for idx = 1:length(m.non_conforming_facets), i = 1:ngl^2
+            c = m.IPc_list[i, idx]; p = m.IPp_list[i, idx]
+            cls[p] = max(cls[p], Int8(2)); c != p && (cls[c] = Int8(3))
+        end
+    end
+    names = ("rho", "rho_u", "rho_v", "rho_w", "E", "rho_qt")
+    nrow  = 6 in op.vars ? 6 : 5
+    if 6 in op.vars
+        Qs = _ar(maximum(abs, @view qe[:, 6]), MPI.MAX)
+        push!(probes, ("smooth_qt", 6, [ε*Qs*sinpi(2(X[ip]-xmin)/Lx)*s[ip] for ip = 1:npoin]))
+        push!(probes, ("bumpP2_qt", 6, [ε*Qs*p2[ip]*s[ip] for ip = 1:npoin]))
+    end
+    saved = FILTER_IN_RHS[]; FILTER_IN_RHS[] = false
+    # JACLOC: how far is rhs!'s projection (conformity4ncf_q!, mass-weighted) from the
+    # identity on smooth fields, and from A's (scatter = interpolation at hanging points)?
+    if ljacloc && get(params.inputs, :ladapt, false) == true
+        m = params.mesh
+        Q = zeros(Float64, npoin, neqs)
+        Q[:, 1] .= @view qe[:, 1]; Q[:, 5] .= @view qe[:, 5]
+        Q[:, 2] .= [sinpi(2(X[ip]-xmin)/Lx)*s[ip] for ip = 1:npoin]
+        Q[:, 3] .= [sinpi(2(X[ip]-xmin)/Lx) for ip = 1:npoin]
+        Q[:, 4] .= [X[ip] for ip = 1:npoin]
+        TQ = copy(Q)
+        conformity4ncf_q!(TQ, params.rhs_el_tmp, @view(params.utmp[:,1:neqs]), params.vaux,
+                          params.g_dss_cache, m.SD, params.QT, m.connijk, m, params.Minv,
+                          params.metrics.Je, params.ω, params.AD, params.q_el, params.q_el_pro,
+                          params.cache_ghost_p, params.q_ghost_p, params.cache_ghost_c, params.q_ghost_c,
+                          params.interp; neqs = neqs)
+        SQ = copy(Q)
+        for q = 1:neqs
+            DSS_nc_scatter_rhs!(@view(SQ[:, q]), params.SD, params.QT, m.non_conforming_facets,
+                                m.non_conforming_facets_children_ghost, params.cache_ghost_c,
+                                params.q_el, params.q_el_pro, params.q_ghost_c,
+                                m.IPc_list, m.IPp_list, m.IPp_list_cg, m.gip2ip, m.cgip_local, ngl-1, params.interp)
+        end
+        for (q, lab) in ((1, "rho_e"), (5, "E_e"), (2, "sin*s"), (3, "sin(x)"), (4, "x"))
+            sc = maximum(abs, @view Q[:, q])
+            for (R, rl) in ((TQ, "T"), (SQ, "S"))
+                d = abs.(@view(R[:, q]) .- @view(Q[:, q])); ip = argmax(d)
+                cm = zeros(4); for i = 1:npoin; cm[cls[i]+1] = max(cm[cls[i]+1], d[i]); end
+                println(@sprintf("   [projchk] %-6s %s: max|Pq-q|/max|q| %.2e at x %8.1f y %8.1f z %8.1f cls %d | per cls %s",
+                                 lab, rl, d[ip]/sc, X[ip], m.coords[2, ip], Z[ip], cls[ip],
+                                 join([@sprintf("%.1e", cm[c]/sc) for c = 1:4], " ")))
+            end
+        end
+        flush(stdout)
+    end
+    # nested non-conformity diagnostic (JEXPRESSO_IMEX_NCDIAG=1)
+    if get(ENV, "JEXPRESSO_IMEX_NCDIAG", "0") == "1" && hasproperty(params.mesh, :non_conforming_facets)
+        m = params.mesh; ngl_ = Int(m.ngl)
+        hang = Dict{Int, Int}()            # hanging point -> first facet index that hangs it
+        for (idx, ncf) in enumerate(m.non_conforming_facets)
+            for i = 1:ngl_^2
+                c = m.IPc_list[i, idx]; c != m.IPp_list[i, idx] && !haskey(hang, c) && (hang[c] = idx)
+            end
+        end
+        nnest = 0; nbad = 0; lv = Int[]
+        for (idx, ncf) in enumerate(m.non_conforming_facets)
+            push!(lv, Int(m.ad_lvl[ncf[2]]))
+            for j = 1:ngl_^2
+                p = m.IPp_list[j, idx]
+                if haskey(hang, p)
+                    nnest += 1
+                    hang[p] > idx && (nbad += 1)   # scatter: the parent is set by a LATER facet
+                end
+            end
+        end
+        cnt = Dict{Int,Int}(); for l in lv; cnt[l] = get(cnt, l, 0) + 1; end
+        sorted = issorted(lv)
+        println(" [ncdiag] rank ", rank, ": ", length(m.non_conforming_facets), " nc facets, parent levels ", cnt,
+                ", sorted coarse->fine: ", sorted, ", parent points that are themselves hanging: ", nnest,
+                " (set by a later facet: ", nbad, ")")
+        flush(stdout)
+    end
+    # JEXPRESSO_IMEX_DUMPAV=1: per-rank dump keyed by global point id, to compare an
+    # assembly across partitions: gip x y z M Minv and A v for a smooth probe
+    if get(ENV, "JEXPRESSO_IMEX_DUMPAV", "0") == "1"
+        v1 = probes[1][3]; vE = [ε*Es*sinpi(2(X[ip]-xmin)/Lx)*s[ip] for ip = 1:npoin]
+        u0 = zeros(Float64, npoin * neqs)
+        @inbounds for ieq = 1:neqs, ip = 1:npoin
+            u0[(ieq - 1) * npoin + ip] = qe[ip, ieq]
+        end
+        up = copy(u0); @inbounds for ip = 1:npoin; up[3*npoin + ip] += v1[ip]; up[4*npoin + ip] += vE[ip]; end
+        a0 = zeros(Float64, npoin * neqs); a1 = similar(a0)
+        hevi_fast_rhs!(a0, u0, params, op); hevi_fast_rhs!(a1, up, params, op)
+        Y = @view params.mesh.coords[2, :]
+        fn = joinpath(params.inputs[:output_dir], "avdump_rank$(rank).txt")
+        open(fn, "w") do io
+            for ip = 1:npoin
+                println(io, Int(params.mesh.ip2gip[ip]), " ", X[ip], " ", Y[ip], " ", Z[ip], " ",
+                        params.M[ip], " ", params.Minv[ip], " ",
+                        a1[ip] - a0[ip], " ", a1[3*npoin+ip] - a0[3*npoin+ip], " ", a1[4*npoin+ip] - a0[4*npoin+ip], " ",
+                        Int(params.mesh.gip2owner[ip]))
+            end
+        end
+        rank == 0 && println(" [jaccheck] dumped A v per rank to ", fn)
+    end
+    for (state, zero_mom) in (("qe", false), ("qe, momenta = 0", true))
+        u0 = zeros(Float64, npoin * neqs)
+        @inbounds for ieq = 1:neqs, ip = 1:npoin
+            u0[(ieq - 1) * npoin + ip] = (zero_mom && 2 <= ieq <= 4) ? 0.0 : qe[ip, ieq]
+        end
+        rank == 0 && println("\n [jaccheck] u0 = ", state)
+        for (pname, r0, vr) in probes
+            up = copy(u0); um = copy(u0)
+            off0 = (r0 - 1) * npoin
+            @inbounds for ip = 1:npoin
+                up[off0 + ip] += vr[ip]; um[off0 + ip] -= vr[ip]
+            end
+            fp = zeros(Float64, npoin * neqs); fm = similar(fp)
+            rhs!(fp, copy(up), params, 0.0); rhs!(fm, copy(um), params, 0.0)
+            # A v: the operator is linear in u - qe
+            ap = zeros(Float64, npoin * neqs); am = similar(ap)
+            hevi_fast_rhs!(ap, up, params, op); hevi_fast_rhs!(am, um, params, op)
+            if ljacloc && !zero_mom
+                for r in (get(ENV, "JEXPRESSO_IMEX_JACFLOOR", "0") == "1" ? (1, 2, 4, 5) : (r0 == 4 ? (1, 5) : (4, 2)))
+                    off = (r - 1) * npoin
+                    sAc = zeros(4); sDc = zeros(4); ncl = zeros(Int, 4); errs = Tuple{Float64,Int}[]
+                    @inbounds for ip = 1:npoin
+                        win[ip] || continue
+                        a = 0.5 * (ap[off+ip] - am[off+ip]); jv = 0.5 * (fp[off+ip] - fm[off+ip])
+                        c = cls[ip] + 1; sAc[c] += a^2; sDc[c] += (jv - a)^2; ncl[c] += 1
+                        push!(errs, (abs(jv - a), ip))
+                    end
+                    println(@sprintf("   [jacloc] %-9s row %-5s", pname, names[r]),
+                            join([@sprintf(" | cls%d n %6d |Av| %.2e |J-A| %.2e", c-1, ncl[c], sqrt(sAc[c]), sqrt(sDc[c])) for c = 1:4]))
+                    sort!(errs; rev = true)
+                    for (e_, ip) in errs[1:min(6, end)]
+                        a = 0.5 * (ap[off+ip] - am[off+ip]); jv = 0.5 * (fp[off+ip] - fm[off+ip])
+                        println(@sprintf("      ip %6d x %8.1f y %8.1f z %8.1f cls %d  Av %+.3e Jv %+.3e", ip, X[ip],
+                                         params.mesh.coords[2, ip], Z[ip], cls[ip], a, jv))
+                    end
+                end
+            end
+            line = @sprintf("   %-11s", pname)
+            for r = 1:nrow
+                off = (r - 1) * npoin
+                sA = 0.0; sD = 0.0
+                @inbounds for ip = 1:npoin
+                    win[ip] || continue
+                    a = 0.5 * (ap[off+ip] - am[off+ip]); jv = 0.5 * (fp[off+ip] - fm[off+ip])
+                    sA += a^2; sD += (jv - a)^2
+                end
+                sA = _ar(sA, MPI.SUM); sD = _ar(sD, MPI.SUM)
+                line *= @sprintf(" | %s |Av| %.2e |Jv-Av|/|Av| %.3f", names[r], sqrt(sA), sA > 0 ? sqrt(sD / sA) : NaN)
+            end
+            num = 0.0; numA = 0.0; den = 0.0
+            @inbounds for ip = 1:npoin
+                win[ip] || continue
+                a = 0.5 * (ap[off0+ip] - am[off0+ip]); jv = 0.5 * (fp[off0+ip] - fm[off0+ip])
+                num += vr[ip] * (jv - a); numA += vr[ip] * a; den += vr[ip]^2
+            end
+            num = _ar(num, MPI.SUM); numA = _ar(numA, MPI.SUM); den = _ar(den, MPI.SUM)
+            line *= @sprintf(" || sigma(J-A) %+.3e  sigma(A) %+.3e 1/s", num / den, numA / den)
+            rank == 0 && println(line)
+        end
+    end
+    FILTER_IN_RHS[] = saved
     flush(stdout)
     return nothing
 end

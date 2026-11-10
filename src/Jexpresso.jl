@@ -135,6 +135,12 @@ TInt   = Int64
 # Everything downstream keys off TFloat, including the device-layer annotations
 # genericised for this switch (schur_gpu/schur_dev/rhs_device/schur_gpu_ncx/schur_kernel).
 const TFloat = get(ENV, "JEXPRESSO_PREC", "64") == "32" ? Float32 : Float64
+# JEXPRESSO_PREC_SOLVE=32 (mixed precision): the state, the explicit RHS and the physics stay
+# in TFloat, while the implicit Schur solve (matvec, Krylov vectors, element kernels) runs in
+# TSolve.  The solve is ~46% of a step and is pure linear algebra, i.e. the one place where the
+# 64x FP32:FP64 rate of a GA102 card is usable; the tolerance-sensitive numerics (saturation
+# adjustment, positivity repair) stay in TFloat.
+const TSolve = get(ENV, "JEXPRESSO_PREC_SOLVE", "64") == "32" ? Float32 : TFloat
 cpu    = true
 
 using DocStringExtensions
@@ -635,7 +641,7 @@ function run_case(eqs::AbstractString, eqs_case::AbstractString;
     # the orchestration top-to-bottom in this module's scope. The
     # function/case-file redefinitions it performs are silent (only
     # module redefinitions print the WARNING).
-    Base.include(@__MODULE__, joinpath(@__DIR__, "run.jl"))
+    Base.invokelatest(Base.include, @__MODULE__, joinpath(@__DIR__, "run.jl"))
     return nothing
 end
 

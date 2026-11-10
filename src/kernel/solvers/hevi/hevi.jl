@@ -116,24 +116,13 @@ function hevi_relinearize!(params, hevi::HEVICache, u)
 
     op    = hevi.op
     npoin = Int(params.mesh.npoin)
-    PhysConst = PhysicalConst{Float64}()
-    γ = PhysConst.γ
 
-    ρoff  = 0 * npoin
-    ρθoff = 4 * npoin
-
-    @inbounds for ip = 1:npoin
-        ρ  = u[ρoff + ip]
-        ρθ = u[ρθoff + ip]
-        if ρ > 0 && ρθ > 0
-            p = perfectGasLaw_ρθtoP(PhysConst, ρ, ρθ / ρ)
-            op.beta[ip]     = γ * p / ρθ
-            op.thetabar[ip] = ρθ / ρ
-        end
-        # A non-positive rho or rho*theta means the state is already broken;
-        # keeping the previous coefficients there is strictly better than
-        # writing a NaN into the operator and losing the error message.
-    end
+    # θ: beta = γp/ρθ, thetabar = θ. Energy: the EOS-derived set, see
+    # hevi_fill_coeffs!. A non-positive ρ / ρθ / E (or a non-acoustic energy
+    # linearisation) means the state is already broken there; keeping the
+    # previous coefficients is strictly better than writing a NaN into the
+    # operator and losing the error message.
+    hevi_fill_coeffs!(op.beta, op.gammarho, op.thetabar, op.thetap, u, npoin, op.eos)
 
     # The eddy viscosity moves far more than beta and thetabar do -- from its
     # molecular floor to tens of m^2/s as the boundary layer spins up -- so on
@@ -614,7 +603,7 @@ function hevi_column_spectrum(AB, kl, ku, n, gdt, params, topo::ColumnTopology,
         (ipa == 0 || ipb == 0) && continue
         dz = abs(z[ipb] - z[ipa])
         dz > 0 && (dzmin = min(dzmin, dz))
-        cmax = max(cmax, sqrt(max(op.beta[ipa] * op.thetabar[ipa], 0.0)))
+        cmax = max(cmax, sqrt(max(op.beta[ipa] * op.thetap[ipa], 0.0)))   # c^2 = beta*thetap
     end
 
     comm = params.mesh.parts.comm

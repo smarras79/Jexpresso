@@ -345,6 +345,77 @@ function CM_MOST!(τ_f, wθ, wqv, ρ, u_ref, v_ref, w_ref, theta_ref, theta_s, z
     return
 end
 
+#=============================================================================
+ SAM's CCM ocean surface flux (SRC/oceflx.f90, CCMOceanFlux: Large & Pond via CCM3.5),
+ SAM's default OCEAN surface (ocean_flux_option = 0), hence the GATE_IDEAL case of
+ Khairoutdinov et al. (2009). :most_sfc_scheme => :ccm selects it for the moist MOST faces
+ (BCs.jl, and rhs_device.jl _jk_most! on the device) in place of the z0 = 2e-4 MOST solve.
+ Neutral 10 m coefficients
+     C_dn = 0.0027/U10n + 0.000142 + 0.0000764 U10n,
+     sqrt(C_hn) = 0.0327 (unstable) / 0.018 (stable),   sqrt(C_en) = 0.0346,
+ shifted to z_bot and z/L by two fixed-point passes, |U| floored at 1 m/s, the surface
+ humidity 0.981 qsatw(SST, p_bot) with SAM's Flatau esatw. As in SAM, th_bot is the static
+ energy s/cp = T + g z/cp at the first level (SAM's t; no condensate there), so
+ delt = th_bot - SST. Returns (u*, t*, q*, vmag): stress rho u*^2 along -U/vmag,
+ w'th' = -u* t*, w'q' = -u* q*. Scalar and allocation-free: the device kernel calls it too.
+=============================================================================#
+const MOST_SFC_CCM = Ref(false)     # :most_sfc_scheme => :ccm (params_setup.jl)
+
+@inline function esatw_flatau(T)    # [mb], SAM sat.f90
+    dt = max(-80.0, T - 273.16)
+    return 6.11239921 + dt*(0.443987641 + dt*(0.142986287e-1 + dt*(0.264847430e-3 +
+           dt*(0.302950461e-5 + dt*(0.206739458e-7 + dt*(0.640689451e-10 +
+           dt*(-0.952447341e-13 + dt*(-0.976195544e-15))))))))
+end
+
+@inline qsatw_flatau(T, pmb) = (e = esatw_flatau(T); 0.622 * e / max(e, pmb - e))
+
+@inline _ccm_cdn(U)    = 0.0027 / U + 0.000142 + 0.0000764 * U
+@inline _ccm_psimhu(x) = log((1 + x*(2 + x)) * (1 + x*x) / 8) - 2 * atan(x) + 1.571
+@inline _ccm_psixhu(x) = 2 * log((1 + x*x) / 2)
+
+@inline function ccm_ocean_flux(U, thbot, qbot, zbot, ts, ssq)
+    xkar = 0.4; zref = 10.0; umin = 1.0; grav = 9.81
+    vmag   = max(umin, U)
+    thvbot = thbot * (1 + 0.606 * qbot)
+    delt   = thbot - ts
+    delq   = qbot - ssq
+    alz    = log(zbot / zref)
+    stable = delt >= 0 ? 1.0 : 0.0          # Fortran 0.5 + sign(0.5, delt)
+    rdn = sqrt(_ccm_cdn(vmag)); rhn = (1 - stable) * 0.0327 + stable * 0.018; ren = 0.0346
+    ustar = rdn * vmag; tstar = rhn * delt; qstar = ren * delq
+    for _ = 1:2
+        hol = xkar * grav * zbot * (tstar / thvbot + qstar / (1 / 0.606 + qbot)) / ustar^2
+        hol = copysign(min(abs(hol), 10.0), hol)
+        stable = hol >= 0 ? 1.0 : 0.0
+        xqq = sqrt(max(sqrt(abs(1 - 16 * hol)), 1.0))
+        psimh = -5 * hol * stable + (1 - stable) * _ccm_psimhu(xqq)
+        psixh = -5 * hol * stable + (1 - stable) * _ccm_psixhu(xqq)
+        rd   = rdn / (1 + rdn / xkar * (alz - psimh))
+        u10n = vmag * rd / rdn
+        rdn = sqrt(_ccm_cdn(u10n)); ren = 0.0346; rhn = (1 - stable) * 0.0327 + stable * 0.018
+        rd = rdn / (1 + rdn / xkar * (alz - psimh))
+        rh = rhn / (1 + rhn / xkar * (alz - psixh))
+        re = ren / (1 + ren / xkar * (alz - psixh))
+        ustar = rd * vmag; tstar = rh * delt; qstar = re * delq
+    end
+    return ustar, tstar, qstar, vmag
+end
+
+# host counterpart of the device branch: tau_f, w'theta', w'q' at one MOST face node
+function CM_CCM!(τ_f, wθ, wqv, ρ, u_ref, v_ref, w_ref, T_bot, p_bot, q_bot, z_bot, T_sfc, PhysConst)
+    U = sqrt(u_ref*u_ref + v_ref*v_ref + w_ref*w_ref)
+    pmb = p_bot / 100
+    ssq = 0.981 * qsatw_flatau(T_sfc, pmb)
+    thbot = T_bot + PhysConst.g * z_bot / PhysConst.cp
+    u_star, t_star, q_star, vmag = ccm_ocean_flux(U, thbot, q_bot, z_bot, T_sfc, ssq)
+    τm = ρ * u_star * u_star
+    τ_f[1] = -τm * (u_ref / vmag); τ_f[2] = -τm * (v_ref / vmag); τ_f[3] = -τm * (w_ref / vmag)
+    wθ[1]  = -u_star * t_star
+    wqv[1] = -u_star * q_star
+    return
+end
+
 
 """
     Universal stability functions φ_m and φ_h following Businger-Dyer (1971)

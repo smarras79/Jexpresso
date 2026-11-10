@@ -75,6 +75,15 @@ function compute_node_spacings(mesh, coords)
     hy = zeros(T, nelem, ngl, ngl, ngl)
     hz = zeros(T, nelem, ngl, ngl, ngl)
 
+    # mesh fields are untyped: the loop goes behind a function barrier so `conn`
+    # and `ip` are concrete (it was dynamically dispatched per node, ~1 s per call
+    # on 2200 elements -- and it runs after every AMR step)
+    _node_spacings!(hx, hy, hz, mesh.connijk, coords, ngl, nelem)
+    return NodeSpacings(hx, hy, hz)
+end
+
+function _node_spacings!(hx, hy, hz, conn, coords, ngl::Int, nelem::Int)
+    T = eltype(hx)
     @inline function _dist(ipa, ipb)
         dx = coords[1, ipa] - coords[1, ipb]
         dy = coords[2, ipa] - coords[2, ipb]
@@ -82,7 +91,6 @@ function compute_node_spacings(mesh, coords)
         return sqrt(dx*dx + dy*dy + dz*dz)
     end
 
-    conn = mesh.connijk
     @inbounds for iel = 1:nelem, k = 1:ngl, j = 1:ngl, i = 1:ngl
         ip = conn[iel, i, j, k]
 
@@ -104,8 +112,70 @@ function compute_node_spacings(mesh, coords)
         k < ngl && (d = min(d, _dist(ip, conn[iel, i, j, k+1])))
         hz[iel, i, j, k] = d
     end
+    return nothing
+end
 
-    return NodeSpacings(hx, hy, hz)
+function _cfl_scan(conn, uaux, shx, shy, shz, qe, lenergy::Bool, sgs_mu, sgs_N2,
+                   ν_const::Float64, μ_mol, mask_mom::Float64, mask_sca::Float64, Pr_t::Float64,
+                   γ, PhysConst, ngl::Int, nelem::Int)
+    BIG = 1.0e30
+    dt_ax = BIG; dt_ay = BIG; dt_az = BIG
+    dt_ux = BIG; dt_uy = BIG; dt_uz = BIG
+    dt_vx = BIG; dt_vy = BIG; dt_vz = BIG
+    hmin_x = BIG; hmin_y = BIG; hmin_z = BIG
+    cmax = 0.0; umax = 0.0; wmax = 0.0; numax = 0.0
+    N2max = 0.0
+
+    @inbounds for iel = 1:nelem, k = 1:ngl, j = 1:ngl, i = 1:ngl
+        ip = conn[iel, i, j, k]
+
+        ρ  = uaux[ip, 1]
+        ρ <= 0.0 && continue
+        uu = uaux[ip, 2] / ρ
+        vv = uaux[ip, 3] / ρ
+        ww = uaux[ip, 4] / ρ
+        if lenergy
+            p = uaux[ip, end]
+            p > 0.0 || (p = qe[ip, end])
+            c = sqrt(max(p / ρ, 0.0))
+        else
+            θ = uaux[ip, 5] / ρ
+            p = perfectGasLaw_ρθtoP(PhysConst, ρ, θ)
+            c = sqrt(max(γ * p / ρ, 0.0))
+        end
+
+        ν = ν_const
+        if sgs_mu !== nothing
+            μt = sgs_mu[ip]
+            ν  = max(ν, max((μ_mol + μt) * mask_mom, (μt / Pr_t) * mask_sca) / ρ)
+            if sgs_N2 !== nothing
+                N2max = max(N2max, sgs_N2[ip])
+            end
+        end
+
+        hx = shx[iel, i, j, k]
+        hy = shy[iel, i, j, k]
+        hz = shz[iel, i, j, k]
+
+        au = abs(uu); av = abs(vv); aw = abs(ww)
+        cmax  = max(cmax, c)
+        umax  = max(umax, max(au, av))
+        wmax  = max(wmax, aw)
+        numax = max(numax, ν)
+        hmin_x = min(hmin_x, hx); hmin_y = min(hmin_y, hy); hmin_z = min(hmin_z, hz)
+
+        dt_ax = min(dt_ax, hx / (au + c));  dt_ay = min(dt_ay, hy / (av + c))
+        dt_az = min(dt_az, hz / (aw + c))
+        au > 0 && (dt_ux = min(dt_ux, hx / au))
+        av > 0 && (dt_uy = min(dt_uy, hy / av))
+        aw > 0 && (dt_uz = min(dt_uz, hz / aw))
+        if ν > 0
+            dt_vx = min(dt_vx, hx*hx / (2ν)); dt_vy = min(dt_vy, hy*hy / (2ν))
+            dt_vz = min(dt_vz, hz*hz / (2ν))
+        end
+    end
+    return (dt_ax, dt_ay, dt_az, dt_ux, dt_uy, dt_uz, dt_vx, dt_vy, dt_vz,
+            hmin_x, hmin_y, hmin_z, cmax, umax, wmax, numax, N2max)
 end
 
 """
@@ -175,57 +245,23 @@ function cfl_limits(params, u)
     Pr_t     = have_sgs ? Float64(params.sgs.Pr_t) : PhysConst.Pr_t
     μ_mol    = PhysConst.μ_mol
 
+    # The energy set (GIGALES rho*hl) carries no theta: uaux[:, 5]/rho is hl in
+    # J/kg (~3e5), and feeding it to the theta equation of state overstates c
+    # by ~100x. That set has no pressure work, so its sound speed is the
+    # isothermal one, c^2 = R_d T_v = p/rho, with p the saturation-adjusted
+    # pressure rhs! leaves in uaux[:, end] (qe's when that was never filled).
+    lenergy = get(params.inputs, :energy_equation, "theta") == "energy"
+    qe      = lenergy ? params.qp.qe : nothing
+
     BIG = 1.0e30
-    dt_ax = BIG; dt_ay = BIG; dt_az = BIG
-    dt_ux = BIG; dt_uy = BIG; dt_uz = BIG
-    dt_vx = BIG; dt_vy = BIG; dt_vz = BIG
-    hmin_x = BIG; hmin_y = BIG; hmin_z = BIG
-    cmax = 0.0; umax = 0.0; wmax = 0.0; numax = 0.0
-    N2max = 0.0
-
-    conn = mesh.connijk
-    @inbounds for iel = 1:nelem, k = 1:ngl, j = 1:ngl, i = 1:ngl
-        ip = conn[iel, i, j, k]
-
-        ρ  = uaux[ip, 1]
-        ρ <= 0.0 && continue
-        uu = uaux[ip, 2] / ρ
-        vv = uaux[ip, 3] / ρ
-        ww = uaux[ip, 4] / ρ
-        θ  = uaux[ip, 5] / ρ
-        p  = perfectGasLaw_ρθtoP(PhysConst, ρ, θ)
-        c  = sqrt(max(γ * p / ρ, 0.0))
-
-        ν = ν_const
-        if have_sgs
-            μt = params.sgs.μ_turb[ip]
-            ν  = max(ν, max((μ_mol + μt) * mask_mom, (μt / Pr_t) * mask_sca) / ρ)
-            if hasproperty(params.sgs, :N2)
-                N2max = max(N2max, params.sgs.N2[ip])
-            end
-        end
-
-        hx = sp.hx[iel, i, j, k]
-        hy = sp.hy[iel, i, j, k]
-        hz = sp.hz[iel, i, j, k]
-
-        au = abs(uu); av = abs(vv); aw = abs(ww)
-        cmax  = max(cmax, c)
-        umax  = max(umax, max(au, av))
-        wmax  = max(wmax, aw)
-        numax = max(numax, ν)
-        hmin_x = min(hmin_x, hx); hmin_y = min(hmin_y, hy); hmin_z = min(hmin_z, hz)
-
-        dt_ax = min(dt_ax, hx / (au + c));  dt_ay = min(dt_ay, hy / (av + c))
-        dt_az = min(dt_az, hz / (aw + c))
-        au > 0 && (dt_ux = min(dt_ux, hx / au))
-        av > 0 && (dt_uy = min(dt_uy, hy / av))
-        aw > 0 && (dt_uz = min(dt_uz, hz / aw))
-        if ν > 0
-            dt_vx = min(dt_vx, hx*hx / (2ν)); dt_vy = min(dt_vy, hy*hy / (2ν))
-            dt_vz = min(dt_vz, hz*hz / (2ν))
-        end
-    end
+    sgs_mu = have_sgs ? params.sgs.μ_turb : nothing
+    sgs_N2 = (have_sgs && hasproperty(params.sgs, :N2)) ? params.sgs.N2 : nothing
+    # typed barrier: mesh.connijk is an untyped field, and the scan below was
+    # dynamically dispatched per node (~2.9 s per AMR rebuild on 2200 elements)
+    (dt_ax, dt_ay, dt_az, dt_ux, dt_uy, dt_uz, dt_vx, dt_vy, dt_vz,
+     hmin_x, hmin_y, hmin_z, cmax, umax, wmax, numax, N2max) =
+        _cfl_scan(mesh.connijk, uaux, sp.hx, sp.hy, sp.hz, qe, lenergy, sgs_mu, sgs_N2,
+                  ν_const, μ_mol, mask_mom, mask_sca, Pr_t, γ, PhysConst, ngl, nelem)
 
     comm = params.SD == NSD_1D() ? get_mpi_comm() : mesh.parts.comm
     _rmin(x) = MPI.Allreduce(x, MPI.MIN, comm)
