@@ -19,22 +19,23 @@ function interpolate!(qh, qj, ψ)
 end
 
 function build_gradient(SD::NSD_2D, QT::Inexact, qp, ψ, dψ, ω, mesh::St_mesh, metrics::St_metrics,gradq,nvars)
-    
-    for iel=1:mesh.nelem
-        for i=1:mesh.ngl
-            for j=1:mesh.ngl
-                ip = mesh.connijk[i,j,iel]
-                m = i + (j-1)*mesh.ngl
-                for var = 1:nvars
-                    dqdξ = 0
-                    dqdη = 0
-                    for k = 1:mesh.ngl
-                        dqdξ = dqdξ + dψ[k,i]*qp[ip,1]
-                        dqdη = dqdη + dψ[k,j]*qp[ip,1]
-                    end
-                    gradq[1,ip,var] = dqdξ*metrics.dξdx[i,j,iel] + dqdη*metrics.dηdx[i,j,iel]
-                    gradq[2,ip,var] = dqdξ*metrics.dξdy[i,j,iel] + dqdη*metrics.dηdy[i,j,iel]
+    for iel = 1:mesh.nelem
+        for j = 1:mesh.ngl, i = 1:mesh.ngl
+            ip = mesh.connijk[iel, i, j, 1]
+            for var = 1:nvars
+                dqdξ = zero(eltype(gradq))
+                dqdη = zero(eltype(gradq))
+                for k = 1:mesh.ngl
+                    ipξ = mesh.connijk[iel, k, j, 1]
+                    ipη = mesh.connijk[iel, i, k, 1]
+                    dqdξ += dψ[k, i] * qp[ipξ, var]
+                    dqdη += dψ[k, j] * qp[ipη, var]
                 end
+
+                gradq[1, ip, var] = dqdξ * metrics.dξdx[iel, i, j, 1] +
+                                    dqdη * metrics.dηdx[iel, i, j, 1]
+                gradq[2, ip, var] = dqdξ * metrics.dξdy[iel, i, j, 1] +
+                                    dqdη * metrics.dηdy[iel, i, j, 1]
             end
         end
     end
@@ -44,57 +45,58 @@ function build_gradient(SD::NSD_2D, QT::Inexact, qp, ψ, dψ, ω, mesh::St_mesh,
 end
 
 function build_gradient(SD::NSD_3D, QT::Inexact, qp, ψ, dψ, ω, mesh::St_mesh, metrics::St_metrics)
-    nvar =size(qp.qn,2)
-    gradq = zeros(3,mesh.npoin,nvar)
-    
-    for iel=1:mesh.nelem
-        for i=1:mesh.ngl
-            for j=1:mesh.ngl
-                for k=1:mesh.ngl
-                    ip = mesh.connijk[i,j,k,iel]
-                    m = i + (j-1)*mesh.ngl
-                    for var=1:nvar
-                        dqdξ = 0.0
-                        dqdη = 0.0
-                        for l = 1:mesh.ngl
-                            dqdξ = dqdξ + dψ[l,i]*qp.qn[ip,1]
-                            dqdη = dqdη + dψ[l,j]*qp.qn[ip,1]
-                            dqdζ = dqdζ + dψ[l,k]*qp.qn[ip,1]
-                        end
-                        gradq[1,ip,var] = dqdξ*metrics.dξdx[i,j,k,iel] + dqdη*metrics.dηdx[i,j,k,iel] + dqdζ*metrics.dζdx[i,j,k,iel]
-                        gradq[2,ip,var] = dqdξ*metrics.dξdy[i,j,k,iel] + dqdη*metrics.dηdy[i,j,k,iel] + dqdζ*metrics.dζdy[i,j,k,iel]
-                        gradq[3,ip,var] = dqdξ*metrics.dξdz[i,j,k,iel] + dqdη*metrics.dηdz[i,j,k,iel] + dqdζ*metrics.dζdz[i,j,k,iel]
-                    end
+    nvar = qp.nvars
+    gradq = zeros(eltype(qp.qn), 3, mesh.npoin, nvar)
+
+    for iel = 1:mesh.nelem
+        for k = 1:mesh.ngl, j = 1:mesh.ngl, i = 1:mesh.ngl
+            ip = mesh.connijk[iel, i, j, k]
+            for var = 1:nvar
+                dqdξ = zero(eltype(qp.qn))
+                dqdη = zero(eltype(qp.qn))
+                dqdζ = zero(eltype(qp.qn))
+                for l = 1:mesh.ngl
+                    ipξ = mesh.connijk[iel, l, j, k]
+                    ipη = mesh.connijk[iel, i, l, k]
+                    ipζ = mesh.connijk[iel, i, j, l]
+                    dqdξ += dψ[l, i] * qp.qn[ipξ, var]
+                    dqdη += dψ[l, j] * qp.qn[ipη, var]
+                    dqdζ += dψ[l, k] * qp.qn[ipζ, var]
                 end
+
+                gradq[1, ip, var] = dqdξ * metrics.dξdx[iel, i, j, k] +
+                                    dqdη * metrics.dηdx[iel, i, j, k] +
+                                    dqdζ * metrics.dζdx[iel, i, j, k]
+                gradq[2, ip, var] = dqdξ * metrics.dξdy[iel, i, j, k] +
+                                    dqdη * metrics.dηdy[iel, i, j, k] +
+                                    dqdζ * metrics.dζdy[iel, i, j, k]
+                gradq[3, ip, var] = dqdξ * metrics.dξdz[iel, i, j, k] +
+                                    dqdη * metrics.dηdz[iel, i, j, k] +
+                                    dqdζ * metrics.dζdz[iel, i, j, k]
             end
         end
     end
-    #show(stdout, "text/plain", el_matrices.D)
 
     return gradq
 end
 
 function build_gradient(SD::NSD_1D, QT::Inexact, qp, ψ, dψ, ω, mesh::St_mesh, metrics::St_metrics)
-    nvar = size(qp.qn,2)
-    gradq = zeros(1,mesh.npoin,nvar)
+    nvar = qp.nvars
+    gradq = zeros(eltype(qp.qn), 1, mesh.npoin, nvar)
 
-    for iel=1:mesh.nelem
-        for i=1:mesh.ngl
-            ip = mesh.connijk[i,j,iel]
-            m = i + (j-1)*mesh.ngl
-
-            for var=1:nvar
-                dqdξ = 0.0
-                for k = 1:mesh.ngl
-                    dqdξ = dqdξ + dψ[k,i]*qp.qn[ip,1]
-                end
-                gradq[ip,var] = dqdξ*metrics.dξdx[i,j,iel]
+    for iel = 1:mesh.nelem, i = 1:mesh.ngl
+        ip = mesh.connijk[iel, i, 1, 1]
+        for var = 1:nvar
+            dqdξ = zero(eltype(qp.qn))
+            for k = 1:mesh.ngl
+                ipξ = mesh.connijk[iel, k, 1, 1]
+                dqdξ += dψ[k, i] * qp.qn[ipξ, var]
             end
+            gradq[1, ip, var] = dqdξ * metrics.dξdx[iel, i, 1, 1]
         end
     end
-    #show(stdout, "text/plain", el_matrices.D)
 
-    return dqdx
+    return gradq
 end
 
 function build_laplacian(SD::NSD_2D, QT::Inexact, qp, ψ, dψ, ω, mesh::St_mesh, metrics::St_metrics)
