@@ -68,4 +68,14 @@ isempty(problems) || error("test/ci_cases.jl is inconsistent with the " *
     end
 end
 
+# This physics regression measures a Gaussian wave's propagation speed rather
+# than comparing output fields to a stored reference. Run it in a fresh Julia
+# process because problem callbacks are included into Jexpresso's module.
+@testset verbose = true "ShallowWater/SWE_Hierarchy_1 wave speed" begin
+    script = joinpath(@__DIR__, "test_swe_hierarchy1_wave_speed.jl")
+    project = CICases.project_root()
+    cmd = Cmd(`$(Base.julia_cmd()) --project=$project $script`; dir=project)
+    @test success(pipeline(cmd; stdout=stdout, stderr=stderr))
+end
+
 end # module JexpressoRunTests
