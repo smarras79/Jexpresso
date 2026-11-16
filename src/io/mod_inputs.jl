@@ -833,6 +833,28 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if !haskey(inputs, :swe_hmin)
         inputs[:swe_hmin] = 1.0e-3
     end
+    # Velocity cap applied by the same limiter after the depth floor:
+    # |(Hu, Hv)| <= swe_umax * H, momentum rescaled, H untouched. 0 = off.
+    # Needs :swe_limiter => "clip" (it runs inside that limiter).
+    if !haskey(inputs, :swe_umax)
+        inputs[:swe_umax] = 0.0
+    end
+    # Keep the total volume ∫H dA exactly constant by removing the basin mean of
+    # the continuity tendency at every RHS evaluation (a uniform detrainment that
+    # balances e.g. a deep-water entrainment source). CPU, CG, lumped mass, no
+    # AMR. See src/kernel/physics/shallow_water_volume.jl.
+    if !haskey(inputs, :swe_conserve_volume)
+        inputs[:swe_conserve_volume] = false
+    end
+    # Mass-conservation writer: <output_dir>/mass.csv, one line every
+    # :mass_diagnostic_interval accepted steps (src/io/mass_diagnostic.jl);
+    # follow it live with tools/plot_mass_live.py.
+    if !haskey(inputs, :lmass_diagnostic)
+        inputs[:lmass_diagnostic] = false
+    end
+    if !haskey(inputs, :mass_diagnostic_interval)
+        inputs[:mass_diagnostic_interval] = 1
+    end
     # Debugging aid for the non-conservative clip limiter. Events are
     # accumulated during stages and summarized after accepted timesteps.
     if !haskey(inputs, :swe_limiter_diagnostic)
