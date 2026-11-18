@@ -249,6 +249,29 @@ function precompile_warmup_run!(inputs, params, u,
     return nothing
 end
 
+"""
+    apply_modal_filter!(u, params, time)
+
+Apply the configured modal filter to a solution state. This is shared by the
+accepted-step callback. The RHS-stage path retains its existing inline call.
+"""
+function apply_modal_filter!(u, params, time)
+    reset_filters!(params)
+    if params.laguerre
+        reset_laguerre_filters!(params)
+        filter!(u, params, time, params.uaux, params.mesh.connijk,
+                params.metrics.Je, params.SD, params.SOL_VARS_TYPE;
+                connijk_lag = params.mesh.connijk_lag,
+                Je_lag = params.metrics_lag.Je,
+                ladapt = params.inputs[:ladapt])
+    else
+        filter!(u, params, time, params.uaux, params.mesh.connijk,
+                params.metrics.Je, params.SD, params.SOL_VARS_TYPE;
+                ladapt = params.inputs[:ladapt])
+    end
+    return nothing
+end
+
 function time_loop!(inputs, params, u, args...)
 
     comm = get_mpi_comm()
@@ -259,6 +282,9 @@ function time_loop!(inputs, params, u, args...)
     # use the historical 1-arg form (standalone non-coupled runs).
     is_coupled = length(args) >= 2 ? args[2] : false
     coupling   = length(args) >= 3 ? args[3] : nothing
+    if inputs[:filter_schedule] == "accepted_step" && inputs[:backend] != CPU()
+        error("accepted-step modal filtering is currently implemented for the CPU backend only.")
+    end
     println_rank(" # Solving ODE  ................................ "; msg_rank = rank)
 
     # Install the shallow-water limiter independently of the chosen ODE
@@ -582,6 +608,32 @@ function time_loop!(inputs, params, u, args...)
                          shallow_water_step_limiter_affect!;
                          save_positions = (false, false)) :
         nothing
+
+    # An accepted-step filter changes integrator.u outside the RK stages.
+    # Count only in `affect!`, which runs once per accepted step; the time
+    # condition prevents filtering the initial condition during callback init.
+    filter_every_k = Int(get(inputs, :filter_every_k_steps, 1))
+    filter_step_count = Ref(0)
+    filter_step_condition(u, t, integrator) =
+        t > integrator.p.tspan[1] && inputs[:lfilter] &&
+        inputs[:filter_schedule] == "accepted_step"
+    function filter_step_affect!(integrator)
+        filter_step_count[] += 1
+        if rem(filter_step_count[], filter_every_k) == 0
+            apply_modal_filter!(integrator.u, integrator.p, integrator.t)
+            # Invalidate FSAL and other cached derivatives after modifying u.
+            u_modified!(integrator, true)
+        end
+        return nothing
+    end
+    cb_filter_step = inputs[:lfilter] && inputs[:filter_schedule] == "accepted_step" ?
+        DiscreteCallback(filter_step_condition, filter_step_affect!;
+                         save_positions = (false, false)) :
+        nothing
+    if cb_filter_step !== nothing && rank == 0
+        println(" # Modal filter: accepted-step, every ", filter_every_k,
+                " accepted timestep(s)")
+    end
     cb_swe_limiter_diagnostic =
         shallow_water_limiter_enabled(inputs) &&
         shallow_water_limiter_diagnostic_enabled(inputs) ?
@@ -678,9 +730,10 @@ function time_loop!(inputs, params, u, args...)
                              integrator -> mass_diagnostic_affect!(mass_diag, integrator);
                              save_positions = (false, false))
 
-        # Put the state limiter first so subsequent diagnostics, output and
-        # coupling callbacks observe the corrected accepted solution.
+        # Filter first, then apply the state limiter so diagnostics, output,
+        # and coupling observe the filtered, realizable accepted solution.
         _cbs = Any[]
+        cb_filter_step !== nothing && push!(_cbs, cb_filter_step)
         cb_swe_limiter !== nothing && push!(_cbs, cb_swe_limiter)
         cb_swe_limiter_diagnostic !== nothing &&
             push!(_cbs, cb_swe_limiter_diagnostic)
@@ -847,6 +900,9 @@ function time_loop!(inputs, params, u, args...)
             # Reset the heartbeat counter so the real solve gets its
             # own first-5-steps detail (the warmup just consumed one).
             _step_count[] = 0
+            # The throw-away integrator warmup must not consume a production
+            # filter interval.
+            filter_step_count[] = 0
             _min_h_step_count[] = 0
             reset_shallow_water_limiter_diagnostics!(params.swe_limiter_diag;
                                                       reset_step_counter=true)
@@ -948,6 +1004,7 @@ function time_loop!(inputs, params, u, args...)
             dt         = Float32(inputs[:Δt]/(2.0^(ad_lvl_max)))
             println_rank(" #  dt=", dt; msg_rank = rank)
             _amr_cbs = Any[]
+            cb_filter_step !== nothing && push!(_amr_cbs, cb_filter_step)
             cb_swe_limiter !== nothing && push!(_amr_cbs, cb_swe_limiter)
             cb_swe_limiter_diagnostic !== nothing &&
                 push!(_amr_cbs, cb_swe_limiter_diagnostic)

@@ -480,6 +480,23 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
         inputs[:lfilter] = false
     end
 
+    # Modal-filter placement. Preserve the historical RHS-stage behavior by
+    # default; cases can opt into filtering the accepted solution once every
+    # `:filter_every_k_steps` completed timesteps.
+    if !haskey(inputs, :filter_schedule)
+        inputs[:filter_schedule] = "stage"
+    end
+    if !haskey(inputs, :filter_every_k_steps)
+        inputs[:filter_every_k_steps] = 1
+    end
+    inputs[:filter_schedule] = lowercase(string(inputs[:filter_schedule]))
+    inputs[:filter_schedule] in ("stage", "accepted_step") ||
+        error(":filter_schedule must be \"stage\" or \"accepted_step\".")
+    inputs[:filter_every_k_steps] isa Integer && inputs[:filter_every_k_steps] >= 1 ||
+        error(":filter_every_k_steps must be a positive integer.")
+    inputs[:filter_schedule] == "accepted_step" && inputs[:backend] != CPU() &&
+        error("accepted-step modal filtering is currently implemented for the CPU backend only.")
+
     if(!haskey(inputs,:mu_x))
         inputs[:mu_x] = 0.0
     end

@@ -23,7 +23,7 @@ function user_inputs()
         :ode_solver           => SSPRK54(), #CarpenterKennedy2N54(),
         :Δt                   => 6000.0/2^lvl, #600.0/2^lvl, 
         :tinit                => 0.0,
-        :tend                 => 10.0 * year, #6 years in seconds
+        :tend                 => 10.0 * year,
         :diagnostics_at_times => (0: 30*day : 6.0*year),
         # Debugging diagnostic: check the MPI-global minimum layer thickness
         # after every accepted timestep and print only when it is negative.
@@ -50,10 +50,10 @@ function user_inputs()
         # Remove the entrained volume uniformly (one 2-number Allreduce per RK stage),
         # so the total volume of the layer stays constant: entrainment where the
         # layer outcrops, balanced by a uniform detrainment over the basin.
-        :swe_conserve_volume  => true,
+        :swe_conserve_volume  => false,
         # Accumulate every stage clipping event and print one MPI-global
         # summary after each accepted timestep that required correction.
-        :swe_limiter_diagnostic => true,
+        :swe_limiter_diagnostic => false,
         :swe_limiter_diagnostic_interval => 1,
         # mass.csv in the output directory, one line per model hour (6 steps);
         # follow it live with: python3 tools/plot_mass_live.py <output dir>
@@ -66,29 +66,23 @@ function user_inputs()
         :nop                  => 4,
         #---------------------------------------------------------------------------
         # Physical parameters / artificial viscosity.
-        # We use a small constant Laplacian viscosity on all three equations
-        # to keep the CG solution stable around the wave front. This is a
-        # placeholder for the Dyn-SGS scheme of Marras et al. (2018), which
-        # would replace the constant μ with a residual-based coefficient.
-        # Note: the continuity equation diffuses the depth perturbation
-        # H - He (see user_primitives.jl), not the full cone-shaped depth,
-        # so the lake at rest stays an exact equilibrium.
+        # Artificial viscosity is disabled for this run. If enabled, μ[1] = 0
+        # leaves H undiffused; μ[2:3] control the momentum equations.
         #---------------------------------------------------------------------------
-        :lvisc                => false,
+        :lvisc                => true,
         :visc_model           => AV(),
         :μ                    => [0.0, 300.0, 300.0],
         #---------------------------------------------------------------------------
-        # CG filter: OFF. The filter acts on the full depth H (it only
-        # subtracts qe from the momentum components), and at rest H is
-        # cone-shaped with a kink at the wet/dry ring: re-projecting it
-        # every step perturbs the lake-at-rest equilibrium that the
-        # well-balanced flux/source split preserves. The constant
-        # artificial viscosity above is enough to stabilise the fronts.
+        # Modal filter acts on the perturbation from qe for every prognostic
+        # field, including H. Apply it after every second accepted timestep,
+        # outside the SSPRK stages, to reduce repeated stage-level filtering.
         #---------------------------------------------------------------------------
         :lfilter     => true,
         :filter_type => "erf",
         :mu_x        => 0.05,
         :mu_y        => 0.05,
+        :filter_schedule => "stage",
+        :filter_every_k_steps => 1,
         #---------------------------------------------------------------------------
         # Mesh
         # Generate with:

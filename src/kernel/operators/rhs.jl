@@ -796,7 +796,7 @@ function _build_rhs!(RHS, u, params, time)
     # Inviscid rhs:
     #-----------------------------------------------------------------------------------    
     @timeit_debug JEXPRESSO_TIMER "resetRHS_inv" resetRHSToZero_inviscid!(params)
-    if (params.inputs[:lfilter])
+    if params.inputs[:lfilter] && params.inputs[:filter_schedule] == "stage"
         reset_filters!(params)
         if (params.laguerre)
             reset_laguerre_filters!(params)
