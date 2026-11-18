@@ -2,7 +2,7 @@ function user_inputs()
 
     day = 86400.0 #seconds in a day
     year = 360.0 * day #seconds in a year (model year of 360 days)
-    lvl = 0 #1 split the original msh by 2, 2 splits it by 4 etc.
+    lvl = 1 #1 split the original msh by 2, 2 splits it by 4 etc.
     
     inputs = Dict(
         #---------------------------------------------------------------------------
@@ -74,7 +74,7 @@ function user_inputs()
         # H - He (see user_primitives.jl), not the full cone-shaped depth,
         # so the lake at rest stays an exact equilibrium.
         #---------------------------------------------------------------------------
-        :lvisc                => true,
+        :lvisc                => false,
         :visc_model           => AV(),
         :μ                    => [0.0, 300.0, 300.0],
         #---------------------------------------------------------------------------
