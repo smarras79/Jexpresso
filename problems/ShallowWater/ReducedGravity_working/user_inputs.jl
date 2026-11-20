@@ -79,9 +79,9 @@ function user_inputs()
         #---------------------------------------------------------------------------
         :lfilter     => true,
         :filter_type => "erf",
-        :mu_x        => 0.05,
-        :mu_y        => 0.05,
-        :filter_schedule => "stage",
+        :mu_x        => 0.25,
+        :mu_y        => 0.25,
+        :filter_schedule => "accepted_step",
         :filter_every_k_steps => 1,
         #---------------------------------------------------------------------------
         # Mesh

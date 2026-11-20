@@ -32,10 +32,11 @@ const _H_ENTRAIN_SWE = 10.0      # entrainment thickness H_e [m]
 const _T_ENTRAIN_SWE = 86400.0   # entrainment time scale t_e [s]
 
 @inline function _swe_entrainment(H)
-    T  = typeof(H)
-    He = T(_H_ENTRAIN_SWE)
-    d  = max(He - H, zero(T))
-    return d * d / (T(_T_ENTRAIN_SWE) * He)
+    return zero(H)
+    #T  = typeof(H)
+    #He = T(_H_ENTRAIN_SWE)
+    #d  = max(He - H, zero(T))
+    #return d * d / (T(_T_ENTRAIN_SWE) * He)
 end
 
 # Dry-layer momentum relaxation rate [1/s]. Relaxation is strongest at
