@@ -12,24 +12,35 @@ module ReducedGravitySourceTest
     struct PERT end
     const TInt = Int64
     include(joinpath(@__DIR__, "..", "problems", "ShallowWater", "ReducedGravity", "user_flux.jl"))
-    include(joinpath(@__DIR__, "..", "problems", "ShallowWater", "ReducedGravity", "user_source.jl"))
+    include(joinpath(@__DIR__, "..", "problems", "ShallowWater", "ReducedGravity_working", "user_source.jl"))
 end
 const RG = ReducedGravitySourceTest
 
-@testset "ReducedGravity wind and dry-layer relaxation" begin
+@testset "ReducedGravity_working wind and dry-layer relaxation" begin
     for T in (Float64, Float32)
         Hdry = T(RG._H_WET_SWE)
-        Hfull = T(RG._H_WIND_FULL_SWE)
-        Hmid = (Hdry + Hfull) / T(2)
-        @test RG._swe_wind_fraction(Hdry) === zero(T)
-        @test RG._swe_wind_fraction(-Hdry) === zero(T)
-        @test RG._swe_wind_fraction(Hfull) === one(T)
-        @test RG._swe_wind_fraction(T(150)) === one(T)
-        @test RG._swe_wind_fraction(Hmid) ≈ T(0.5)
-        weights = RG._swe_wind_fraction.(range(Hdry, Hfull; length=101))
+        Hwind = T(RG._H_WIND_DEPTH_SWE)
+        Hrelax = T(RG._H_DRY_RELAXATION_FULL_SWE)
+        Hmid = Hwind / T(2)
+        @test RG._SWE_WIND_DEPTH_TAPER_ENABLED == true
+        @test RG._SWE_DRY_LAYER_MOMENTUM_RELAXATION_ENABLED == false
+        @test RG._swe_wind_depth_fraction(zero(T)) === zero(T)
+        @test RG._swe_wind_depth_fraction(-Hdry) === zero(T)
+        @test RG._swe_wind_depth_fraction(Hdry) ≈ Hdry / Hwind
+        @test RG._swe_wind_depth_fraction(Hwind) === one(T)
+        @test RG._swe_wind_depth_fraction(T(150)) === one(T)
+        @test RG._swe_wind_depth_fraction(Hmid) ≈ T(0.5)
+        for (H, fraction) in ((zero(T), zero(T)), (Hdry, Hdry/Hwind),
+                              (Hmid, T(0.5)), (Hwind, one(T)), (T(150), one(T)))
+            @test RG._swe_wind_fraction(H) ≈ fraction
+        end
+        @test RG._swe_dry_fraction(Hdry) === zero(T)
+        @test RG._swe_dry_fraction(Hrelax) === one(T)
+        weights = RG._swe_wind_depth_fraction.(range(zero(T), T(75); length=101))
         @test issorted(weights)
         @test all(w -> zero(T) <= w <= one(T), weights)
-        for (H, fraction) in ((Hdry, zero(T)), (Hmid, T(0.5)), (Hfull, one(T)), (T(150), one(T)))
+        for (H, fraction) in ((Hdry, Hdry/Hwind), (Hmid, T(0.5)),
+                              (Hwind, one(T)), (T(150), one(T)))
             # y at the basin midpoint gives maximum positive zonal stress.
             q = T[H, 0, 0]
             qe = T[150, 0, 0]
@@ -49,7 +60,7 @@ const RG = ReducedGravitySourceTest
             q[2:3] .= T[2, -3]
             RG.user_source!(source, q, qe, Int64(1), RG.CL(), RG.TOTAL();
                             y=T(1e6), ymin=zero(T), ymax=T(2e6))
-            damping = T(RG._KAPPA_SWE) + (one(T) - fraction) * T(RG._SIGMA_DRY_SWE)
+            damping = T(RG._KAPPA_SWE)
             expected = T[0, T(RG._F0_SWE)*q[3] + fraction*T(RG._TAU0_SWE/RG._RHO_SWE) - damping*q[2],
                          -T(RG._F0_SWE)*q[2] - damping*q[3]]
             @test source ≈ expected

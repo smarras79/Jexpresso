@@ -50,14 +50,30 @@ const _TAU0_SWE      = 0.03    # maximum wind stress [N/m²]
 const _RHO_SWE       = 1000.0  # reference water density [kg/m³]
 const _KAPPA_SWE     = 1.0e-8  # linear bottom drag [1/s]
 
-# Full wind stress starts at this thickness. This is an experimental
-# regularization parameter in metres, distinct from the 1 mm dry-film floor.
-const _H_WIND_FULL_SWE = 0.1
+# Distribute the surface wind stress linearly over this upper-layer depth.
+const _H_WIND_DEPTH_SWE = 50.0
+# Temporary diagnostic switch: keep the 50 m linear wind-stress distribution on.
+const _SWE_WIND_DEPTH_TAPER_ENABLED = true
+# Preserve the existing thin-layer momentum-relaxation transition separately.
+const _H_DRY_RELAXATION_FULL_SWE = 0.1
+# Disable that legacy 1 mm–0.1 m momentum-relaxation taper for this experiment.
+const _SWE_DRY_LAYER_MOMENTUM_RELAXATION_ENABLED = false
+
+@inline function _swe_wind_depth_fraction(H)
+    T = typeof(H)
+    Hwind = T(_H_WIND_DEPTH_SWE)
+    return clamp(H / Hwind, zero(T), one(T))
+end
 
 @inline function _swe_wind_fraction(H)
+    _SWE_WIND_DEPTH_TAPER_ENABLED || return one(H)
+    return _swe_wind_depth_fraction(H)
+end
+
+@inline function _swe_dry_fraction(H)
     T = typeof(H)
     Hdry = T(_H_WET_SWE)
-    Hfull = T(_H_WIND_FULL_SWE)
+    Hfull = T(_H_DRY_RELAXATION_FULL_SWE)
     s = clamp((H - Hdry) / (Hfull - Hdry), zero(T), one(T))
     return s*s*(T(3) - T(2)*s)
 end
@@ -129,11 +145,13 @@ function user_source!(S,
     #S[3] -= _C_D_SWE * Hv * sqrt(Hu^2 + Hv^2) / H
 
 
-    # Use the same transition for wind and dry-layer relaxation: the
-    # artificial film receives no wind and damps any incoming momentum.
-    σ = (one(wet) - wet) * _SIGMA_DRY_SWE
-    S[2] -= σ * Hu
-    S[3] -= σ * Hv
+    # Optional legacy dry-layer momentum relaxation, separate from the 50 m
+    # wind-stress distribution. Disabled for this experiment.
+    if _SWE_DRY_LAYER_MOMENTUM_RELAXATION_ENABLED
+        σ = (one(wet) - _swe_dry_fraction(H)) * _SIGMA_DRY_SWE
+        S[2] -= σ * Hu
+        S[3] -= σ * Hv
+    end
 end
 
 function user_source!(S,
@@ -158,7 +176,7 @@ function user_source_gpu(q, qe, x, y, PhysConst, xmax, xmin, ymax, ymin, lpert)
     τx = -T(_TAU0_SWE) * cospi(T(2.0) * yn)
     τy = T(0.0)
 
-    # Do not apply wind stress to the artificial dry film.
+    # Apply the same linear depth share of wind stress as the CPU source.
     wet = _swe_wind_fraction(H)
 
     #Coriolis
@@ -169,7 +187,8 @@ function user_source_gpu(q, qe, x, y, PhysConst, xmax, xmin, ymax, ymin, lpert)
     ρ = T(_RHO_SWE)
     κ = T(_KAPPA_SWE)
 
-    σ = (one(T) - wet) * T(_SIGMA_DRY_SWE)
+    σ = _SWE_DRY_LAYER_MOMENTUM_RELAXATION_ENABLED ?
+        (one(T) - _swe_dry_fraction(H)) * T(_SIGMA_DRY_SWE) : zero(T)
     #return T(0.0), T(-g * dH * dHbdx + f*q[3] + τx/ρ - κ*q[2] - σ * q[2]  ), T(-g * dH * dHbdy - f*q[2] + τy/ρ - κ*q[3] - σ * q[3])
     return _swe_entrainment(H),
            f*Hv + wet*τx/ρ - (σ + κ) * Hu , 
