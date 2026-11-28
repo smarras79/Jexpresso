@@ -17,7 +17,7 @@ function user_inputs()
         :conservation_slots   => [1, 4],
         :sc_problem           => "letters",   # Fig. 20; "cloud" is Fig. 23 (problems/MHD/shockCloudMach15DaiWoodward1998)
         :sc_shock_x           => 0.2,      # initial shock position (read off Fig. 20, see initialize.jl)
-        :sc_smooth            => 1.5/64,   # shock and letters' edges spread over one element (1/32 on SC_64x48); 0 = DW's sharp data
+        :sc_smooth            => 1.5/64,   # shock and letters' edges spread over 1.5 elements of SC_128x96 (h = 1/64; 0.75 of one on SC_64x48); 0 = DW's sharp data
         :restart_time         => 0.0,
         :lrestart             => false,
         :lsource              => true,     # GLM ψ damping (user_source.jl)
