@@ -41,7 +41,8 @@
 # 2,000,000 steps on 107,869 elements is ~380 core-hours.
 #
 # Other knobs, all optional, all defaulting to the deck:
-#   RAMP_CMAX   DynSGS cap coefficient (deck: 0.5, Nazarov's parameter-free value)
+#   RAMP_CMAX   DynSGS cap coefficient (deck: 0.1; 0.5 is MEASURED unstable here --
+#               viscous CFL 0.582, died at step 597. See README.md)
 #   RAMP_HOLD   :dsgs_hold_steps (deck: 0)
 #   RAMP_DT     overrides the mesh's paired Delta_t -- see the warning below
 #   NRANKS      MPI ranks (default 64; may go to 128 without touching #SBATCH)

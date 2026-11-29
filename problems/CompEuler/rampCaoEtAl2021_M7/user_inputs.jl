@@ -9,7 +9,8 @@
 #   JEXPRESSO_RAMP_STEPS run this many TIME STEPS (converted with the selected
 #                        mesh's Delta_t; the right knob for a diagnostic probe)
 #   JEXPRESSO_RAMP_TEND  final time (default 2e-3, the paper's)
-#   JEXPRESSO_RAMP_CMAX  DynSGS cap coefficient (default 0.5 -- see the note)
+#   JEXPRESSO_RAMP_CMAX  DynSGS cap coefficient (default 0.1 -- 0.5 is MEASURED
+#                        unstable here: viscous CFL 0.582, died at step 597)
 #   JEXPRESSO_RAMP_HOLD  :dsgs_hold_steps (default 0 -- see the note)
 #---------------------------------------------------------------------------------
 _ramp_mesh() = String(lowercase(strip(get(ENV, "JEXPRESSO_RAMP_MESH", "coarse"))))
@@ -27,7 +28,7 @@ function _ramp_tend()
     n === nothing || return n*_ramp_dt()
     return something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_TEND", "")), 2.0e-3)
 end
-_ramp_cmax() = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_CMAX", "")), 0.5)
+_ramp_cmax() = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_CMAX", "")), 0.1)
 _ramp_hold() = something(tryparse(Int,     get(ENV, "JEXPRESSO_RAMP_HOLD", "")), 0)
 
 # mesh -> (file, Delta_t). Both grids are UNSTRETCHED (the stretching is what
@@ -484,21 +485,35 @@ function user_inputs()
         # 5x in :Δt. It lowers the CAP only -- the residual coefficient
         # itself is untouched, so this is a bound on how much artificial
         # dissipation the sensor may apply, not a change to the sensor.
-        # RESTORED TO NAZAROV'S 0.5. The 0.1 was the answer to a factor 5.8 that
-        # is really 1.16, because the kernel caps on Delem/ngl and not on Delem
-        # (the full correction is in the Delta_t block above, verified against
-        # _dsgs_2d_energy! in SGS.jl). At 0.5 the diffusion number on the uniform
-        # grid at dt = 1e-9 is 0.044, and on the coarse grid at 4e-9 it is 0.087 --
-        # nowhere near the ~0.5 where the explicit step stops carrying the
-        # diffusion. This case is dissipation-starved at a singularity, so giving
-        # up 5x of the cap for nothing was expensive.
+        # IT WAS RAISED TO NAZAROV'S 0.5 AND THAT KILLED THE CASE. Measured on the
+        # coarse grid at dt = 4e-9: viscous CFL 0.582 (max nu = 0.390 m2/s), over
+        # the ~0.4 an explicit 2D step carries, with max c implying T = 4401 K
+        # against T_aw = 1374 K by step 500. It died at step 597.
+        #
+        # The argument for 0.5 held that the kernel caps on Delem/ngl rather than
+        # Delem, so the Delta_t block's factor 5.8 was really 1.16. The Delem/ngl
+        # part is right (h/dx_min = 1.1583 here). What it dropped is that the cap
+        #
+        #     mu_cap = Cmax * h * rho_max|K * w_max|K
+        #
+        # is a DYNAMIC viscosity, and rho does NOT cancel: the nu = mu/rho the
+        # integrator feels acts where rho is SMALLEST, so it is amplified by
+        # rho_max/rho, which this case's 125 K -> 1374 K wall swing makes ~3.5.
+        # And w_max = |u| + sqrt(gamma*T) with T the cv = 1 SCALED internal energy,
+        # so sqrt(gamma*T) = c/sqrt(gamma-1) = 1.581*c, not c. Product 6.39x, which
+        # reproduces the measured ratio exactly. So 5.8*Cmax was close and
+        # 1.1583*Cmax was not.
+        #
+        # Hence 0.1. Nazarov's parameter-free 0.5 is not available on a cold-wall
+        # hypersonic case with an explicit integrator at this dt.
         #
         # JEXPRESSO_RAMP_CMAX overrides. If a run survives and the shocks look
-        # over-damped, lower it; if it dies with max nu AT the cap (compare the
-        # CFL block's "max nu" with Cmax*(Delem/5)*(|u|+c) -- that line is already
-        # MPI-reduced and printed by rank 0, so it needs no debug flag), the cap is
-        # binding and this is the knob. If max nu is BELOW the cap, :dsgs_CR is the
-        # binding one instead and raising this does nothing.
+        # over-damped, lower it. To tell WHICH term binds, compare the CFL block's
+        # "max nu" against Cmax*(Delem/ngl)*(rho_max/rho)*(|u| + 1.581*c) -- NOT
+        # against Cmax*(Delem/ngl)*(|u|+c), which is what the superseded note said
+        # and which reads 6.4x low. That line is already MPI-reduced and printed by
+        # rank 0, so it needs no debug flag. If max nu is BELOW the cap, :dsgs_CR
+        # is the binding one instead and raising this does nothing.
         :dsgs_Cmax            => _ramp_cmax(),
         # STARTUP HOLD OFF, for the reason problems/CompEuler/ffs_step turns it off
         # and measures: that deck "runs this case to t = 8e-3; with the hold on it
