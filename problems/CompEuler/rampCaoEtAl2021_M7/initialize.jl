@@ -197,6 +197,137 @@ function ramp_profile_at(n, δ, z, yy, Te, Tw, Taw)
 end
 
 #---------------------------------------------------------------------------------
+# THE CORNER SHOCK, IN THE STARTING FIELD.
+#
+# WHY. Before this, the IC carried the undisturbed free stream everywhere outside
+# the boundary layer -- including over the ramp, where a HORIZONTAL stream is
+# pointed straight into a wall inclined at 15 degrees. There is no oblique shock
+# in that field, and the ramp geometry requires one, so the solution is not even
+# approximately a solution on block B at t = 0: the shock has to appear out of
+# nothing on the first few steps.
+#
+# MEASURED, and this is what sent us here. With C_max at 0.1 the first positivity
+# repair in the whole domain was at
+#
+#     (x, y) = (0.11635148, 0.00648136)   on RHS call 287  (step 57)
+#
+# which is 2.1000 mm above the RAMP SURFACE at s = 117 mm, where delta = 2.2835 mm
+# -- i.e. inside the element that holds the boundary-layer edge, 16 mm along the
+# ramp. The profile was checked for a slope kink at n = delta and has none (su -> 1
+# with d(su)/dn -> 0), so the starting field was clean there; what was missing was
+# the shock. The repair then ran 1 127 622 node-visits by step 280 -- 2.6x the whole
+# domain -- and because it repairs p < p_min by SCALING MOMENTUM at fixed rho*E it
+# conserves energy exactly (injected: 0.0) while converting kinetic energy into
+# heat. max c implied T = 7882 K against T_aw = 1374 K, that heat inflated the
+# DynSGS cap through w_max = |u| + sqrt(gamma*T), nu reached 0.636 m2/s, the viscous
+# CFL reached 0.948, and the run died at step 517.
+#
+# WHAT THIS ADDS. The exact weak oblique-shock solution for the deck's own Mach
+# number and ramp angle, painted into the OUTER flow only:
+#
+#   * above the boundary layer (n >= delta) the node takes the free stream above
+#     the shock line and the post-shock state below it, blended over obl_w normal
+#     to the shock so the discontinuity is not sharp inside an element;
+#   * inside the layer (n < delta) the profile is scaled to the state at the
+#     layer EDGE (s_wall, delta), not at the node.
+#
+# That second rule is the important one. The shock leaves the corner only 6.06
+# degrees above the ramp surface, so for the first ~22 mm of ramp it sits INSIDE
+# the boundary layer -- and that region is the viscous interaction, the separation
+# bubble and the separation/reattachment shocks this paper is about, not an
+# inviscid oblique shock. Painting one there would be wrong, so the layer keeps its
+# profile and only its edge state follows the shock, which near the corner is still
+# the free stream (the edge is above the shock there) and downstream is post-shock.
+#
+# It reduces EXACTLY to the previous field where there is no shock: with phi = 0 the
+# edge state is the free stream, theta = alpha*(1 - su) as before, and p = p_inf.
+#---------------------------------------------------------------------------------
+
+#
+# Weak-solution oblique shock for deflection alpha at Mach M1. Solved from the
+# theta-beta-M relation by bisection on beta in (alpha, pi/2), which is where the
+# weak root lives; the strong root is above the maximum-deflection beta and is not
+# what a straight compression corner produces.
+#
+function ramp_oblique(M1, alpha, gam)
+    f(b) = tan(alpha) - 2.0/tan(b)*(M1^2*sin(b)^2 - 1.0)/(M1^2*(gam + cos(2.0*b)) + 2.0)
+    lo, hi = alpha + 1.0e-9, 0.5*pi - 1.0e-9
+    flo = f(lo)
+    flo == 0.0 && (return (beta = lo,))
+    for _ = 1:200
+        mid = 0.5*(lo + hi)
+        f(lo)*f(mid) <= 0.0 ? (hi = mid) : (lo = mid)
+    end
+    beta = 0.5*(lo + hi)
+
+    M1n = M1*sin(beta)
+    p21 = 1.0 + 2.0*gam/(gam + 1.0)*(M1n*M1n - 1.0)
+    r21 = ((gam + 1.0)*M1n*M1n)/((gam - 1.0)*M1n*M1n + 2.0)
+    T21 = p21/r21
+    M2n = sqrt((1.0 + 0.5*(gam - 1.0)*M1n*M1n)/(gam*M1n*M1n - 0.5*(gam - 1.0)))
+    M2  = M2n/sin(beta - alpha)
+    return (beta = beta, p21 = p21, r21 = r21, T21 = T21, M2 = M2)
+end
+
+#
+# Post-shock fraction at (x, y). d is the signed distance to the shock line, which
+# leaves the corner (L, 0) at angle beta above the UPSTREAM direction; d > 0 is the
+# pre-shock side. Upstream of the corner d > 0 for every y >= 0, so the plate is
+# free stream without a special case. Blended with the same smootherstep the jet's
+# nozzle lip uses: compactly supported, so it reaches 0 and 1 exactly.
+#
+@inline ramp_smootherstep(xi) = xi*xi*xi*(10.0 + xi*(-15.0 + 6.0*xi))
+
+@inline function ramp_shock_phi(x, y, beta, L, w)
+    d = -(x - L)*sin(beta) + y*cos(beta)
+    w <= 0.0 && return d < 0.0 ? 1.0 : 0.0
+    d >=  w && return 0.0
+    d <= -w && return 1.0
+    return 1.0 - ramp_smootherstep((d + w)/(2.0*w))
+end
+
+#
+# The point on the boundary-layer edge directly above the wall station s_wall.
+#
+@inline function ramp_edge_point(s_wall, delta, L, ca, sa)
+    s_wall <= L && return (s_wall, delta)
+    xi = s_wall - L
+    return (L + xi*ca - delta*sa, xi*sa + delta*ca)
+end
+
+#
+# The local outer (edge) state: speed, flow direction, p, T, and the recovery
+# temperature that goes with them. Primitives are blended, never conserved
+# variables -- blending rho*E across a shock of this strength gives a pressure
+# that belongs to neither side (the jet's nozzle lip taught us that one).
+#
+@inline function ramp_outer_state(x, y, obl, w, u8, p8, T8, M8, L, alpha, r_rec, gam, Rgas)
+    phi = ramp_shock_phi(x, y, obl.beta, L, w)
+    #
+    # phi = 0 returns the free stream BIT FOR BIT, not a blend that happens to
+    # evaluate to it: the "top" boundary condition prescribes the free stream and
+    # the IC has to agree with it exactly, which is the lesson of fix 2 above.
+    #
+    recov(T, M) = T*(1.0 + r_rec*0.5*(gam - 1.0)*M*M)
+    phi <= 0.0 && return (u8, 0.0, p8, T8, recov(T8, M8))
+
+    T2 = obl.T21*T8
+    p2 = obl.p21*p8
+    u2 = obl.M2*sqrt(gam*Rgas*T2)                   # |u| behind the shock
+    phi >= 1.0 && return (u2, alpha, p2, T2, recov(T2, obl.M2))
+
+    # PRIMITIVES are blended, never conserved variables: blending rho*E across a
+    # shock this strong gives a pressure that belongs to neither side. That cost
+    # the astrophysical jet two runs.
+    u  = (1.0 - phi)*u8 + phi*u2
+    pp = (1.0 - phi)*p8 + phi*p2
+    TT = (1.0 - phi)*T8 + phi*T2
+    MM = (1.0 - phi)*M8 + phi*obl.M2
+    th = phi*alpha                                  # 0 upstream -> alpha behind
+    return (u, th, pp, TT, recov(TT, MM))
+end
+
+#---------------------------------------------------------------------------------
 # THE INLET DATUM, IN ONE PLACE.
 #
 # user_bc.jl's "inflow" branch and the starting field below both read this, so
@@ -314,6 +445,8 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
     PhysConst = PhysicalConst{Float64}()
     L, α = 0.1, deg2rad(15.0)
     cα, sα = cos(α), sin(α)
+    RAMP_LEN, DOM_H = 0.1, 0.06        # ramp length along the surface, height above it
+    x_end  = L + RAMP_LEN*cα           # ramp15.geo / generate_mesh.py: X_END
 
     Tw  = ramp_Twall()
     r   = sqrt(0.71)                                  # laminar recovery factor
@@ -407,6 +540,30 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
     δfloor = 4.0*h_elem                               # 4 element heights, from THIS mesh
 
     #
+    # THE CORNER SHOCK (see the block above the helpers). Solved from the deck's
+    # OWN Mach number and ramp angle, so it cannot drift from RAMP_MACH or the
+    # geometry, and smeared over two element heights normal to the shock -- the
+    # same rule the astrophysical jet's nozzle lip uses, and for the same reason:
+    # a discontinuity inside an LGL element is a Gibbs oscillation, not a shock.
+    #
+    obl   = ramp_oblique(RAMP_MACH, α, PhysConst.γ)
+    obl_w = 2.0*h_elem
+
+    #
+    # The shock must LEAVE THROUGH THE OUTFLOW, not through the top: "top"
+    # prescribes the free stream, and a shock arriving there would be the fix-2
+    # defect all over again. It exits at x = L + H/tan(beta); check it against the
+    # domain rather than trusting the numbers in the README.
+    #
+    x_shock_top = L + DOM_H/tan(obl.beta)
+    if x_shock_top <= x_end
+        @warn string(" problems/CompEuler/rampCaoEtAl2021_M7: the corner shock reaches the",
+                     " TOP boundary at x = ", x_shock_top, " m, inside the domain (x_end = ",
+                     x_end, " m). The \"top\" condition prescribes the free stream there,",
+                     " so it would fight the shock. Raise the domain or shorten the ramp.")
+    end
+
+    #
     # The inlet datum (see ramp_inlet_state above): the inflow plane carries the
     # profile at s = 0, where delta = delta_floor. Filled HERE, before the time
     # loop can evaluate a boundary condition.
@@ -454,11 +611,20 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
         # isothermal wall identically, everywhere, at t = 0. Only n_wall < 0 --
         # genuinely below the wall contour -- is free stream.
         if s_wall < 0.0 || n_wall < 0.0
-            u, v, T = u∞, v∞, T∞                      # free stream
+            u, v, T, p = u∞, v∞, T∞, p∞               # free stream (below the contour)
         else
             δ  = sqrt(δfloor*δfloor + δref*δref*(s_wall/sref))   # smooth: no kink
-            su, T = ramp_profile_at(n_wall, δ, zt, yyt, T∞, Tw, Taw)
             n_wall < δ && (nbl += 1)
+
+            # THE LOCAL OUTER STATE (see THE CORNER SHOCK above). Taken at the
+            # boundary-layer EDGE (s_wall, δ) for a node inside the layer, and at
+            # the node itself outside it. The two coincide at n_wall == δ, so the
+            # field is continuous across the edge.
+            xe, ye = ramp_edge_point(s_wall, δ, L, cα, sα)
+            ue, θe, pe, Te, Tawe = ramp_outer_state(xe, ye, obl, obl_w, u∞, p∞, T∞,
+                                                    RAMP_MACH, L, α, r, PhysConst.γ,
+                                                    PhysConst.Rair)
+            su, T = ramp_profile_at(n_wall, δ, zt, yyt, Te, Tw, Tawe)
             #-------------------------------------------------------------------
             # DIRECTION: wall-tangent at the wall, HORIZONTAL at the edge of
             # the layer. The turn belongs to the boundary layer, not to the
@@ -504,12 +670,25 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
             # it agrees with the inflow and top Dirichlet conditions to the
             # last bit instead of fighting them.
             #-------------------------------------------------------------------
-            θ    = (x <= L) ? 0.0 : α*(1.0 - su)
-            u, v = su*u∞*cos(θ), su*u∞*sin(θ)
+            # GENERALISED to the local outer state. With no shock (φ = 0) θe = 0,
+            # ue = u∞ and pe = p∞, so these three lines reduce EXACTLY to the
+            # previous θ = α*(1 - su), u = su*u∞*cos θ, p = p∞.
+            if n_wall >= δ
+                # Outer flow: the shock lives HERE, so evaluate it at the node.
+                un, θn, p, T, _ = ramp_outer_state(x, y, obl, obl_w, u∞, p∞, T∞,
+                                                   RAMP_MACH, L, α, r, PhysConst.γ,
+                                                   PhysConst.Rair)
+                u, v = un*cos(θn), un*sin(θn)
+            else
+                # Inside the layer: wall-tangent at the wall, the EDGE direction
+                # at the edge. θwall = 0 on the plate, α on the ramp.
+                θwall = (x <= L) ? 0.0 : α
+                θ     = θe*su + θwall*(1.0 - su)
+                u, v  = su*ue*cos(θ), su*ue*sin(θ)
+                p     = pe        # BL approximation: p constant across the layer
+            end
         end
 
-        # Boundary-layer approximation: p is constant across the layer.
-        p = p∞
         ρ = p/(PhysConst.Rair*T)
         ρE = p/PhysConst.γm1 + 0.5*ρ*(u*u + v*v)
 
@@ -551,6 +730,11 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
                 δfloor, h_elem, δref, sref, δfloor/δref)
         @printf("    inlet datum = the profile at s = 0: u(0) = 0, T(0) = %.1f K (the wall), u(y>=delta_floor) = %.1f m/s (the free stream)\n",
                 Tw, u∞)
+        @printf("    corner shock IN THE STARTING FIELD: beta = %.3f deg (ramp %.1f deg), M2 = %.3f, p2/p1 = %.3f, rho2/rho1 = %.3f, T2 = %.1f K\n",
+                rad2deg(obl.beta), rad2deg(α), obl.M2, obl.p21, obl.r21, obl.T21*T∞)
+        @printf("      smeared over %.4e m = 2 x mesh.Delta_elem_s, normal to the shock; outer flow only (the layer keeps its profile)\n", obl_w)
+        @printf("      it leaves through the OUTFLOW: reaches y = %.3f m above the contour at x = %.4f m, past x_end = %.4f m\n",
+                DOM_H, x_shock_top, x_end)
         if δfloor > δref
             @warn string(" problems/CompEuler/rampCaoEtAl2021_M7: delta_floor = ", δfloor,
                          " m EXCEEDS delta_ref = ", δref, " m, the physical thickness at separation. ",

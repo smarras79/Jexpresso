@@ -11,7 +11,9 @@
 #   JEXPRESSO_RAMP_TEND  final time (default 2e-3, the paper's)
 #   JEXPRESSO_RAMP_CMAX  DynSGS cap coefficient (default 0.1 -- 0.5 is MEASURED
 #                        unstable here: viscous CFL 0.582, died at step 597)
-#   JEXPRESSO_RAMP_HOLD  :dsgs_hold_steps (default 0 -- see the note)
+#   JEXPRESSO_RAMP_HOLD  :dsgs_hold_steps (default 0 -- see the note; the hold holds
+#                        nu at ZERO, so it is the wrong way round for this case)
+#   JEXPRESSO_RAMP_CMIN  :dsgs_Cmin background viscosity floor (default 0.01)
 #---------------------------------------------------------------------------------
 _ramp_mesh() = String(lowercase(strip(get(ENV, "JEXPRESSO_RAMP_MESH", "coarse"))))
 # Final time. JEXPRESSO_RAMP_STEPS is the one to reach for on a diagnostic run:
@@ -30,6 +32,7 @@ function _ramp_tend()
 end
 _ramp_cmax() = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_CMAX", "")), 0.1)
 _ramp_hold() = something(tryparse(Int,     get(ENV, "JEXPRESSO_RAMP_HOLD", "")), 0)
+_ramp_cmin() = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_CMIN", "")), 0.01)
 
 # mesh -> (file, Delta_t). Both grids are UNSTRETCHED (the stretching is what
 # this fork exists to avoid, see the mesh block); they differ by 2x in the
@@ -530,6 +533,22 @@ function user_inputs()
         # not what killed it. It is off because it costs nothing and because every
         # measurement on this family says off.
         :dsgs_hold_steps      => _ramp_hold(),
+        #
+        # :dsgs_Cmin -- A BACKGROUND VISCOSITY FLOOR, and the right way round.
+        #
+        # SGS.jl:1500 computes mu_fl = Cmin*h*rho_max*w_max and takes
+        # mu = max(mu_fl, min(mu_cap, mu_res)), so the floor applies even when the
+        # residual sensor sees nothing. That is exactly the gap this case falls
+        # into: the sensor is seeded from the initial condition and needs a
+        # developed gradient before it reports one, while a Mach-7.7 stream over a
+        # cold wall has its most violent steps FIRST. The startup hold is the
+        # opposite instrument -- it holds nu at ZERO (rhs.jl:220) -- which is why
+        # it stays 0 here and why turning it up would make this worse.
+        #
+        # 0.01 is a tenth of :dsgs_Cmax, so the floor costs a viscous CFL of about
+        # 0.002 on the coarse grid at dt = 4e-9: negligible against the ~0.4 an
+        # explicit 2D step carries, but not zero on step one.
+        :dsgs_Cmin            => _ramp_cmin(),
         # Made EXPLICIT here, not because the values change -- both are the
         # kernel defaults -- but because they are the two DynSGS knobs that
         # were got wrong during the Mach-7 debugging and a reader of this

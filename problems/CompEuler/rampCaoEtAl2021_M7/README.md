@@ -226,6 +226,126 @@ the production grid is unchanged to three digits.
 
 ---
 
+## The corner shock, in the starting field
+
+The `C_max = 0.1` run above got further and failed differently, and the failure
+named its own cause. First repair at `(0.11635148, 0.00648136)` on **RHS call 287
+(step 57)** — convert that to height above the wall and it is **2.1000 mm above the
+ramp surface** at `s = 117 mm`, where `δ = 2.2835 mm`: inside the element holding
+the boundary-layer edge, 16 mm along the ramp.
+
+I checked the profile for a slope kink at `n = δ` and **there is none** (`su → 1`
+with `d(su)/dn → 0`, continuous). The starting field was clean there. What was
+missing was the **shock**.
+
+The IC carried the undisturbed free stream everywhere outside the layer — including
+over the ramp, where a *horizontal* stream is pointed into a wall inclined at 15°.
+Measured wall-normal velocity in the outer flow at `(0.170, 0.020)`:
+
+```
+OLD  -446.6 m/s      straight into the wall
+NEW     +0.0 m/s
+```
+
+That is the same 446 m/s magnitude as the fix-2 defect at the top boundary, except
+it filled the whole outer region of block B. There is no oblique shock in that
+field and the geometry requires one, so the solution was not even approximately a
+solution on block B at `t = 0`.
+
+### What the repair then did, and why it is not the villain
+
+```
+momentum-scaled 1127622 | ρ-floor 0 | energy-RAISED 0 | injected: mass 0.0, energy 0.0
+```
+
+Exactly conserving — **unlike** the astro jet, where `energy-RAISED` dominated. But
+the repair fixes `p < p_min` by *scaling momentum at fixed* `ρE`, which converts
+kinetic energy into heat. By step 280 it had run 1 127 622 node-visits = **2.60× the
+whole domain** (433 341 nodes), engagement rate growing 29.7 → 168 → 805 per RHS
+call. The result:
+
+| step | 100 | 200 | 300 | 400 | 500 |
+|---|---|---|---|---|---|
+| T from `max c` | 567 K | 2316 K | 4038 K | 5120 K | **7882 K** |
+| `max ν` (m²/s) | 0.099 | 0.115 | 0.305 | 0.636 | 0.536 |
+| viscous CFL | 0.147 | 0.171 | **0.455** | **0.948** | **0.799** |
+
+`T_aw = 1374 K` is the ceiling; step 200 already doubles it. That heat feeds
+straight back into the DynSGS cap through `w_max = |u| + √(γT)`, so `ν` climbs, the
+viscous CFL passes the ~0.4 an explicit 2D step carries, and it dies at step 517 —
+**with no repair at all after step 280**, because `p_min = 7.6e-4 Pa` is absolute
+and nothing trips an absolute floor once the field is at thousands of kelvin. The
+field goes *valid* and wrong.
+
+### The fix
+
+`initialize.jl` now solves the **weak oblique-shock relation for the deck's own
+`RAMP_MACH` and ramp angle** and paints it into the IC:
+
+| | |
+|---|---|
+| `β` | **21.055°** (ramp 15°, Mach angle 7.46°) |
+| `M₂` | 4.651 |
+| `p₂/p₁` | 8.762 → 6658.9 Pa |
+| `ρ₂/ρ₁` | 3.629 |
+| `T₂` | **301.8 K** (comfortably under `T_aw`) |
+
+Two rules, and the second is the one that matters:
+
+* **outside the layer** (`n ≥ δ`) the node takes the free stream above the shock
+  line and the post-shock state below it, blended over `2·mesh.Δelem_s` normal to
+  the shock — the astro jet's nozzle-lip rule, because a discontinuity inside an
+  LGL element is a Gibbs oscillation, not a shock;
+* **inside the layer** (`n < δ`) the profile is scaled to the state at the layer
+  **edge** `(s_wall, δ)`, not at the node.
+
+The second rule exists because the shock leaves the corner only **6.06° above the
+ramp surface**, so for the first ~22 mm of ramp it sits *inside* the boundary layer:
+
+| `s−L` (mm) | 2 | 5 | 10 | 20 | 30 | 50 | 96 |
+|---|---|---|---|---|---|---|---|
+| shock `n` (mm) | 0.21 | 0.53 | 1.06 | 2.12 | 3.18 | 5.30 | 10.18 |
+| `δ` (mm) | 2.18 | 2.20 | 2.23 | 2.31 | 2.37 | 2.51 | 2.79 |
+| | *in* | *in* | *in* | *in* | out | out | out |
+
+and that region is the viscous interaction, the separation bubble and the
+separation/reattachment shocks this paper is **about** — not an inviscid oblique
+shock. Painting one there would be inventing the answer. So the layer keeps its
+profile and only its edge state follows the shock.
+
+**Verified**, with Julia 1.11.9: upstream of the corner and above the shock the
+outer state is the free stream *bit for bit* (`===`, not a blend that rounds to
+it — the `top` condition prescribes exactly that); well below the shock `θ = α` to
+1e-12 and `p = p₂` to 1e-12; `φ` is monotone along the shock normal and reaches 0
+and 1 exactly at ±2 mm; `ramp_edge_point` inverts the deck's own `(s,n)` map to
+0 (so the layer-edge and node states coincide at `n = δ` and the field is
+continuous across the edge); the shock leaves through the **outflow**, reaching
+`y = 0.06` above the contour at `x = 0.2559 m` against `x_end = 0.1966 m`, and
+`initialize.jl` warns if a future grid changes that; and with `φ = 0` the three
+assembled lines reduce *exactly* to the previous `θ = α(1−su)`, `u = su·u_∞ cos θ`,
+`p = p_∞`, so every earlier invariant (inlet datum, wall, top) still holds.
+
+### `:dsgs_Cmin`, and why the startup hold is the wrong way round
+
+`SGS.jl:1500` takes `μ = max(μ_fl, min(μ_cap, μ_res))` with
+`μ_fl = C_min·h·ρ_max·w_max`, so a floor applies **even when the residual sensor
+sees nothing**. That is the gap this case falls into: the sensor is seeded from the
+IC and needs a developed gradient, while a Mach-7.7 stream over a cold wall has its
+most violent steps *first*. `:dsgs_Cmin => 0.01` (a tenth of `C_max`) costs a
+viscous CFL of about 0.002 — negligible against 0.4, but not zero on step one.
+
+The startup hold is **not** the instrument: `rhs.jl:220` holds the coefficient **at
+zero** for its first steps. Turning it up would integrate exactly the steps that
+need dissipation with none at all. `:dsgs_hold_steps` stays `0`.
+
+A time ramp on the inflow is also not the instrument, which is worth recording
+because it is the obvious thing to reach for after the jet. The starting field
+already equals the inflow datum on `x = 0` exactly (verified), so the inflow was
+never the discontinuity — the IC lacking a shock was, and no boundary condition can
+ramp that away.
+
+---
+
 ## The `C_max` correction, and what it does to `Δt`
 
 The `Δt` block derives everything from `ν_cap = C_max·Δ_elem·(|u|+c)` and
@@ -321,6 +441,8 @@ JEXPRESSO_RAMP_STEPS run this many TIME STEPS, converted with the selected mesh'
 JEXPRESSO_RAMP_DT    overrides the per-mesh Δt
 JEXPRESSO_RAMP_TEND  final time (default 2e-3, the paper's)
 JEXPRESSO_RAMP_CMAX  DynSGS cap (default 0.1; 0.5 measured unstable -- see above)
+JEXPRESSO_RAMP_CMIN  DynSGS background floor (default 0.01 -- see above; this is
+                     the knob the startup hold is NOT)
 JEXPRESSO_RAMP_HOLD  :dsgs_hold_steps (default 0 — ffs_step measures the hold as
                      fatal on an impulsively started wall case)
 ```
