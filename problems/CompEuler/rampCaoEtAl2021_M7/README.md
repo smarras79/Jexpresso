@@ -147,3 +147,200 @@ the free-stream banner reports back what you chose. Note that everything
 else in the case (`δ_ref = 1.38 mm` at `s = 59 mm`, `T_w = 293 K`, the mesh)
 is calibrated on 7.7, so a lower Mach is a numerics experiment, not the
 paper's flow.
+
+---
+
+## Starting-field fix 3: the inlet datum, and the wall line (carried over from the MHD jet)
+
+`problems/MHD/astroJetWuShu2018` is a Mach 800 magnetized jet whose gas pressure
+is 5.6 ppm of its total energy. Getting it to run produced one lesson that turns
+out to be this case's remaining defect, stated twice in this very directory and
+then left:
+
+> **A Dirichlet condition must agree with the field it is handed** — with its free
+> neighbours in space, and with the initial condition at `t = 0`. Where it does
+> not, the discretization sees a discontinuity it cannot represent, and no amount
+> of viscosity repairs it.
+
+On the jet that showed up as a repair at `(−0.075, 0)` on **RHS call 3** — on the
+boundary, before anything could propagate — and then, once the first jump was
+fixed, at `(−0.05, 0.025)` on **RHS call 3** again: a second jump, in time rather
+than in space. Both were boundary data fighting the interior.
+
+Fix 2 above diagnosed exactly this, for the top boundary, and called the inflow
+case **"inherent to the no-strip choice"**. It is not inherent. Three measured
+disagreements, all now closed:
+
+### (i) The inflow plane carried the bare free stream down onto the wall
+
+No upstream strip means the inflow plane **is** the leading edge. The starting
+field took `s_wall = -1` on the `x = 0` column, forcing the free-stream branch,
+and `user_bc.jl` clamped the same column to the free stream — while `"wall"`
+clamped `(0,0)` to `u = v = 0`, `T = 293 K`. So along `x = 0`:
+
+| node | datum | |
+|---|---|---|
+| `y = 0` | `u = 0`, `T = 293 K` | Dirichlet (`"wall"`) |
+| `y = 5.18e-5` | `u = 1725.6 m/s`, `T = 125 K` | Dirichlet (`"inflow"`) |
+
+**1726 m/s and a 168 K inversion between two clamped nodes.** That is fix 2's
+"446 m/s shear across 2.58e-5 m held open by a Dirichlet condition" at 3.9× the
+velocity — and `T` fell *away* from a hot wall, which no boundary layer does.
+
+**Fixed:** the inflow plane carries the same laminar profile the interior does,
+at `s = 0`, where `δ = δ_floor`. `ramp_profile_at(0, δ, …)` returns `su = 0` and
+`T = T_w` *exactly*, so the inlet datum at the wall **is** the no-slip isothermal
+wall; at `y ≥ δ_floor` it returns the free stream exactly, so it agrees with
+`"top"` and the interior. One function, `ramp_inlet_state()` in `initialize.jl`,
+is read by both the boundary condition and the starting field, so they cannot
+drift apart again. Measured on the coarse grid: the velocity jump at the first LGL
+node above the wall falls **1725.6 → 143.0 m/s, 12.1×**, and `T` now rises off
+the 293 K wall toward `T_aw = 1374 K` instead of dropping to 125 K.
+
+This is what the paper's 1 mm strip was for, done without the strip — and without
+the strip's own cost, the worst cell on the grid.
+
+### (ii) The whole wall line started at the free stream
+
+Worse, and not previously noticed: the starting field tested `n_wall <= 0.0` for
+its free-stream branch, and `n_wall == 0` **is the wall**. So every node on the
+plate and the ramp began at 1725.6 m/s and 125 K and was clamped to 0 m/s and
+293 K on the first RHS evaluation — an impulsive start along the *entire* wall,
+not just at the leading edge. The test is now strict, so `n_wall == 0` takes the
+profile and the starting field satisfies the wall condition identically at `t = 0`.
+
+### (iii) `δ_floor` was hard-coded to one mesh's element height
+
+`δfloor = 6.0e-4`, commented "4 element heights (0.06/401)" — true of
+`ramp15_uniform.msh` and of no other grid. On the graded `ramp15.msh` it is 13
+element heights; on anything coarser it is a *fraction* of one, which is the thing
+the floor exists to prevent, and nothing would have said so.
+
+It now comes from **`mesh.Δelem_s`** — `MPI.Allreduce(minimum(Δelem), MIN)`, the
+globally smallest element, the same quantity the CFL report prints — so every rank
+gets the same floor. **`mesh.nelem` would not do: it is rank-local**, and on 64
+ranks each rank would pick a different boundary-layer thickness. (That is not
+hypothetical; it is the bug the jet's lip smoothing hit first.) On
+`ramp15_uniform.msh` it evaluates to `5.985e-4`, i.e. the `6.0e-4` it replaces, so
+the production grid is unchanged to three digits.
+
+---
+
+## The `C_max` correction, and what it does to `Δt`
+
+The `Δt` block derives everything from `ν_cap = C_max·Δ_elem·(|u|+c)` and
+concludes that the implied diffusion number is `5.8·C_max` times the advective
+CFL — which is why `:dsgs_Cmax` was lowered to `0.1`.
+
+**That is not what the kernel computes.** `_dsgs_2d_energy!` (`SGS.jl`) caps on
+
+```
+h = Δelem[ie]/ngl          μ_cap = C_max · h · ρ_max · w_max
+```
+
+i.e. `Δ_elem` **already divided by the polynomial count**, and a *dynamic* cap, so
+`ρ` cancels in the parabolic limit. The kinematic cap is `C_max·(Δelem/5)·(|u|+c)`
+— **five times smaller** than the block assumes. So `5.8` is really `5.8/5 = 1.16`,
+and the table of `Δt` values is 5× too conservative. Measured against the kernel's
+own numbers, uniform grid, `Δt = 1e-9`:
+
+| `C_max` | diffusion number | advective CFL |
+|---|---|---|
+| `0.1` | `0.0087` | `0.0755` |
+| `0.5` | `0.0437` | `0.0755` |
+
+`C_max = 0.5` — Nazarov's parameter-free value — costs a diffusion number of
+**0.044**, not the ~2 the old factor implied. It has been restored. The cap was
+given up for nothing, on a case whose difficulty is too *little* dissipation at a
+singularity.
+
+The same correction frees `Δt`. And the measured ladder ("5.0e-9 died at step 3
+and 1.0e-9 ran 304 steps") was taken against a starting field that was illegal at
+the inflow plane — a death at step 3 at CFL 0.19 is not a Courant violation, it is
+that datum — **so it has to be re-measured now.** The per-mesh defaults are
+deliberately conservative so the first run after these fixes tests the fixes.
+
+---
+
+## The coarse diagnostic grid
+
+`JEXPRESSO_RAMP_MESH` selects it, and `Δt` moves **with** it:
+
+| grid | elements | `dy` | LGL gap | `Δt` | CFL | diff. no. (`C_max=0.5`) | steps to `2e-3` |
+|---|---|---|---|---|---|---|---|
+| `coarse` 135×200 **(default)** | 27 000 | `3.00e-4` | `5.18e-5` | `4e-9` | 0.151 | 0.087 | 500 000 |
+| `uniform` 269×401 | 107 869 | `1.496e-4` | `2.584e-5` | `1e-9` | 0.076 | 0.044 | 2 000 000 |
+
+4× fewer elements **and** 4× fewer steps — **16× cheaper per unit physical time**,
+which is what makes this case something one can iterate on. Both grids are
+unstretched (the stretching is what this fork exists to avoid), and they sit at the
+same operating point, so only the resolution differs.
+
+```
+python3 ../rampCaoEtAl2021/generate_mesh.py \
+        --nx-plate 69 --nx-ramp 66 --ny 200 --py 1.0 -o ramp15_coarse.msh
+```
+
+**What the coarse grid costs:** `δ_floor` is 4 element heights = `1.2e-3 m`
+against `δ_ref = 1.38e-3 m` at separation, so the boundary layer is
+floor-dominated over the whole plate. **It is a stability test, not a prediction
+of the separation bubble.** `initialize.jl` prints the `floor/ref` ratio every run
+and warns if the floor exceeds `δ_ref`. Go to `uniform` once it survives.
+
+### Other knobs
+
+```
+JEXPRESSO_RAMP_MESH  coarse (default) | uniform
+JEXPRESSO_RAMP_DT    overrides the per-mesh Δt
+JEXPRESSO_RAMP_TEND  final time (default 2e-3)
+JEXPRESSO_RAMP_CMAX  DynSGS cap (default 0.5)
+JEXPRESSO_RAMP_HOLD  :dsgs_hold_steps (default 0 — ffs_step measures the hold as
+                     fatal on an impulsively started wall case)
+```
+
+### Reading the next run
+
+The output cadence is now built **from `Δt`**, so "every 100 steps" stays every 100
+steps when the mesh changes; hard-coded times would have become every 25 steps on
+the coarse grid.
+
+* **`GLOBAL first repair at (x, y) … on RHS call N`.** `N ≤ 5` is the *first time
+  step*: a boundary datum, not propagation. `(0, 0)` or the wall line means an
+  inlet/wall datum is still inconsistent. A repair that has moved to the
+  separation shock or the reattachment shock is physics, and the fixes above have
+  done their job.
+* **`injected energy`** against the domain's own energy. Much larger means the
+  repair wrote the answer, not a correction to it.
+* **`Viscous CFL` / `max ν`** against `C_max·(Δelem/5)·(|u|+c)`. Equal means the
+  cap binds and `C_max` is the lever; below it means `:dsgs_CR` binds and raising
+  `C_max` does nothing. That line is already MPI-reduced and printed by rank 0, so
+  it needs no debug flag — and `JEXPRESSO_DSGS_DEBUG` is **not** worth setting on a
+  many-rank run, because its `@printf` in `SGS.jl` has no rank guard and prints 64
+  interleaved streams of rank-local numbers.
+* `:dsgs_norms => "domain"` does two `Allreduce` per RHS call, so **one `Inf`
+  anywhere becomes a `NaN` in `ν` on every element of every rank in one step**.
+  When the abort says 100 % of the field is non-finite, that is this mechanism: the
+  failure was local and the reduction globalized it. The first-repair coordinate is
+  the locator, not the field.
+
+### Verified, and not
+
+Checked with Julia 1.11.9: all six `user_*.jl`/`initialize.jl` parse and
+**execute**; the deck returns the coarse mesh paired with `Δt = 4e-9`, `C_max = 0.5`,
+`hold = 0`, and a cadence whose first frames are at steps 0/100/200/300;
+`JEXPRESSO_RAMP_MESH=uniform` moves `Δt` to `1e-9` and an unknown name errors;
+`ramp_inlet_state` errors before `initialize` fills it; the inlet datum is
+`u = 0, ρE = ρ·c_v·T_w` at `y = 0` (identical to the wall condition) and exactly
+the free stream at `y ≥ δ_floor`, with `p = p_∞` at all 501 heights tested and
+`u(y)` monotone; the starting field equals the inlet datum at every height on
+`x = 0` and satisfies the wall condition at a wall node; the largest `ρu` step
+between `x = 0` and the first interior column is `0.009` against the free stream's
+`36.6`; and the four boundary tags do what they say.
+
+**Not** verified: no time integration. The ~100-package dependency set is not
+installable in the environment this was prepared in, so nothing exercised `rhs!`,
+the DSGS kernel or the positivity repair on this case. The coarse mesh was
+validated structurally (all nodes used, all quads positively oriented, extents,
+the five physical names including `"domain"`, boundary counts scaling exactly) and
+comes from the same generator as the two shipped meshes with only the resolution
+constants changed — but it has not been read by GridapGmsh here.

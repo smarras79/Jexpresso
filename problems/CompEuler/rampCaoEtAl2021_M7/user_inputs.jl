@@ -1,3 +1,62 @@
+#---------------------------------------------------------------------------------
+# Overrides, all optional, all read once. The mesh and the time step move
+# TOGETHER (see RAMP_MESHES) because Delta_t is set by the wall-normal spacing:
+# choosing a grid and keeping the other grid's Delta_t is how a run silently
+# changes its Courant number instead of its resolution.
+#
+#   JEXPRESSO_RAMP_MESH  "coarse" (default) | "uniform"
+#   JEXPRESSO_RAMP_DT    time step, overriding the per-mesh default
+#   JEXPRESSO_RAMP_TEND  final time (default 2e-3, the paper's)
+#   JEXPRESSO_RAMP_CMAX  DynSGS cap coefficient (default 0.5 -- see the note)
+#   JEXPRESSO_RAMP_HOLD  :dsgs_hold_steps (default 0 -- see the note)
+#---------------------------------------------------------------------------------
+_ramp_mesh() = String(lowercase(strip(get(ENV, "JEXPRESSO_RAMP_MESH", "coarse"))))
+_ramp_tend() = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_TEND", "")), 2.0e-3)
+_ramp_cmax() = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_CMAX", "")), 0.5)
+_ramp_hold() = something(tryparse(Int,     get(ENV, "JEXPRESSO_RAMP_HOLD", "")), 0)
+
+# mesh -> (file, Delta_t). Both grids are UNSTRETCHED (the stretching is what
+# this fork exists to avoid, see the mesh block); they differ by 2x in the
+# wall-normal spacing and ~2x in the streamwise, and the Delta_t beside each puts
+# them at the SAME operating point:
+#
+#   grid              elements   dy        LGL gap    dt      CFL     diff.no(Cmax=.5)
+#   uniform 269x401    107 869   1.496e-4  2.584e-5   1e-9    0.076   0.044
+#   coarse  135x200     27 000   3.000e-4  5.180e-5   4e-9    0.151   0.087
+#
+# so the coarse grid is 4x fewer elements AND 4x fewer steps -- 16x cheaper per
+# unit physical time -- at a Courant number still only half the production
+# grid's headroom. Its cost is the boundary layer: delta_floor = 4 element
+# heights = 1.2e-3 m against delta_ref = 1.38e-3 m at separation, so the layer is
+# floor-dominated over the whole plate and the coarse grid is a STABILITY test,
+# not a prediction of the separation bubble. initialize.jl prints that ratio and
+# warns when the floor exceeds delta_ref.
+if !@isdefined(RAMP_MESHES)
+    const RAMP_MESHES = Dict(
+        "coarse"  => ("ramp15_coarse.msh",  4.0e-9),
+        "uniform" => ("ramp15_uniform.msh", 1.0e-9))
+end
+
+# Output times built from Delta_t: every 100 steps to step 2,000, every 1,000 to
+# step 20,000, then every 25,000 -- the shape the front-loading note below asks
+# for, expressed in STEPS so it survives a change of mesh or Delta_t.
+function _ramp_outtimes(dt, tend)
+    t = vcat(collect(0.0 : 100*dt : 2_000*dt),
+             collect(2_100*dt : 1_000*dt : 20_000*dt),
+             collect(25_000*dt : 25_000*dt : tend))
+    return sort(unique(filter(x -> x <= tend, t)))
+end
+
+function _ramp_mesh_entry()
+    k = _ramp_mesh()
+    haskey(RAMP_MESHES, k) || error(string(" problems/CompEuler/rampCaoEtAl2021_M7: ",
+        "JEXPRESSO_RAMP_MESH=\"", k, "\" is not one of ",
+        join(sort(collect(keys(RAMP_MESHES))), ", "), "."))
+    return RAMP_MESHES[k]
+end
+_ramp_gmsh() = string("./problems/CompEuler/rampCaoEtAl2021/", _ramp_mesh_entry()[1])
+_ramp_dt()   = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_DT", "")), _ramp_mesh_entry()[2])
+
 function user_inputs()
 
     inputs = Dict(
@@ -154,7 +213,7 @@ function user_inputs()
         # solution has converged; the 2D bubble itself settles in well
         # under half of it.  Watch the separation and reattachment points
         # in the output and extend with :lrestart if they are still moving.
-        :tend                 => 2.0e-3,
+        :tend                 => _ramp_tend(),
         :lrestart             => false,
         :restart_time         => 0.0,
         #
@@ -202,7 +261,44 @@ function user_inputs()
         # 1.0e-9 is that with room to spare.  It is MEASURED, not derived:
         # 5.0e-9 died at step 3 and 1.0e-9 ran 304 steps before dying at the
         # strip, which is the cell this deck no longer has.
-        :Δt                   => 1.0e-9,
+        #
+        # CORRECTION TO THE ANALYSIS ABOVE, and it changes both Cmax and Delta_t.
+        #
+        # The formula this block uses, nu_cap = Cmax*Delem*(|u|+c), is NOT what the
+        # kernel computes. _dsgs_2d_energy! (SGS.jl) caps on
+        #
+        #     h = Delem[ie]/ngl        and    mu_cap = Cmax * h * rho_max * w_max
+        #
+        # i.e. Delem ALREADY divided by the polynomial count, and a DYNAMIC cap, so
+        # rho cancels in the parabolic limit and the kinematic cap is
+        # Cmax*(Delem/5)*(|u|+c) -- FIVE TIMES SMALLER than the block above assumes.
+        # Verified against SGS.jl, and it is the same misreading that the sibling
+        # problems/MHD/astroJetWuShu2018 ran into from the other direction.
+        #
+        # So the "5.8*Cmax times the advective CFL" above is really 5.8/5 = 1.16
+        # times it, and the table of dt values is 5x too conservative. Measured
+        # against the kernel's own numbers, on the uniform grid at dt = 1e-9:
+        #
+        #   Cmax   diffusion number     advective CFL
+        #   0.1    0.0087               0.0755
+        #   0.5    0.0437               0.0755
+        #
+        # Cmax = 0.5 -- Nazarov's parameter-free value -- costs a diffusion number
+        # of 0.044, not the ~2 the old factor implied. The cap was given up for
+        # nothing, on a case whose whole difficulty is that it has too little
+        # dissipation at a singularity. It is restored below.
+        #
+        # ON Delta_t. The measured ladder ("5.0e-9 died at step 3 and 1.0e-9 ran
+        # 304 steps") was taken against a starting field that was ILLEGAL at the
+        # inflow plane -- see initialize.jl's ramp_inlet_state note -- and a death
+        # at step 3 at CFL 0.19 is not a Courant violation, it is that datum. So
+        # the ladder has to be re-measured now, and the per-mesh defaults in
+        # RAMP_MESHES are deliberately conservative (CFL 0.08 and 0.15) so that
+        # the first run after the inlet fix tests the inlet fix and nothing else.
+        # The headroom, once it survives: CFL 0.30 is dt = 4e-9 on the uniform
+        # grid and 8e-9 on the coarse one, which is 500k and 250k steps for the
+        # full tend instead of 2,000,000.
+        :Δt                   => _ramp_dt(),
         # OUTPUT CADENCE IS FRONT-LOADED, and that is deliberate.
         # (0:2.5e-5:2.0e-3) put the first output after t = 0 at t = 2.5e-5,
         # which at :Δt => 1e-9 is 25,000 steps -- and the positivity repair
@@ -213,9 +309,14 @@ function user_inputs()
         # so the leading-edge/wall region can be watched degrade frame by
         # frame; the tail is the original cadence for a run that survives.
         # ~117 frames in total, so this costs disk, not wall clock.
-        :diagnostics_at_times => vcat(0.0:1.0e-7:2.0e-6,     # every 100 steps
-                                      3.0e-6:1.0e-6:2.0e-5,  # every 1,000 steps
-                                      2.5e-5:2.5e-5:2.0e-3), # every 25,000 steps
+        #
+        # The cadence is now built FROM Delta_t, so "every 100 steps" stays every
+        # 100 steps when the mesh (and with it Delta_t) changes. Hard-coded times
+        # would have become every 25 steps on the coarse grid's 4e-9 -- 4x the
+        # frames for no reason -- and every 400 on a grid four times finer, which
+        # is how the first version of this deck came to have no frame at all
+        # before the failure.
+        :diagnostics_at_times => _ramp_outtimes(_ramp_dt(), _ramp_tend()),
         # Wall-clock note, not a setting: 2.0e-3 s at 1e-9 is 2,000,000
         # steps on 16,140 elements, about 380 core-hours (see README).
         # A long silence between the CFL/VTK lines is the run working, not a
@@ -368,7 +469,37 @@ function user_inputs()
         # 5x in :Δt. It lowers the CAP only -- the residual coefficient
         # itself is untouched, so this is a bound on how much artificial
         # dissipation the sensor may apply, not a change to the sensor.
-        :dsgs_Cmax            => 0.1,
+        # RESTORED TO NAZAROV'S 0.5. The 0.1 was the answer to a factor 5.8 that
+        # is really 1.16, because the kernel caps on Delem/ngl and not on Delem
+        # (the full correction is in the Delta_t block above, verified against
+        # _dsgs_2d_energy! in SGS.jl). At 0.5 the diffusion number on the uniform
+        # grid at dt = 1e-9 is 0.044, and on the coarse grid at 4e-9 it is 0.087 --
+        # nowhere near the ~0.5 where the explicit step stops carrying the
+        # diffusion. This case is dissipation-starved at a singularity, so giving
+        # up 5x of the cap for nothing was expensive.
+        #
+        # JEXPRESSO_RAMP_CMAX overrides. If a run survives and the shocks look
+        # over-damped, lower it; if it dies with max nu AT the cap (compare the
+        # CFL block's "max nu" with Cmax*(Delem/5)*(|u|+c) -- that line is already
+        # MPI-reduced and printed by rank 0, so it needs no debug flag), the cap is
+        # binding and this is the knob. If max nu is BELOW the cap, :dsgs_CR is the
+        # binding one instead and raising this does nothing.
+        :dsgs_Cmax            => _ramp_cmax(),
+        # STARTUP HOLD OFF, for the reason problems/CompEuler/ffs_step turns it off
+        # and measures: that deck "runs this case to t = 8e-3; with the hold on it
+        # dies at 1.46e-3, in that corner". The hold exists because on SMOOTH data
+        # the BDF2 seeded from the initial condition makes the residual the whole
+        # flux divergence, so the sensor reads a resolved field as unresolved and
+        # pins nu at its cap on step one. This initial condition is not that: a
+        # Mach-7.7 stream against a cold no-slip wall has its most violent steps
+        # FIRST, at the leading edge, and holding nu at zero through them
+        # integrates exactly the steps that need dissipation with none at all.
+        #
+        # It was at the kernel default of 2 here, which is 10 RHS calls -- and the
+        # positivity repair on this case engages at RHS call 437, so the hold is
+        # not what killed it. It is off because it costs nothing and because every
+        # measurement on this family says off.
+        :dsgs_hold_steps      => _ramp_hold(),
         # Made EXPLICIT here, not because the values change -- both are the
         # kernel defaults -- but because they are the two DynSGS knobs that
         # were got wrong during the Mach-7 debugging and a reader of this
@@ -426,7 +557,7 @@ function user_inputs()
         # ramp15_uniform.msh are 9.6 MB together and identical to the
         # originals, so this deck reads them from the case it was forked
         # from.  Regenerate them there (`python3 generate_mesh.py`).
-        :gmsh_filename        => "./problems/CompEuler/rampCaoEtAl2021/ramp15_uniform.msh",
+        :gmsh_filename        => _ramp_gmsh(),
         #
         # DIAGNOSTIC GRID, no vertical stretching.  ramp15_uniform.msh is the
         # same geometry with a UNIFORM wall-normal distribution: 401 elements
@@ -448,6 +579,26 @@ function user_inputs()
         # uniform grid fine enough at the wall has to carry that spacing all
         # the way to H = 60 mm.  :Δt => 1.0e-9 runs it unchanged (the limits
         # relax by ~5x on this grid); up to ~4e-9 should hold.
+        #
+        # AND A COARSE ONE, which is the default (JEXPRESSO_RAMP_MESH=uniform for
+        # the one above). ramp15_coarse.msh is the same geometry and the same
+        # unstretched distribution at 135 x 200 = 27,000 elements, generated by the
+        # same script:
+        #
+        #   python3 generate_mesh.py --nx-plate 69 --nx-ramp 66 --ny 200 --py 1.0 \
+        #           -o ramp15_coarse.msh
+        #
+        # 4x fewer elements and, at the Delta_t paired with it in RAMP_MESHES, 4x
+        # fewer steps: 16x cheaper per unit physical time, which is what makes this
+        # case something one can iterate on at all. Every failure so far has been
+        # in the first few hundred steps, so a short run on this grid tests the
+        # thing in question; the uniform grid is for once it survives.
+        #
+        # What it costs: delta_floor is 4 element heights = 1.2e-3 m against
+        # delta_ref = 1.38e-3 m at separation, so the boundary layer is
+        # floor-dominated over the whole plate. The coarse grid is a STABILITY
+        # test, not a prediction of the separation bubble. initialize.jl prints the
+        # floor/ref ratio every run and warns if the floor exceeds delta_ref.
         #---------------------------------------------------------------------------
         # Plotting
         #---------------------------------------------------------------------------

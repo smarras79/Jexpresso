@@ -10,12 +10,24 @@
 #   "outflow"   right boundary, x = x_end         extrapolation
 #   "wall"      bottom (plate and ramp)           no slip, isothermal
 #
-# Free stream (inflow and top).  "The free stream condition is also
-# prescribed at the upper computational boundary" -- Section 2.3.  At
-# M = 7.7 every characteristic enters through the left boundary, so the
-# whole conservative state is prescribed there; the top is far enough from
-# the shock system (see ramp15.geo) that prescribing it there is a
-# statement about the undisturbed stream, not about the solution.
+# Free stream (top).  "The free stream condition is also prescribed at the
+# upper computational boundary" -- Section 2.3.  The top is far enough from the
+# shock system (see ramp15.geo) that prescribing it there is a statement about
+# the undisturbed stream, not about the solution.
+#
+# Inflow.  At M = 7.7 every characteristic enters through the left boundary, so
+# the whole conservative state is prescribed there -- but it is the LAMINAR
+# PROFILE at s = 0, not the bare free stream, and it comes from
+# ramp_inlet_state() in initialize.jl so that the starting field and this
+# condition cannot disagree.  The full argument is on that function; the short
+# version is that this deck has no upstream strip, so the inflow plane IS the
+# leading edge, and clamping the bare free stream there put 1726 m/s and 125 K
+# one spacing above a wall node clamped to 0 m/s and 293 K -- two Dirichlet
+# conditions fighting across dy = 1.5e-4 m.  The profile returns su = 0 and
+# T = T_w exactly at y = 0, so the inlet datum AGREES with the wall, and su = 1
+# with T = T_inf for y >= delta_floor, so it agrees with the top and the
+# interior.  The free stream is still what the top gets, and the profile returns
+# precisely it there.
 #
 # Outflow.  "An extrapolation condition is used at the outflow boundary".
 # The flow leaves supersonically along the entire boundary except inside
@@ -52,16 +64,30 @@
 # the plate, where the boundary layer starts and where the whole
 # viscous-interaction pressure gradient of figure 2(b) originates -- so the
 # inflow branch skips that node and lets the wall have it, deterministically.
+#
+# With the profile inlet that skip no longer DECIDES anything: both conditions
+# now ask for u = v = 0 and T = T_w at that node, and differ only in rho, which
+# the wall leaves to the interior.  It is kept because determinism at a node two
+# conditions claim is worth having on its own, and because it states which
+# condition owns the node.
 #---------------------------------------------------------------------------------
 
 function user_bc_dirichlet!(q, coords, t::AbstractFloat, tag::String,
                             qbdy::AbstractArray, nx, ny, qe, ::TOTAL)
 
-    if tag == "inflow" || tag == "top"
+    if tag == "inflow"
         # The leading edge belongs to the wall, not to the inflow (see above).
-        if tag == "inflow" && coords[2] < 1.0e-12
+        if coords[2] < 1.0e-12
             return nothing
         end
+        # The laminar profile at s = 0, shared with the starting field.
+        ρ, ρu, ρv, ρE = ramp_inlet_state(coords[2])
+        qbdy[1] = ρ
+        qbdy[2] = ρu
+        qbdy[3] = ρv
+        qbdy[4] = ρE
+
+    elseif tag == "top"
         ρ∞, u∞, v∞, p∞, T∞, ρE∞ = ramp_freestream()
         qbdy[1] = ρ∞
         qbdy[2] = ρ∞*u∞
