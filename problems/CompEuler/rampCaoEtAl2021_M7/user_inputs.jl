@@ -6,12 +6,27 @@
 #
 #   JEXPRESSO_RAMP_MESH  "coarse" (default) | "uniform"
 #   JEXPRESSO_RAMP_DT    time step, overriding the per-mesh default
+#   JEXPRESSO_RAMP_STEPS run this many TIME STEPS (converted with the selected
+#                        mesh's Delta_t; the right knob for a diagnostic probe)
 #   JEXPRESSO_RAMP_TEND  final time (default 2e-3, the paper's)
 #   JEXPRESSO_RAMP_CMAX  DynSGS cap coefficient (default 0.5 -- see the note)
 #   JEXPRESSO_RAMP_HOLD  :dsgs_hold_steps (default 0 -- see the note)
 #---------------------------------------------------------------------------------
 _ramp_mesh() = String(lowercase(strip(get(ENV, "JEXPRESSO_RAMP_MESH", "coarse"))))
-_ramp_tend() = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_TEND", "")), 2.0e-3)
+# Final time. JEXPRESSO_RAMP_STEPS is the one to reach for on a diagnostic run:
+# it asks for a number of TIME STEPS and converts with the Delta_t of whichever
+# mesh is selected, so "5000 steps" means the same amount of integration on either
+# grid. Asking for a time instead means a probe silently runs 4x longer on the
+# coarse grid than on the uniform one, which is the mesh/Delta_t coupling this
+# deck already keeps in one place (RAMP_MESHES) leaking back out through tend.
+# Every failure of this case so far has been inside the first few hundred steps,
+# so a few thousand is a generous probe. STEPS wins over TEND if both are set.
+_ramp_steps() = tryparse(Int, get(ENV, "JEXPRESSO_RAMP_STEPS", ""))
+function _ramp_tend()
+    n = _ramp_steps()
+    n === nothing || return n*_ramp_dt()
+    return something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_TEND", "")), 2.0e-3)
+end
 _ramp_cmax() = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_CMAX", "")), 0.5)
 _ramp_hold() = something(tryparse(Int,     get(ENV, "JEXPRESSO_RAMP_HOLD", "")), 0)
 

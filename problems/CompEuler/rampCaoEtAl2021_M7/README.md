@@ -291,12 +291,52 @@ and warns if the floor exceeds `δ_ref`. Go to `uniform` once it survives.
 
 ```
 JEXPRESSO_RAMP_MESH  coarse (default) | uniform
+JEXPRESSO_RAMP_STEPS run this many TIME STEPS, converted with the selected mesh's
+                     Δt; wins over _TEND. The one to use for a diagnostic run.
 JEXPRESSO_RAMP_DT    overrides the per-mesh Δt
-JEXPRESSO_RAMP_TEND  final time (default 2e-3)
+JEXPRESSO_RAMP_TEND  final time (default 2e-3, the paper's)
 JEXPRESSO_RAMP_CMAX  DynSGS cap (default 0.5)
 JEXPRESSO_RAMP_HOLD  :dsgs_hold_steps (default 0 — ffs_step measures the hold as
                      fatal on an impulsively started wall case)
 ```
+
+**Why `_STEPS` exists and `_TEND` is not enough.** The table above is the reason:
+the two grids run at `Δt` 4e-9 and 1e-9, so the *same* `_TEND` is four times the
+work on the fine grid and, worse, a *different* number of steps — which is the
+quantity a diagnostic run is actually measured in. Every failure of this case so
+far has been inside the first few hundred steps — the top-boundary shear above
+put the first repair on **step 36** (RHS call 180, § above) and the upstream strip
+killed the case on **step 304** (`user_bc.jl`) — so `_STEPS=5000` is the same test
+on either grid, while `_TEND=2e-5` is 5 000 steps on one and 20 000 on the other.
+`_STEPS` is converted inside the deck, where `Δt` is already known, so the `Δt`
+table lives in exactly one place.
+
+### Submitting
+
+`auxiliary/wulver/submit_ramp.sh` carries the four combinations worth running as
+one word, because mesh and run length are the pair that must move together:
+
+```
+sbatch --time=00:30:00 auxiliary/wulver/submit_ramp.sh                      # probe
+sbatch --export=ALL,RAMP_STAGE=coarse  auxiliary/wulver/submit_ramp.sh
+sbatch --export=ALL,RAMP_STAGE=probeU  auxiliary/wulver/submit_ramp.sh
+sbatch --export=ALL,RAMP_STAGE=uniform auxiliary/wulver/submit_ramp.sh
+```
+
+| `RAMP_STAGE` | mesh | `Δt` | steps |
+|---|---|---|---|
+| `probe` **(default)** | `coarse` | `4e-9` | 5 000 |
+| `coarse` | `coarse` | `4e-9` | 500 000 |
+| `probeU` | `uniform` | `1e-9` | 5 000 |
+| `uniform` | `uniform` | `1e-9` | 2 000 000 |
+
+`RAMP_CMAX`, `RAMP_HOLD`, `RAMP_DT` and `NRANKS` are optional and otherwise left to
+the deck; an unknown stage exits 1 before submitting, and so does a missing `.msh`,
+which prints the `generate_mesh.py` line for the mesh the stage selected (both
+sets of arguments were checked to reproduce the committed meshes byte for byte).
+The variables are `export`ed before `mpirun` because the deck reads them at include
+time *inside each rank*; that is enough under MPICH's Hydra, which forwards the
+environment, but **not** under OpenMPI, which needs `-x VAR` — noted in the script.
 
 ### Reading the next run
 
