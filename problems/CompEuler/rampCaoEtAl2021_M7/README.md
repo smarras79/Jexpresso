@@ -226,104 +226,59 @@ the production grid is unchanged to three digits.
 
 ---
 
-## The corner shock, in the starting field
+## The corner shock in the starting field: TRIED, MEASURED WORSE, REVERTED
 
-The `C_max = 0.1` run above got further and failed differently, and the failure
-named its own cause. First repair at `(0.11635148, 0.00648136)` on **RHS call 287
-(step 57)** — convert that to height above the wall and it is **2.1000 mm above the
-ramp surface** at `s = 117 mm`, where `δ = 2.2835 mm`: inside the element holding
-the boundary-layer edge, 16 mm along the ramp.
+This is kept as a record because the diagnosis that motivated it is still good
+and the fix was still wrong.
 
-I checked the profile for a slope kink at `n = δ` and **there is none** (`su → 1`
-with `d(su)/dn → 0`, continuous). The starting field was clean there. What was
-missing was the **shock**.
+**The diagnosis.** The `C_max = 0.1` run's first repair was at
+`(0.11635148, 0.00648136)` on RHS call 287 (step 57) — **2.1000 mm above the ramp
+surface** at `s = 117 mm`, where `δ = 2.2835 mm`: the element holding the
+boundary-layer edge, 16 mm along the ramp. The profile has no slope kink at
+`n = δ` (checked: `su → 1` with `d(su)/dn → 0`), so the starting field was clean
+there. What the IC lacked was the **shock**: it carried the undisturbed free stream
+everywhere outside the layer, including over the ramp, where a *horizontal* stream
+is pointed into a 15° wall. Wall-normal velocity in the outer flow at
+`(0.170, 0.020)` was **−446.6 m/s**, the same magnitude as the fix-2 defect at the
+top boundary, over the whole outer region of block B.
 
-The IC carried the undisturbed free stream everywhere outside the layer — including
-over the ramp, where a *horizontal* stream is pointed into a wall inclined at 15°.
-Measured wall-normal velocity in the outer flow at `(0.170, 0.020)`:
+**The fix that failed.** The exact weak oblique-shock solution (`β = 21.055°`,
+`M₂ = 4.651`, `p₂/p₁ = 8.762`, `T₂ = 301.8 K`) was painted into the outer flow,
+blended over `2·Δelem_s` normal to the shock, with the layer scaled to the state at
+its **edge**. It drove the outer wall-normal velocity to `+0.0`, every geometric
+and limit test passed, and the case got **worse on every measure**:
+
+| at step 280 | no shock IC | with shock IC |
+|---|---|---|
+| first repair | RHS call 287 (step 57) | **RHS call 217 (step 43)** |
+| node-visits | 1 127 622 | **1 413 150** |
+| `GLOBAL min p` | −179.8 Pa | **−1446.3 Pa** |
+| died at | step 517 | **step 360** |
+| at death | 0.0 % non-finite (localized) | **100 % (field gone)** |
+
+**Why, and why it is not a tuning problem.** The new first repair moved to
+`n = 2.2500 mm` where `δ = 2.2923 mm` — **onto the layer edge**, 0.04 mm below it.
+At that station the shock sits at `n = 1.863 mm` and the blend spans
+`n ∈ [1.260, 2.467] mm`, so **`δ` is inside the blend**. Inside the layer the rule
+was `p = p_edge`, so as the edge crossed the blend the pressure in the *whole*
+layer — down to the wall — ramped `760 → 6659 Pa` over 11.4 mm of arc:
 
 ```
-OLD  -446.6 m/s      straight into the wall
-NEW     +0.0 m/s
+dp/ds = 5.19e5 Pa/m imposed through the boundary layer, at the wall,
+        in exactly the viscous-interaction region
 ```
 
-That is the same 446 m/s magnitude as the fix-2 defect at the top boundary, except
-it filled the whole outer region of block B. There is no oblique shock in that
-field and the geometry requires one, so the solution was not even approximately a
-solution on block B at `t = 0`.
+A streamwise shock inside the boundary layer: the thing the design set out to
+avoid, reached by another route. And it cannot be rescued by confining the shock to
+`n > δ`, because then the state is *discontinuous* at the edge — an 8.8× pressure
+jump across one node. **The inviscid oblique shock and the laminar profile are not
+compatible where they overlap, and on this case they overlap over the first ~22 mm
+of ramp, which is the whole region of interest.** Making them compatible is solving
+the viscous interaction, i.e. it is the answer, not an initial condition.
 
-### What the repair then did, and why it is not the villain
-
-```
-momentum-scaled 1127622 | ρ-floor 0 | energy-RAISED 0 | injected: mass 0.0, energy 0.0
-```
-
-Exactly conserving — **unlike** the astro jet, where `energy-RAISED` dominated. But
-the repair fixes `p < p_min` by *scaling momentum at fixed* `ρE`, which converts
-kinetic energy into heat. By step 280 it had run 1 127 622 node-visits = **2.60× the
-whole domain** (433 341 nodes), engagement rate growing 29.7 → 168 → 805 per RHS
-call. The result:
-
-| step | 100 | 200 | 300 | 400 | 500 |
-|---|---|---|---|---|---|
-| T from `max c` | 567 K | 2316 K | 4038 K | 5120 K | **7882 K** |
-| `max ν` (m²/s) | 0.099 | 0.115 | 0.305 | 0.636 | 0.536 |
-| viscous CFL | 0.147 | 0.171 | **0.455** | **0.948** | **0.799** |
-
-`T_aw = 1374 K` is the ceiling; step 200 already doubles it. That heat feeds
-straight back into the DynSGS cap through `w_max = |u| + √(γT)`, so `ν` climbs, the
-viscous CFL passes the ~0.4 an explicit 2D step carries, and it dies at step 517 —
-**with no repair at all after step 280**, because `p_min = 7.6e-4 Pa` is absolute
-and nothing trips an absolute floor once the field is at thousands of kelvin. The
-field goes *valid* and wrong.
-
-### The fix
-
-`initialize.jl` now solves the **weak oblique-shock relation for the deck's own
-`RAMP_MACH` and ramp angle** and paints it into the IC:
-
-| | |
-|---|---|
-| `β` | **21.055°** (ramp 15°, Mach angle 7.46°) |
-| `M₂` | 4.651 |
-| `p₂/p₁` | 8.762 → 6658.9 Pa |
-| `ρ₂/ρ₁` | 3.629 |
-| `T₂` | **301.8 K** (comfortably under `T_aw`) |
-
-Two rules, and the second is the one that matters:
-
-* **outside the layer** (`n ≥ δ`) the node takes the free stream above the shock
-  line and the post-shock state below it, blended over `2·mesh.Δelem_s` normal to
-  the shock — the astro jet's nozzle-lip rule, because a discontinuity inside an
-  LGL element is a Gibbs oscillation, not a shock;
-* **inside the layer** (`n < δ`) the profile is scaled to the state at the layer
-  **edge** `(s_wall, δ)`, not at the node.
-
-The second rule exists because the shock leaves the corner only **6.06° above the
-ramp surface**, so for the first ~22 mm of ramp it sits *inside* the boundary layer:
-
-| `s−L` (mm) | 2 | 5 | 10 | 20 | 30 | 50 | 96 |
-|---|---|---|---|---|---|---|---|
-| shock `n` (mm) | 0.21 | 0.53 | 1.06 | 2.12 | 3.18 | 5.30 | 10.18 |
-| `δ` (mm) | 2.18 | 2.20 | 2.23 | 2.31 | 2.37 | 2.51 | 2.79 |
-| | *in* | *in* | *in* | *in* | out | out | out |
-
-and that region is the viscous interaction, the separation bubble and the
-separation/reattachment shocks this paper is **about** — not an inviscid oblique
-shock. Painting one there would be inventing the answer. So the layer keeps its
-profile and only its edge state follows the shock.
-
-**Verified**, with Julia 1.11.9: upstream of the corner and above the shock the
-outer state is the free stream *bit for bit* (`===`, not a blend that rounds to
-it — the `top` condition prescribes exactly that); well below the shock `θ = α` to
-1e-12 and `p = p₂` to 1e-12; `φ` is monotone along the shock normal and reaches 0
-and 1 exactly at ±2 mm; `ramp_edge_point` inverts the deck's own `(s,n)` map to
-0 (so the layer-edge and node states coincide at `n = δ` and the field is
-continuous across the edge); the shock leaves through the **outflow**, reaching
-`y = 0.06` above the contour at `x = 0.2559 m` against `x_end = 0.1966 m`, and
-`initialize.jl` warns if a future grid changes that; and with `φ = 0` the three
-assembled lines reduce *exactly* to the previous `θ = α(1−su)`, `u = su·u_∞ cos θ`,
-`p = p_∞`, so every earlier invariant (inlet datum, wall, top) still holds.
+So `initialize.jl` is back to the field that reached step 517. `:dsgs_Cmin` (below)
+was introduced in the same commit and is kept: it is independent of this, and the
+rerun with the IC reverted is the one-variable test that confirms it.
 
 ### `:dsgs_Cmin`, and why the startup hold is the wrong way round
 
@@ -332,17 +287,32 @@ assembled lines reduce *exactly* to the previous `θ = α(1−su)`, `u = su·u_�
 sees nothing**. That is the gap this case falls into: the sensor is seeded from the
 IC and needs a developed gradient, while a Mach-7.7 stream over a cold wall has its
 most violent steps *first*. `:dsgs_Cmin => 0.01` (a tenth of `C_max`) costs a
-viscous CFL of about 0.002 — negligible against 0.4, but not zero on step one.
+viscous CFL of about 0.002 — negligible against the ~0.4 an explicit 2D step
+carries, but not zero on step one.
 
 The startup hold is **not** the instrument: `rhs.jl:220` holds the coefficient **at
-zero** for its first steps. Turning it up would integrate exactly the steps that
+zero** for its first steps, so turning it up would integrate exactly the steps that
 need dissipation with none at all. `:dsgs_hold_steps` stays `0`.
 
 A time ramp on the inflow is also not the instrument, which is worth recording
-because it is the obvious thing to reach for after the jet. The starting field
-already equals the inflow datum on `x = 0` exactly (verified), so the inflow was
-never the discontinuity — the IC lacking a shock was, and no boundary condition can
-ramp that away.
+because it is the obvious thing to reach for after the astrophysical jet. The
+starting field already equals the inflow datum on `x = 0` exactly (verified), so the
+inflow was never the discontinuity.
+
+### What the three runs agree on: `Δt`
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| `C_max` | 0.5 | 0.1 | 0.1 + `C_min`, shock IC |
+| viscous CFL at step 300 | — | 0.455 | 0.425 |
+| viscous CFL at step 400 | 0.582 | 0.948 | — |
+| died at step | 597 | 517 | 360 |
+
+Every run crosses the ~0.4 explicit 2D diffusive limit by step 300 and dies shortly
+after, under three different viscosity settings. The quantity none of them varied is
+**`Δt = 4e-9`**. At `Δt = 1e-9` the same `ν` gives a viscous CFL of 0.106–0.237 at
+the same physical time, and the advective CFL drops to 0.04. That is the next
+measurement, and it is the one the `Δt` ladder below has been asking for.
 
 ---
 
