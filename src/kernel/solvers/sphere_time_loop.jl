@@ -171,7 +171,7 @@ end
 # Any. This is the same function-barrier trick the shell kernels use, moved up
 # to the integrator boundary.
 #---------------------------------------------------------------------------------
-struct St_sphere_ode_params{TMesh, TMetrics, TParams, TQe, TSVT, TForcing}
+struct St_sphere_ode_params{TMesh, TMetrics, TParams, TQe, TSVT, TForcing, TWalls}
     mesh::TMesh
     metrics::TMetrics
     sp::TParams
@@ -187,6 +187,10 @@ struct St_sphere_ode_params{TMesh, TMetrics, TParams, TQe, TSVT, TForcing}
     # LAST, so the existing positional constructor calls stay readable.
     #
     forcing::TForcing
+    #
+    # Coastline walls (sphere_walls.jl), or `nothing` on a closed shell.
+    #
+    walls::TWalls
 end
 
 
@@ -217,6 +221,7 @@ function _sphere_stage_limiter!(u, integrator, p::St_sphere_ode_params, t)
         d = project_momentum_to_sphere!(u, p.mesh; ivar = 2)
         p.driftmax[] = max(p.driftmax[], d)
     end
+    apply_sphere_walls!(u, p.walls; ivar = 2)
     return nothing
 end
 
@@ -231,6 +236,7 @@ end
 function _sphere_step_limiter!(u, integrator, p::St_sphere_ode_params, t)
     sphere_filter!(u, p.mesh, p.metrics, p.sp)
     p.lproject && project_momentum_to_sphere!(u, p.mesh; ivar = 2)
+    apply_sphere_walls!(u, p.walls; ivar = 2)
     #
     # Redraw the forcing for the NEXT step, on the state this one just finished
     # — which is the state the next one starts from, so the amplitude of Eq. (5)
@@ -559,7 +565,15 @@ function _sphere_march!(mesh::St_mesh,
     #
     forcing = build_sphere_forcing(mesh, metrics, sp, inputs; Δt = Δt, verbose = verbose)
 
-    params = St_sphere_ode_params(mesh, metrics, sp, q.qe, SVT, lproject, Ref(0.0), forcing)
+    #
+    # Coastline walls, if the deck asked for them and the grid has a boundary.
+    # Applied to the initial state too, so the first stage starts with no flow
+    # into the coast.
+    #
+    walls = build_sphere_walls(mesh, inputs; verbose = verbose, metrics = metrics)
+    apply_sphere_walls!(q.qn, walls; ivar = 2)
+
+    params = St_sphere_ode_params(mesh, metrics, sp, q.qe, SVT, lproject, Ref(0.0), forcing, walls)
 
     #
     # Build the FIRST forcing field here. The step limiter prepares the field for
@@ -588,6 +602,9 @@ function _sphere_march!(mesh::St_mesh,
                      save_everystep = false,
                      save_start     = false,
                      saveat         = Float64[])
+
+    walls === nothing || !verbose ||
+        @printf(" #   coast walls: largest wall-normal momentum removed in one stage = %.3e\n", walls.removed[])
 
     copyto!(q.qn, solution.u[end])
     tfinal = Float64(solution.t[end])

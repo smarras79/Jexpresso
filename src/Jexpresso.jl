@@ -272,6 +272,7 @@ include(joinpath( "kernel", "rom", "pod.jl"))
 
 # SSP-RK3 time loop for the spherical shell, with the Lagrange projection
 # applied at every stage.
+include(joinpath( "kernel", "solvers", "sphere_walls.jl"))
 include(joinpath( "kernel", "solvers", "sphere_time_loop.jl"))
 
 include(joinpath("kernel", "operators", "Axb_rad_mpi.jl"))
