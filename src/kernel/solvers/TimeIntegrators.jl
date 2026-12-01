@@ -655,6 +655,9 @@ function time_loop!(inputs, params, u, args...)
     # Simulation
     #
     limex = false
+    mass_diag = nothing
+    cb_mass = nothing
+    cb_min_h = nothing
     if limex
         ntime_steps = floor(Int32, inputs[:tend]/inputs[:Δt])
         
@@ -966,7 +969,7 @@ function time_loop!(inputs, params, u, args...)
                                  length=inputs[:ndiagnostics_outputs]))
         end
 
-        mass_diag !== nothing && close_mass_diagnostic!(mass_diag)
+        !inputs[:lamr] && mass_diag !== nothing && close_mass_diagnostic!(mass_diag)
 
         # One exchange per step is the whole contract with Alya, which receives
         # exactly its own step count ("Steps:" in its startup output). A
@@ -1009,6 +1012,8 @@ function time_loop!(inputs, params, u, args...)
             cb_swe_limiter_diagnostic !== nothing &&
                 push!(_amr_cbs, cb_swe_limiter_diagnostic)
             append!(_amr_cbs, (cb_amr, cb_restart))
+            cb_min_h !== nothing && push!(_amr_cbs, cb_min_h)
+            cb_mass !== nothing && push!(_amr_cbs, cb_mass)
             @mpi_time solution = solve(prob,
                                 ode_alg, dt=Float32(dt),
                                 callback = CallbackSet(_amr_cbs...),
@@ -1020,6 +1025,7 @@ function time_loop!(inputs, params, u, args...)
             report_all_timers(prob.p.timers)
             MPI.Barrier(comm)
         end
+        mass_diag !== nothing && close_mass_diagnostic!(mass_diag)
     end
 
     # Finalize online statistics: single Allreduce + write output

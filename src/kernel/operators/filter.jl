@@ -144,12 +144,12 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_2D, ::TOTAL;
     end
 
     if ladapt == true
-        DSS_nc_gather_rhs!(B, SD, params.QT, b, connijk, params.mesh.poin_in_edge,
-                           params.mesh.non_conforming_facets, params.mesh.cip, params.mesh.pip, params.mesh.lfid, params.mesh.half1, params.mesh.half2,
-                           params.mesh.non_conforming_facets_parents_ghost, params.mesh.cip_pg, params.mesh.lfid_pg, params.mesh.half1_pg, params.mesh.half2_pg,
-                           params.q_el, params.q_el_pro, params.L_1, params.L_2, params.q_ghost_p,
+        DSS_nc_gather_rhs!(B, SD, params.QT, b,
+                           params.mesh.non_conforming_facets,
+                           params.mesh.non_conforming_facets_parents_ghost, params.cache_ghost_p,
+                           params.q_el, params.q_el_pro, params.q_ghost_p,
                            params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPc_list_pg,
-                           params.mesh.ip2gip, params.mesh.gip2ip, params.mesh.pgip_ghost, params.mesh.pgip_owner, params.mesh.pgip_local,
+                           params.mesh.ip2gip, params.mesh.gip2ip, params.mesh.pgip_ghost, params.mesh.pgip_local,
                            ngl-1, neqs, params.interp)
         DSS_rhs!(B, b, connijk, nelem, ngl, neqs, SD, AD)
     end

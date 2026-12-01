@@ -21,7 +21,7 @@ function user_inputs()
         # where H is the local water depth.
         #---------------------------------------------------------------------------
         :ode_solver           => SSPRK54(), #CarpenterKennedy2N54(),
-        :Δt                   => 6000.0/2^lvl, #600.0/2^lvl, 
+        :Δt                   => 1200.0/2^lvl, #6000.0/2^lvl, 
         :tinit                => 0.0,
         :tend                 => 10.0 * year,
         :diagnostics_at_times => (0: 30*day : 6.0*year),
@@ -81,7 +81,7 @@ function user_inputs()
         :filter_type => "erf",
         :mu_x        => 0.05,
         :mu_y        => 0.05,
-        :filter_schedule => "accepted_step", #"stage"
+        :filter_schedule => "stage", #"accepted_step"
         :filter_every_k_steps => 1,
         #---------------------------------------------------------------------------
         # Mesh
