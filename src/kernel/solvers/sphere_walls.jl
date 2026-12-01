@@ -55,7 +55,10 @@ function build_sphere_walls(mesh::St_mesh, inputs; verbose = true, metrics = not
     get(inputs, :lsphere_walls, false) == true || return nothing
 
     nb = Int(mesh.nedges_bdy)
-    if nb == 0
+    comm = get_mpi_comm()
+    parallel = MPI.Comm_size(comm) > 1
+    nboundary = parallel ? MPI.Allreduce(nb, +, comm) : nb
+    if nboundary == 0
         verbose && println(" #   coast walls: :lsphere_walls => true, but the grid has no boundary edges — nothing to do")
         return nothing
     end
@@ -67,16 +70,33 @@ function build_sphere_walls(mesh::St_mesh, inputs; verbose = true, metrics = not
     # cosine of the largest direction change still treated as a smooth coast
     cosmax = cosd(Float64(get(inputs, :sphere_wall_corner_angle, 30.0)))
 
-    # summed and first unit tangent per boundary node, and the corner flag
-    tsum   = Dict{Int, NTuple{3, Float64}}()
-    tfirst = Dict{Int, NTuple{3, Float64}}()
-    corner = Dict{Int, Bool}()
+    # Exchange physical edge incidences once during setup. A rank sharing a
+    # coastal vertex can own one, both, or neither of its incident wall edges.
+    # Every copy must see both tangents before it classifies a corner.
+    ids = Vector{Int}(undef, nb*ngl)
+    tangent = Matrix{Float64}(undef, 3, nb*ngl)
     for ie = 1:nb, k = 1:ngl
         ip = Int(mesh.poin_in_bdy_edge[ie, k])
         ia = Int(mesh.poin_in_bdy_edge[ie, max(k - 1, 1)])
         ib = Int(mesh.poin_in_bdy_edge[ie, min(k + 1, ngl)])
         t  = (crd[1, ib] - crd[1, ia], crd[2, ib] - crd[2, ia], crd[3, ib] - crd[3, ia])
-        t  = t ./ sqrt(t[1]^2 + t[2]^2 + t[3]^2)
+        n = (ie-1)*ngl + k
+        tangent[:, n] .= t ./ sqrt(t[1]^2 + t[2]^2 + t[3]^2)
+        ids[n] = parallel ? mesh.ip2gip[ip] : ip
+    end
+    if parallel
+        counts = MPI.Allgather(Int32(length(ids)), comm)
+        ids = MPI.Allgatherv(ids, counts, comm)
+        tangent = reshape(MPI.Allgatherv(vec(tangent), Int32(3) .* counts, comm), 3, :)
+    end
+
+    tsum   = Dict{Int, NTuple{3, Float64}}()
+    tfirst = Dict{Int, NTuple{3, Float64}}()
+    corner = Dict{Int, Bool}()
+    for (n, id) in enumerate(ids)
+        ip = parallel ? mesh.gip2ip[id] : id
+        ip == 0 && continue
+        t = (tangent[1, n], tangent[2, n], tangent[3, n])
         if haskey(tfirst, ip)
             f = tfirst[ip]
             # |cos| between the two edge directions; their orientation is arbitrary
@@ -107,6 +127,11 @@ function build_sphere_walls(mesh::St_mesh, inputs; verbose = true, metrics = not
     consistent = metrics !== nothing && get(inputs, :sphere_wall_normals, :consistent) != :geometric
     if consistent
         C = sphere_mass_flux_weights(mesh, metrics)
+        if parallel
+            # Sum Cartesian mass-flux weights before projecting or normalizing.
+            dss = setup_assembler(mesh.SD, C, mesh.ip2gip, mesh.gip2owner)
+            assemble_mpi!(C, dss)
+        end
         maxang = 0.0
         for (j, ip) in enumerate(nodes)
             x  = (crd[1, ip], crd[2, ip], crd[3, ip]) ./ sqrt(crd[1, ip]^2 + crd[2, ip]^2 + crd[3, ip]^2)
@@ -119,14 +144,22 @@ function build_sphere_walls(mesh::St_mesh, inputs; verbose = true, metrics = not
             maxang = max(maxang, acosd(min(1.0, abs(c[1]*normal[1, j] + c[2]*normal[2, j] + c[3]*normal[3, j]))))
             normal[1, j] = c[1]; normal[2, j] = c[2]; normal[3, j] = c[3]
         end
+        parallel && (maxang = MPI.Allreduce(maxang, max, comm))
         verbose && @printf(" #   coast walls: mass-consistent normals (largest angle to t̂ × x̂ = %.1f°)\n", maxang)
     end
 
-    if verbose
-        tags = sort!(unique(string.(something.(mesh.bdy_edge_type[1:nb], "untagged"))))
-        println(" #   coast walls: ON on ", nb, " boundary edges (tags ", join(tags, ", "), "): free slip at ",
-                length(nodes), " nodes, no slip at ", length(corners), " sharp corners")
+    tags = unique(string.(something.(mesh.bdy_edge_type[1:nb], "untagged")))
+    nslip, ncorner = length(nodes), length(corners)
+    if parallel
+        rank = MPI.Comm_rank(comm)
+        nslip = MPI.Allreduce(count(ip -> mesh.gip2owner[ip] == rank, nodes), +, comm)
+        ncorner = MPI.Allreduce(count(ip -> mesh.gip2owner[ip] == rank, corners), +, comm)
+        tagsets = MPI.gather(tags, comm)
+        rank == 0 && (tags = unique(vcat(tagsets...)))
     end
+    verbose && println(" #   coast walls: ON on ", nboundary, " boundary edges (tags ",
+                       join(sort(tags), ", "), "): free slip at ", nslip,
+                       " nodes, no slip at ", ncorner, " sharp corners")
     return St_sphere_walls{TF}(nodes, normal, corners, Ref(0.0))
 end
 

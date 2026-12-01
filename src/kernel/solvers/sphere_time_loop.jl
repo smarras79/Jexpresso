@@ -367,6 +367,18 @@ function (mon::St_sphere_monitor)(integrator)
             ζmax = MPI.Allreduce(ζmax, MPI.MAX, comm)
             dζ   = MPI.Allreduce(dζ,   MPI.MAX, comm)
         end
+        if get(mon.inputs, :lmin_h_diagnostic, false)
+            # The shell state stores geopotential and Cartesian geopotential momentum.
+            g = get(mon.inputs, :sphere_gravity, get(mon.inputs, :galewsky_gravity, 9.80616))
+            hmin = minimum(@view u[1:mon.npoin, 1])/g
+            umax = maximum(sqrt(u[ip,2]^2 + u[ip,3]^2 + u[ip,4]^2)/abs(u[ip,1])
+                           for ip in 1:mon.npoin)
+            if MPI.Comm_size(comm) > 1
+                hmin = MPI.Allreduce(hmin, min, comm)
+                umax = MPI.Allreduce(umax, max, comm)
+            end
+            mon.verbose && @printf(" #   t = %.1f s: min(h) = %.8g m, max|u| = %.8g m/s\n", t, hmin, umax)
+        end
         if mon.verbose
             @printf(" #   step %6d  t = %10.1f s (%6.3f d)  δmass/mass = %9.2e  δE/E = %9.2e  |(φu)·x̂| = %9.2e  max|ζ| = %9.3e  max|ζ-ζ₀| = %9.3e%s\n",
                     istep, t, t/86400, (mass-mon.mass0)/mon.mass0, (ener-mon.ener0)/mon.ener0,

@@ -19,14 +19,37 @@ The mesh and wall settings are shared with NorthAtlanticTsunami. Coastlines,
 the equator and the 65°N boundary are solid. The solver projects the momentum
 at each RK stage, with free slip along smooth walls and no slip at sharp
 corners. The spherical filter runs after each accepted step. The viscosity
-300 m²/s acts on the three Cartesian momentum components. These runs used one
-CPU rank. The shell viscosity and filter are the spherical solver’s operators.
+300 m²/s acts on the three Cartesian momentum components. The original 30-day spin-up used one CPU rank. On multiple ranks, wall setup
+exchanges edge tangents and assembles shared-node mass-flux weights. The shell viscosity and filter are the spherical solver’s operators.
 
 The deck runs 30 days with degree 4, SSPRK33 and a fixed 600 s timestep. Each
 daily VTK file contains layer thickness `h` (m), local east and north
 velocities `u` and `v` (m/s), Cartesian `velocity`, and relative
 `vorticity` (1/s). This initial spin-up tests the wind response and regional
 walls. Longer integrations would need their own stability and thickness checks.
+
+For the 20-year run, a model year has 360 days, matching
+`ReducedGravity_working`. The eight-rank command below writes output every model
+month. The timestep in seconds can be set with `NORTH_ATLANTIC_DT` (default 600).
+
+```bash
+NORTH_ATLANTIC_DAYS=7200 NORTH_ATLANTIC_OUTPUT_DAYS=30 \
+  ./jexp_mpich.sh 8 ShallowWater NorthAtlanticReducedGravity
+```
+
+### Long-run checks on the 100 km grid
+
+On eight ranks at 600 s, the two-day validation matched the serial thickness
+at all 74,316 nodes to 1.9 × 10⁻¹² m and all velocity components to
+8 × 10⁻¹⁵ m/s. Both configurations classified 1,618 free-slip nodes and
+38 no-slip corners. Recheck corresponding early snapshots with
+`pvpython --no-mpi test/check_north_atlantic_mpi_walls.py serial.vtu parallel.pvtu`.
+
+With the original unlimited depth equation, the 600 s serial integration
+stopped at day 74.14. The eight-rank retry at 300 s reached day 73.81.
+The minimum thickness was 3.59 m at day 72.92 and −9.39 m at day 73.61 in
+the latter run. Its relative mass change was −2.28 × 10⁻¹³ at day 73.61.
+The monthly files from these attempts cover days 0, 30 and 60.
 
 ## Tsunami comparison
 
