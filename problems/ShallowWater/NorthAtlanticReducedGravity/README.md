@@ -37,6 +37,17 @@ NORTH_ATLANTIC_DAYS=7200 NORTH_ATLANTIC_OUTPUT_DAYS=30 \
   ./jexp_mpich.sh 8 ShallowWater NorthAtlanticReducedGravity
 ```
 
+To repeat the deeper-layer experiment, use the same 100 km mesh and set
+the initial active-layer thickness in metres with `NORTH_ATLANTIC_H0`.
+The following run starts at rest at 4,000 m with reduced gravity
+0.015 m/s², a 300 s step, and monthly snapshots. The depth equation has
+no thickness floor or velocity cap.
+
+```bash
+NORTH_ATLANTIC_H0=4000 NORTH_ATLANTIC_DT=300 NORTH_ATLANTIC_DAYS=7200 \
+  NORTH_ATLANTIC_OUTPUT_DAYS=30 ./jexp_mpich.sh 8 ShallowWater NorthAtlanticReducedGravity
+```
+
 ### Long-run checks on the 100 km grid
 
 On eight ranks at 600 s, the two-day validation matched the serial thickness
