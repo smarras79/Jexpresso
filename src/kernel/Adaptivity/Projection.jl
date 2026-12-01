@@ -2376,7 +2376,7 @@ function ncf_gather_plan(non_conforming_facets, non_conforming_facets_parents_gh
         orecv_w  = orph_w[operm]
         oip_u    = sort!(unique(orph_ip))
     end
-    if get(ENV, "JEXPRESSO_NCF_PLAN_VERBOSE", "1") == "1"
+    if get(ENV, "JEXPRESSO_NCF_PLAN_VERBOSE", "0") == "1"
         cnt = MPI.Allreduce([length(unc) ÷ 5, length(app) ÷ 6, length(orphans), length(orph_s),
                              isempty(orphans) ? 0 : 1], MPI.SUM, comm)
         MPI.Comm_rank(comm) == 0 &&
@@ -3602,10 +3602,11 @@ function do_preadapt!(adapt_flags, inputs, mesh)
     user_get_preadapt_flags!(adapt_flags, inputs, mesh, mesh.ad_lvl, mesh.connijk, mesh.nelem, mesh.ngl, inputs[:preadapt_max_level])
 end
 
-# JEXPRESSO_AMR_TIMING (default 1): per-phase wall time of each re-adaptation (amr_strategy!, inside
+# JEXPRESSO_AMR_TIMING (default 0): per-phase wall time of each re-adaptation (amr_strategy!, inside
 # sem_setup and params_setup), max / avg over ranks, printed by rank 0. Each rank only records time
-# stamps (no barrier between the phases); one Allreduce at the end.
-const AMR_TIMING = Ref(get(ENV, "JEXPRESSO_AMR_TIMING", "1") == "1")
+# stamps (no barrier between the phases); one Allreduce at the end.  Off by default because a
+# production run re-adapts thousands of times and each report is ~25 lines.
+const AMR_TIMING = Ref(get(ENV, "JEXPRESSO_AMR_TIMING", "0") == "1")
 # each mark also records the process's cumulative GC time and full-sweep count, so the report can
 # say how much of each phase was collection rather than work
 # and the cumulative compile time (Base.cumulative_compile_timing is switched on at the first

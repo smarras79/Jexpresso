@@ -827,7 +827,7 @@ function _schur_ncmats_build(params)
                     zeros(max(nslot_p, nsp)), zeros(max(nslot_c, nsc)), zeros(length(Sh)),
                     zeros(TFloat, npoin, max(3, Int(params.neqs))), 0.0)
     A.tbuild = time() - t0
-    if get(ENV, "JEXPRESSO_SCHUR_NCMAT_VERBOSE", "1") == "1"
+    if get(ENV, "JEXPRESSO_SCHUR_NCMAT_VERBOSE", "0") == "1"
         @printf(" # [ncmat] rank %d: %d nc facets (+%d ghost parents, %d ghost children), %d edge-only (cell, node), %d hanging rows (%.1f nnz/row), nnz Bin %d Bout %d, build %.2f s\n",
                 MPI.Comm_rank(MPI.COMM_WORLD), length(ncf), length(ncpg), length(nccg),
                 size(plan.unc, 2), length(Sh),

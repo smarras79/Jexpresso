@@ -40,3 +40,6 @@ output_explicit/
 output_imex/
 output_imex_schur/
 output_imex_full/
+
+# macOS Finder metadata
+.DS_Store

@@ -501,7 +501,7 @@ function _schur_gpu_data(params, op, sch)
                 rank, nranks, CUDA.name(CUDA.device()), get(ENV, "CUDA_VISIBLE_DEVICES", "all"), npoin, nelem, nh,
                 nnz(A.Bin), nnz(A.Bout), m, time() - t0)
     flush(stdout)
-    get(ENV, "JEXPRESSO_SCHUR_GPU_MEM", "1") == "1" && _gpu_memline("setup", D)
+    get(ENV, "JEXPRESSO_SCHUR_GPU_MEM", "0") == "1" && _gpu_memline("setup", D)
     return D
 end
 
@@ -1329,7 +1329,7 @@ function schur_gpu_solve!(sch, params, op, gdt::Real, warm::Bool)
     res[3] || get(ENV, "JEXPRESSO_SCHUR_STALL_DIAG", "1") != "1" || _schur_stall_diag(D, params, op, λ, res[2])
     copyto!(vec(sch.Pm), D.X)
     D.tm[5] += (time_ns() - t1) * 1e-9; D.nm[5] += 1
-    D.nm[5] % 30 == 0 && get(ENV, "JEXPRESSO_SCHUR_GPU_MEM", "1") == "1" && _gpu_memline("$(D.nm[5]) solves", D)
+    D.nm[5] % 30 == 0 && get(ENV, "JEXPRESSO_SCHUR_GPU_MEM", "0") == "1" && _gpu_memline("$(D.nm[5]) solves", D)
     if hevi_prof_on() && D.nm[5] % 30 == 0 && D.nm[1] > 0
         nmv = D.nm[1]; npc = max(D.nm[2], 1)
         io = IOBuffer()

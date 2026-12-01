@@ -1858,9 +1858,9 @@ end
 # process high-water mark, so max/avg reveal a single fat rank (typically
 # rank 0, which parses the serial mesh alone) as against uniform growth.
 #
-# Set JEXPRESSO_MEMLOG=0 to silence.
+# Set JEXPRESSO_MEMLOG=1 to enable (off by default: one line per phase, per re-adaptation).
 function je_memlog(label::AbstractString)
-    lowercase(strip(get(ENV, "JEXPRESSO_MEMLOG", "1"))) in ("0", "false", "no", "off") && return nothing
+    lowercase(strip(get(ENV, "JEXPRESSO_MEMLOG", "0"))) in ("0", "false", "no", "off") && return nothing
     comm = get_mpi_comm()
     rss  = Float64(Sys.maxrss())
     mx   = MPI.Allreduce(rss, MPI.MAX, comm)
@@ -3131,59 +3131,11 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
                 push!(mesh.lfid, lfacetid - offset)
                 push!(mesh.half1, half_1)
                 push!(mesh.half2, half_2)
-                # @info rank, cfacet, pfacet, facet_glue
-                # comm_ip = intersect(mesh.conn[pid,:], mesh.conn[cid,:])
-                # @info "coords: ",  mesh.x[mesh.conn[pid,1:8]], mesh.y[mesh.conn[pid,1:8]], mesh.z[mesh.conn[pid,1:8]]
-                # @info "comm_coord", mesh.x[comm_ip], mesh.y[comm_ip], mesh.z[comm_ip] 
                 
             end
-            # println("[NCF-DBG] Rank $rank | hanging faces: total=$num_hanging_facets  skipped(pid=-1)=$n_hf_skipped  accepted=$(num_hanging_facets - n_hf_skipped)")
-            # flush(stdout)
             mesh.num_ncf    = length(mesh.cip)
             mesh.num_ncf_pg = length(mesh.cip_pg)
             mesh.num_ncf_cg = length(mesh.pip_cg)
-
-            # let ngl_c = ngl, r3 = x -> round(x; digits=3)
-            #     face_name = ("front(j=ngl)","back(j=1)","bottom(k=ngl)","top(k=1)","right(i=1)","left(i=ngl)")
-            #     function face_nodes(iel, fid)
-            #         if     fid==1; return mesh.connijk[iel,1:ngl_c,ngl_c,1:ngl_c][:]
-            #         elseif fid==2; return mesh.connijk[iel,1:ngl_c,1,1:ngl_c][:]
-            #         elseif fid==3; return mesh.connijk[iel,1:ngl_c,1:ngl_c,ngl_c][:]
-            #         elseif fid==4; return mesh.connijk[iel,1:ngl_c,1:ngl_c,1][:]
-            #         elseif fid==5; return mesh.connijk[iel,1,1:ngl_c,1:ngl_c][:]
-            #         else;          return mesh.connijk[iel,ngl_c,1:ngl_c,1:ngl_c][:]
-            #         end
-            #     end
-            #     opp = (2,1,4,3,6,5)
-            #     for (idx, ncf) in enumerate(mesh.non_conforming_facets)
-            #         ciel, piel, cfid, h1, h2 = ncf
-            #         pfid = opp[cfid]
-            #         cips = face_nodes(ciel, cfid)
-            #         pips = face_nodes(piel, pfid)
-            #         # transverse coordinates depend on face direction
-            #         if cfid in (1,2)       # y-face: transverse = x,z
-            #             c1c, c2c = sum(mesh.x[ip] for ip in cips)/length(cips), sum(mesh.z[ip] for ip in cips)/length(cips)
-            #             x1mn, x1mx = extrema(mesh.x[ip] for ip in pips)
-            #             x2mn, x2mx = extrema(mesh.z[ip] for ip in pips)
-            #         elseif cfid in (3,4)   # z-face: transverse = x,y
-            #             c1c, c2c = sum(mesh.x[ip] for ip in cips)/length(cips), sum(mesh.y[ip] for ip in cips)/length(cips)
-            #             x1mn, x1mx = extrema(mesh.x[ip] for ip in pips)
-            #             x2mn, x2mx = extrema(mesh.y[ip] for ip in pips)
-            #         else                   # x-face: transverse = y,z
-            #             c1c, c2c = sum(mesh.y[ip] for ip in cips)/length(cips), sum(mesh.z[ip] for ip in cips)/length(cips)
-            #             x1mn, x1mx = extrema(mesh.y[ip] for ip in pips)
-            #             x2mn, x2mx = extrema(mesh.z[ip] for ip in pips)
-            #         end
-            #         mid1 = (x1mn + x1mx) / 2
-            #         mid2 = (x2mn + x2mx) / 2
-            #         h1_geo = c1c > mid1 ? 1 : 2
-            #         h2_geo = c2c > mid2 ? 1 : 2
-            #         ok = (h1 == h1_geo) && (h2 == h2_geo)
-            #         status = ok ? "OK" : "MISMATCH"
-            #         println("[NCF-HALF $status] Rank $rank idx=$idx ciel=$ciel piel=$piel face=$(face_name[cfid])  stored=(h1=$h1,h2=$h2)  geo=(h1=$h1_geo,h2=$h2_geo)  child_centroid=($(r3(c1c)),$(r3(c2c)))  parent_mid=($(r3(mid1)),$(r3(mid2)))")
-            #     end
-            #     flush(stdout)
-            # end
 
             # reorder mesh.non_conforming_facets_parents_ghost and mesh.non_conforming_facets_children_ghost in rank orders\
             sorted_idx = sortperm(gpfacets_owner)
@@ -6405,14 +6357,6 @@ function _ho_vol_conn!(conn, conn_vol_poin, nelem::Int, ngl::Int, off::Int)
                     ender = ender-1
                 end
             end
-            #for i = 1:1:ngl
-            #    for j = 1:1:ngl
-            #        for k = 1:1:ngl
-            #            ip = mesh.connijk[iel,i,j,k]
-            #            @printf(f, " %d %d %d %d %d\n", iel, i, j, k, ip)
-            #        end
-            #    end
-            #end
         end
     return nothing
 end

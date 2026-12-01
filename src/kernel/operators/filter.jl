@@ -865,9 +865,16 @@ end
 end
 
 
+# Printed once per process, not once per re-initialisation: with AMR the filter is rebuilt at
+# every re-mesh, and a production run would otherwise log the same two banners thousands of
+# times (2160 of each in the 12 h M0 run).
+const _FILTER_BANNER_LEGENDRE = Ref(false)
+const _FILTER_BANNER_ERF      = Ref(false)
+
 function init_filter(nop,xgl,mu_x,mesh,inputs, rank; basis = nothing)
-    
-    if rank == 0
+
+    if rank == 0 && !_FILTER_BANNER_LEGENDRE[]
+        _FILTER_BANNER_LEGENDRE[] = true
         println(" # Legendre filter")
     end
     
@@ -962,8 +969,9 @@ function init_filter(nop,xgl,mu_x,mesh,inputs, rank; basis = nothing)
     
     ## Compute Boyd-Vandeven (ERF-LOG) Transfer function
     filter_type = inputs[:filter_type]
-    if (filter_type == "erf")   
-        if rank == 0
+    if (filter_type == "erf")
+        if rank == 0 && !_FILTER_BANNER_ERF[]
+            _FILTER_BANNER_ERF[] = true
             println(" # erf filtering on")
         end
         
