@@ -609,6 +609,7 @@ mutable struct SchurNCMats
     Bout_g::SparseMatrixCSC{TFloat, Int}
     BoutO::SparseMatrixCSC{TFloat, Int}    # the same on Jexpresso's [iel,i,j,k] element layout (rhs!)
     Bout_gO::SparseMatrixCSC{TFloat, Int}
+    S::SparseMatrixCSC{TFloat, Int}        # the same hanging rows as a CSC, for the device paths
     Sh::Vector{Int}; Sptr::Vector{Int}; Scol::Vector{Int}; Sval::Vector{TFloat}
     Sg::SparseMatrixCSC{TFloat, Int}
     # ghost-gather slots (rows of Bin_g / Bout_g): parent-ghost rows, then the gather plan's orphan
@@ -820,9 +821,16 @@ function _schur_ncmats_build(params)
     (nsp == nslot_p && nsc == nslot_c) ||
         @warn "SchurNCMats: ghost slots $nslot_p / $nslot_c vs send targets $nsp / $nsc"
     nbadc > 0 && @warn "SchurNCMats: $nbadc child face nodes where IPc != connijk"
+    # the same hanging rows as a CSC, the format the device paths upload (the per-step
+    # filter and SchurGPUData both scatter through this one object)
+    Sri = Int[]; Scj = Int[]; Svl = TFloat[]
+    for r in eachindex(Sh), kk = Sptr[r]:Sptr[r + 1] - 1
+        push!(Sri, r); push!(Scj, Scol[kk]); push!(Svl, Sval[kk])
+    end
+    S = sparse(Sri, Scj, Svl, max(length(Sh), 1), npoin)
     A = SchurNCMats(conn, Je, ncf, ncpg, nccg, _schur_mesh_fp(conn, Je),
                     length(ncf) + length(ncpg) + length(nccg), npoin, nE,
-                    Bin, Bin_g, Bout, Bout_g, BoutO, Bout_gO, Sh, Sptr, Scol, Sval, Sg,
+                    Bin, Bin_g, Bout, Bout_g, BoutO, Bout_gO, S, Sh, Sptr, Scol, Sval, Sg,
                     gcache, gtg, ggh, glocal, plan,
                     zeros(max(nslot_p, nsp)), zeros(max(nslot_c, nsc)), zeros(length(Sh)),
                     zeros(TFloat, npoin, max(3, Int(params.neqs))), 0.0)

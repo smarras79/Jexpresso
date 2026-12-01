@@ -29,6 +29,66 @@ const RHS_INV_CHECKED = Ref(false)
 const _RHS_INV_E = Ref{Any}(nothing)          # the device element arrays (inviscid + viscous) of the current call
 const _RHS_CTX = Ref{Any}(nothing)            # the current call's uploaded state & fields, shared by the passes
 
+#-------------------------------------------------------------------------------------------
+# Per-MESH device scratch: every temporary the explicit RHS and the implicit half need,
+# allocated once per mesh instead of on every call.
+#
+# WHY.  Five rhs! calls plus four f_imp calls per step used to allocate and free ~100 MB
+# (60x12 km) to ~370 MB (60x60 km L2) of device arrays each time.  That churn costs only
+# ~0.1% of the step time -- the real cost is MEMORY.  After an AMR remesh the mesh grows while
+# the allocator's pool still holds the old, wrong-sized blocks, and the 60x60 km L2 case died
+# three times on exactly those allocations: 71.061 MiB in _gpu_rhs_inviscid! (Fl), 41.389 MiB
+# inside _fg_setup!, 59.223 MiB inside _schur_gpu_data.  Resident buffers make the footprint a
+# constant that can be budgeted before the run instead of discovered by crashing.
+#
+# SHAPE.  Same role and shape as _ViscScratch below, and the same reason the St_* structs in
+# globalStructs.jl keep their sizes in fields rather than type parameters: a remesh must not
+# change the type, or every kernel recompiles (the 2026-10-24 lesson, 67 s per remesh).
+#
+# OWNERSHIP.  Nothing here may reach _free!.  The element arrays are handed to _RHS_INV_E[] and
+# consumed by _gpu_rhs_assemble! within the same call; the front's Mf is aliased by the RHS
+# context (Tabs / qn / smic / mp), so the context's free list must not include it either.
+# _jk_inv_point! OVERWRITES every entry it touches, so reusing a buffer cannot leak stale data.
+mutable struct _ImexScratch
+    D::Any                                    # the SchurGPUData this was built for (identity)
+    npoin::Int; nelem::Int
+    Fl::Any; Sr::Any                          # inviscid: point fluxes (npoin x 21) and sources (x7)
+    Einv::Any                                 # inviscid element arrays (7 x ngl^3 x nelem)
+    Wf::Any; Mf::Any; Eprec::Any              # front: projection copies, micro fields, precip
+    Wproj::Any; Rasm::Any                     # column workspaces of _gpu_project_n! / _gpu_rhs_assemble!
+    Vfimp::Any; Efimp::Any                    # f_imp: deviation columns and element arrays
+end
+const _IMEX_SCRATCH = Ref{Any}(nothing)
+
+function _imex_scratch(D)
+    S = _IMEX_SCRATCH[]
+    S !== nothing && S.D === D && return S
+    if S !== nothing
+        # new mesh (AMR): drop the reference, collect, and hand the pool's pages back BEFORE
+        # the new generation is allocated -- the same order _schur_gpu_data uses.
+        _IMEX_SCRATCH[] = nothing
+        S = nothing
+        GC.gc(true)
+        CUDA.reclaim()
+    end
+    npoin = D.npoin; nelem = D.nelem; N = D.ngl
+    elt() = JACC.zeros(_jb(), TFloat, N, N, N, nelem)
+    col() = JACC.zeros(_jb(), TFloat, npoin)
+    S = _ImexScratch(D, npoin, nelem,
+                     JACC.zeros(_jb(), TFloat, npoin, 21),
+                     JACC.zeros(_jb(), TFloat, npoin, 7),
+                     ntuple(_ -> elt(), 7),
+                     ntuple(_ -> col(), 7),
+                     ntuple(_ -> col(), length(_MP_FIELDS)),
+                     ntuple(_ -> elt(), 7),
+                     ntuple(_ -> col(), 7),
+                     ntuple(_ -> col(), 7),
+                     ntuple(_ -> col(), 7),      # f_imp columns: sized to neqs, never to nimp
+                     ntuple(_ -> elt(), 7))      # f_imp element arrays: same
+    _IMEX_SCRATCH[] = S
+    return S
+end
+
 # bound here, not only by mass_assembly_jacc.jl (included later): JACC.@atomic (_jk_surf_add!) is a
 # macro, expanded when this file is included
 import JACC
@@ -201,15 +261,17 @@ function _gpu_rhs_inviscid!(params)
     rc = llst ? _resident(params.LST.Rad_cool) : dummy; ta = llst ? _resident(params.LST.T_adv) : dummy
     qa = llst ? _resident(params.LST.q_adv) : dummy
     num = NU.on ? _resident(NU.um) : dummy; nvm = NU.on ? _resident(NU.vm) : dummy
-    Fl = JACC.zeros(_jb(), TFloat, npoin, 21); Sr = JACC.zeros(_jb(), TFloat, npoin, 7)
+    S = _imex_scratch(D)
+    Fl = S.Fl; Sr = S.Sr
     t = _rg!(7, t)
     _jfor(_jk_inv_point!, npoin, Fl, Sr, Q, qd, zd, smic, qnd, flw, fsw, rc, ta, qa, num, nvm, P)
-    E = ntuple(_ -> JACC.zeros(_jb(), TFloat, N, N, N, nelem), 7)
+    E = S.Einv
+    for q = 1:length(E); fill!(E[q], 0); end      # resident: the assembler ACCUMULATES into it
     wJ = _fimp_wJ(D, params)
     _jfor(_jk_inv_elem!, N * N * N * nelem, E..., Fl, Sr, D.cT, D.Gm, D.DT, wJ, Val(N))
     _wb_capturing() && _wb_capture_inviscid!(params, D, E, Fl, Sr, Q, wJ, P.g)
     t = _rg!(8, t)
-    _free!(own..., Fl, Sr)
+    _free!(own...)                              # Fl/Sr are the persistent scratch, see _rhs_inv_scratch
     return E                                   # the caller adds it to the call's element arrays
 end
 
@@ -217,9 +279,7 @@ end
 # e.g. inside the integrator's warm-up, which swallows it) is freed, with a warning
 const _RHS_LEFTOVER_WARNED = Ref(false)
 function _rhs_gpu_begin!()
-    E = _RHS_INV_E[]
-    E === nothing || _free!(E...)
-    _RHS_INV_E[] = nothing
+    _RHS_INV_E[] = nothing                   # the element arrays are the resident scratch
     _RHS_CTX_FRESH[] = false          # the next _rhs_ctx! re-uploads uaux once
     return nothing
 end
@@ -251,7 +311,8 @@ end
 function _rhs_ctx_free!()
     c = _RHS_CTX[]
     c === nothing && return
-    _free!(unique(objectid, Any[c.Q, c.qe, c.z, c.Tabs, c.qn, (hasproperty(c, :mp) ? c.mp : ())...])...)
+    # only the context's OWN arrays: Tabs / qn / smic / mp alias the resident scratch (S.Mf)
+    _free!(unique(objectid, Any[c.Q, c.qe, c.z])...)
     _RHS_CTX[] = nothing
     return
 end
@@ -265,7 +326,7 @@ function _rhs_add_E!(E)
         for q = 1:length(E)
             Ei[q] .+= E[q]
         end
-        _free!(E...)
+        # E is resident scratch (S.Eprec / S.Einv): never freed
     end
     return _RHS_INV_E[]
 end
@@ -1063,13 +1124,13 @@ function _gpu_rhs_front!(u, params)
     ips = _jarr(bd.ips); ptr = _jarr(bd.ptr); nrm = _jarr(bd.nrm)
     t = _rg!(12, t)
     # the conformity projection of the 7 state columns, on copies
-    W = [CuArray{TFloat}(undef, npoin) for _ = 1:7]
+    S = _imex_scratch(D)
+    W = S.Wf
     for q = 1:7; copyto!(W[q], 1, Q, (q - 1) * npoin + 1, npoin); end
     for grp in Iterators.partition(1:7, 3)
         _gpu_project_n!(Tuple(W[grp]), D)
     end
     for q = 1:7; copyto!(Q, (q - 1) * npoin + 1, W[q], 1, npoin); end
-    _free!(W...)
     t = _rg!(13, t)
     length(bd.ips) > 0 && _jfor(_jk_bc_dir!, length(bd.ips), Q, ips, ptr, nrm)
     if get(params.inputs, :positive_water, false)
@@ -1078,10 +1139,11 @@ function _gpu_rhs_front!(u, params)
         _pos_water_repair!(params, Q, 7, wd)
         _free!(wd)
     end
-    M = ntuple(_ -> JACC.zeros(_jb(), TFloat, npoin), length(_MP_FIELDS))
+    M = S.Mf
     _jfor(_jk_micro!, npoin, Q, qd, zd, M..., MicrophysicalConst{TFloat}(), PhysicalConst{TFloat}())
     if params.inputs[:lprecip] == true
-        E = ntuple(_ -> JACC.zeros(_jb(), TFloat, N, N, N, nelem), 7)
+        E = S.Eprec
+        for q = 1:length(E); fill!(E[q], 0); end  # resident: accumulated into below
         MC = MicrophysicalConst{TFloat}()
         _jfor(_jk_precip!, N * N * N * nelem, E[5], E[6], E[7], M[8], M[9], M[10], M[4], Q, D.cT, D.Gm, D.DT,
               MC.Lc, MC.Ls, Val(N))
@@ -1106,7 +1168,7 @@ function _gpu_rhs_front!(u, params)
     old = _RHS_CTX[]
     # Preserve the host identity keys when adding the microphysics workspace.
     _RHS_CTX[] = merge(c, (Q = Q, qe = qd, z = zd, Tabs = M[1], qn = M[2], smic = M[11], mp = M))
-    (old !== nothing && hasproperty(old, :mp)) && _free!(old.mp...)   # previous call's M
+    # M is the resident scratch (S.Mf) and the context aliases it: nothing to free here
     return nothing
 end
 

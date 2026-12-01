@@ -149,6 +149,12 @@ mutable struct HEVIProfile
     # `sub-accounted` and the solve total.
     t_srhs::Float64;  n_srhs::Int    # schur_setup_rhs!
     t_srec::Float64;  n_srec::Int    # schur_recover!
+    # The step filter, on the STATE_DEV path. There the filter runs on a device
+    # state and is worth its own row: the pass is asynchronous, so it can only
+    # be measured with a synchronise after it (_devprof! in ark.jl). Stays 0 on
+    # the host path, which has sync points of its own and charges the filter to
+    # the gap instead -- so the two never double count.
+    t_filter::Float64; n_filter::Int
 end
 const HEVI_PROF       = Ref(false)
 const HEVI_PROF_EVERY = Ref(50)
@@ -182,7 +188,7 @@ const ARK_GAPN = zeros(Int, length(ARK_GAP_NAMES))
 # how the schur setup/recover counters announced themselves.
 const HEVI_PROFILE    = HEVIProfile(0.0, 0, 0.0, 0, 0.0, 0, 0.0, 0, 0.0, 0,
                                     0.0, 0, 0.0, 0, 0.0, 0, 0.0, 0, 0.0, 0,
-                                    0.0, 0, 0.0, 0)
+                                    0.0, 0, 0.0, 0, 0.0, 0)
 
 @inline hevi_prof_on() = HEVI_PROF[] && HEVI_STEP_COUNT[] > HEVI_PROF_SKIP[]
 @inline hevi_tic() = hevi_prof_on() ? time_ns() : UInt64(0)
@@ -201,6 +207,7 @@ function hevi_profile_reset!()
     P.t_red = 0.0;   P.n_red = 0
     P.t_srhs = 0.0;  P.n_srhs = 0
     P.t_srec = 0.0;  P.n_srec = 0
+    P.t_filter = 0.0; P.n_filter = 0
     fill!(ARK_GAPT, 0.0); fill!(ARK_GAPN, 0)
     return nothing
 end
@@ -227,7 +234,7 @@ function hevi_profile_report!()
         return nothing
     end
     ns = P.n_step
-    acc = (P.t_fimp + P.t_solve + P.t_rhs + P.t_refac) / ns
+    acc = (P.t_fimp + P.t_solve + P.t_rhs + P.t_refac + P.t_filter) / ns
     tot = P.t_step / ns
     row(name, t, n) = Base.print("   │ ", rpad(name, 16),
         lpad(string(round(n / ns; digits = 2)), 6), " /step ",
@@ -240,6 +247,9 @@ function hevi_profile_report!()
     row("f_imp",       P.t_fimp,  P.n_fimp)
     row("column solve", P.t_solve, P.n_solve)
     row("refactorise", P.t_refac, P.n_refac)
+    # Only the STATE_DEV path charges this row; the host path bills its filter
+    # to the gap, so the line disappears there (n = 0) instead of printing 0.
+    P.n_filter > 0 && row("filter", P.t_filter, P.n_filter)
     # The stage solve, broken out. These are INSIDE "column solve" above, so
     # they are printed indented and are NOT added to `accounted`.
     if P.n_mv > 0 || P.n_pc > 0

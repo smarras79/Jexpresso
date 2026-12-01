@@ -18,7 +18,7 @@
      2x2x5 mesh has to move columns that the partition cuts through.
 =============================================================================#
 
-using Test, MPI, LinearAlgebra, Printf, OrdinaryDiffEq
+using Test, MPI, LinearAlgebra, Printf, OrdinaryDiffEq, StaticArrays
 using Logging: with_logger, NullLogger
 
 MPI.Initialized() || MPI.Init()
@@ -40,6 +40,17 @@ include(joinpath(SRC, "precond_api.jl"))
 include(joinpath(SRC, "imex3d.jl"))
 
 say(args...) = RANK == 0 && (println(args...); flush(stdout))
+
+# `_amrt!` is the AMR timing hook from src/kernel/Adaptivity/Projection.jl, and
+# `build_column_topology` calls it.  That file drags in GridapP4est, which this
+# standalone suite deliberately does not load, so stub the hook out: the timers
+# are not what is under test here.
+_amrt!(args...) = nothing
+
+# `fimp_gpu_ok` is defined in schur_stage.jl and gates the CUDA f_imp path; it
+# needs the device layer (schur_gpu.jl), which this suite does not load.  The
+# host path is what is under test here.
+fimp_gpu_ok(op, params) = false
 
 const NELX, NELY, NELZ, P = 2, 2, 5, 2
 const LX, LY, LZ = 400.0, 400.0, 1000.0

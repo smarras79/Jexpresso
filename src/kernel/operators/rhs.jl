@@ -7,6 +7,15 @@
 # destabilised GIGALES (energy eq, mu 0.15) in the stratosphere.
 const FILTER_IN_RHS = Ref(true)
 
+# Jexpresso.jl only does `using CUDA` when a device path is switched on
+# (JEXPRESSO_SCHUR_GPU / JEXPRESSO_FILTER_GPU), and this file is included long
+# before that conditional.  On a plain CPU run the module therefore has no
+# `CUDA` binding, and a bare `x isa CUDA.CuArray` throws UndefVarError the first
+# time rhs! runs -- which is what turned every CI case red once the device layer
+# landed.  Resolve the name at run time and short-circuit: without CUDA loaded
+# the device branch is unreachable anyway.
+@inline _is_cuda_array(x) = isdefined(@__MODULE__, :CUDA) && x isa CUDA.CuArray
+
 # PERF: `using Distributions` removed — the file never references
 # Distributions.* (the few random draws use Base.rand directly).
 # Distributions pulls in StatsBase / StatsFuns / SpecialFunctions and
@@ -677,7 +686,7 @@ function _build_rhs!(RHS, u, params, time)
         # state and u was written from it. Reloading uaux from u here is an
         # exact no-op that costs a full 2*npoin*neqs sweep per RHS evaluation.
     else
-        if u isa CUDA.CuArray
+        if _is_cuda_array(u)
             # S3: the state already lives on the device; copy it into the rhs ctx
             c = _rhs_ctx!(params)
             @inbounds for q = 1:params.neqs
@@ -698,7 +707,7 @@ function _build_rhs!(RHS, u, params, time)
     # RHS_CTX_RELOAD_DEV (2026-11-04): _rhs_gpu_begin!() 刚把 _RHS_CTX_FRESH[] 置 false，
     # 而 _gpu_rhs_front! 里的 _rhs_ctx! 会用 host 的 params.uaux 覆盖 c.Q（device 状态下它是陈旧的）。
     # 这里在 _rhs_gpu_begin!() 之后把真实状态 u 重新灌进 c.Q。
-    if u isa CUDA.CuArray
+    if _is_cuda_array(u)
         # PERF: the block below overwrites all of c.Q from `u`, so the upload of the
         # stale host mirror that _rhs_ctx! would do (npoin*neqs*T = 6.6 MB/rank per
         # rhs! call) is pure waste.  FRESH=true skips exactly that copy; the ctx is
@@ -926,7 +935,7 @@ function _build_rhs!(RHS, u, params, time)
                                        params.ω, neqs, params.inputs, AD, SD) 
 
     if lrgpu
-        if RHS isa CUDA.CuArray
+        if _is_cuda_array(RHS)
             @timeit_debug JEXPRESSO_TIMER "DSS_global_RHS" _gpu_rhs_assemble_checked!(RHS, params.rhs_el, neqs, params)
         else
             @timeit_debug JEXPRESSO_TIMER "DSS_global_RHS" _gpu_rhs_assemble_checked!(params.RHS, params.rhs_el, neqs, params)

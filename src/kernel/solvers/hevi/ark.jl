@@ -1298,8 +1298,15 @@ function ark_step_filter!(u, p, t; dt = nothing)
 end
 
 # Optional short-run diagnostics; disabled in production by default.
-const ARK_AMR_CACHE_AUDIT = Ref(get(ENV, "JEXPRESSO_AMR_CACHE_AUDIT", "0") == "1")
+# JEXPRESSO_AMR_CACHE_AUDIT=N: print the cache/wmax line every N steps (0 = off, 1 = every
+# step).  The wmax line costs a host sweep over every point plus an MPI.Allreduce, i.e. a
+# collective that synchronises all ranks -- fine as a probe, wasteful on a 43200-step
+# production run.  2026-11-11: it used to be a boolean; the count keeps the monitor while
+# making it cheap.
+const ARK_AMR_CACHE_AUDIT_N = Ref(parse(Int, get(ENV, "JEXPRESSO_AMR_CACHE_AUDIT", "0")))
+const ARK_AMR_CACHE_AUDIT = Ref(ARK_AMR_CACHE_AUDIT_N[] > 0)
 const ARK_AMR_CACHE_LAST = Ref{Any}(nothing)
+const ARK_AMR_CACHE_STEP = Ref(0)
 function _ark_amr_cache_init!(integrator)
     ARK_AMR_CACHE_AUDIT[] || return nothing
     p = integrator.p; mesh = p.mesh; old = ARK_AMR_CACHE_LAST[]
@@ -1314,6 +1321,8 @@ function _ark_amr_cache_init!(integrator)
 end
 function _ark_amr_cache_wmax!(u, p, t)
     ARK_AMR_CACHE_AUDIT[] || return nothing
+    n = ARK_AMR_CACHE_AUDIT_N[]
+    n <= 1 || (ARK_AMR_CACHE_STEP[] += 1) % n == 0 || return nothing
     np = Int(p.mesh.npoin); wm = 0.0
     @inbounds for ip=1:np
         wm = max(wm, abs(u[3*np+ip]/u[ip]))
@@ -1355,6 +1364,25 @@ end
     return nothing
 end
 
+# Charge one device pass to a named HEVI_PROFILE row, with the same
+# synchronise _ark_gap! needs and for the same reason: the pass is a queue of
+# kernels, so without it the piece is smeared into whatever runs next. On the
+# STATE_DEV path that was the whole problem -- rhs_dev!, f_imp and the filter
+# ran asynchronously and dropped into the profile's `gap` as one 0.39 s/step
+# lump (60x12 km deck, 0.98 s/step). Returns f()'s value so a pass whose
+# result is a predicate (the device filter) can be timed in place. A no-op
+# when the profile is off: the un-instrumented step keeps the overlap
+# between the RHS and the stage solve, which is part of why it is fast.
+function _devprof!(f::F, tkey::Symbol, nkey::Symbol) where {F}
+    hevi_prof_on() || return f()
+    _t = time_ns()
+    r = f()
+    CUDA.synchronize()
+    setfield!(HEVI_PROFILE, tkey, getfield(HEVI_PROFILE, tkey) + (time_ns() - _t) * 1e-9)
+    setfield!(HEVI_PROFILE, nkey, getfield(HEVI_PROFILE, nkey) + 1)
+    return r
+end
+
 #=----------------------------------------------------------------------------
  S3: state residency (JEXPRESSO_STATE_DEV=1).
  fE/fI/u/uprev/tmp/k/fsalfirst live on the device; the ARK stage arithmetic is
@@ -1387,7 +1415,9 @@ function _ark_step_dev!(cache, tab, hv, p, t, dt, s, uprev, u)
     copyto!(dv.uprev, uprev)
     ldw = HEVI_DIRICHLET_WALLS[] && (get(p.inputs, :ladapt, false) == true ||
                                      get(ENV, "JEXPRESSO_IMEX_WALL_FE", "0") == "1")
-    _gpu_fimp!(dv.fI[1], dv.uprev, p, op; dev = true)
+    _devprof!(:t_fimp, :n_fimp) do
+        _gpu_fimp!(dv.fI[1], dv.uprev, p, op; dev = true)
+    end
     @. dv.fE[1] = dv.fsalfirst - dv.fI[1]
     ldw && _ark_zero_wall_fE_dev!(dv.fE[1], op, p)
     for i = 2:s
@@ -1419,8 +1449,12 @@ function _ark_step_dev!(cache, tab, hv, p, t, dt, s, uprev, u)
         else
             copyto!(dv.U, dv.tmp)
         end
-        rhs_dev!(dv.k, dv.U, p, t + tab.cE[i] * dt)
-        _gpu_fimp!(dv.fI[i], dv.U, p, op; dev = true)
+        _devprof!(:t_rhs, :n_rhs) do
+            rhs_dev!(dv.k, dv.U, p, t + tab.cE[i] * dt)
+        end
+        _devprof!(:t_fimp, :n_fimp) do
+            _gpu_fimp!(dv.fI[i], dv.U, p, op; dev = true)
+        end
         @. dv.fE[i] = dv.k - dv.fI[i]
         ldw && _ark_zero_wall_fE_dev!(dv.fE[i], op, p)
     end
@@ -1430,22 +1464,37 @@ function _ark_step_dev!(cache, tab, hv, p, t, dt, s, uprev, u)
         bE != 0.0 && (@. dv.u += (dt * bE) * dv.fE[i])
         bI != 0.0 && (@. dv.u += (dt * bI) * dv.fI[i])
     end
-    rhs_dev!(dv.k, dv.u, p, t + dt)
-    if ARK_FILTER_AT_STEP[] && FILTER_GPU[] && FILTER_GPU_STATE_IMPL[] !== nothing &&
-       FILTER_GPU_STATE_IMPL[](dv.u, p, t + dt, dt; ladapt = get(p.inputs, :ladapt, false),
-                               repeat = -1)
+    _devprof!(:t_rhs, :n_rhs) do
+        rhs_dev!(dv.k, dv.u, p, t + dt)
+    end
+    # The device filter's verdict is also its return value, so it is timed in
+    # place: _devprof! hands back what f() returned.
+    lfdev = ARK_FILTER_AT_STEP[] && FILTER_GPU[] && FILTER_GPU_STATE_IMPL[] !== nothing
+    if lfdev
+        lfdev = _devprof!(:t_filter, :n_filter) do
+            FILTER_GPU_STATE_IMPL[](dv.u, p, t + dt, dt; ladapt = get(p.inputs, :ladapt, false),
+                                    repeat = -1)
+        end
+    end
+    if lfdev
         # JEXPRESSO_FILTER_GPU=1: the whole filter ran on the device state `dv.u`, so the
         # step needs no H2D/D2H of the state around it.  The host mirror `u` is refreshed
         # once, for the dumps and the diagnostics, and the RHS's uaux context was fed on the
         # device (rhs_device.jl `_RHS_CTX`).
         copyto!(u, dv.u)
-        rhs_dev!(dv.k, dv.u, p, t + dt)
+        _devprof!(:t_rhs, :n_rhs) do
+            rhs_dev!(dv.k, dv.u, p, t + dt)
+        end
     else
         copyto!(u, dv.u)                           # host filter input
         if ARK_FILTER_AT_STEP[]
-            ark_step_filter!(u, p, t + dt; dt = dt)
+            _devprof!(:t_filter, :n_filter) do
+                ark_step_filter!(u, p, t + dt; dt = dt)
+            end
             copyto!(dv.u, u)
-            rhs_dev!(dv.k, dv.u, p, t + dt)
+            _devprof!(:t_rhs, :n_rhs) do
+                rhs_dev!(dv.k, dv.u, p, t + dt)
+            end
         end
     end
     # RHS projects/repairs its input in place. Commit AFTER its final call,

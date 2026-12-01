@@ -28,8 +28,7 @@
 
  ## Arithmetic parity with the host filter
 
- The host order of every accumulation is reproduced, which is what makes the device result
- equal to the host result (JEXPRESSO_FILTER_GPU_CHECK=n measures it, see below):
+ The CONFORMING part of the filter reproduces the host order of every accumulation:
 
    * element tensor filter: one block per element, one thread per node, and each thread runs
      the same `for l = 1:ngl` sum in ascending l as `_filter_elem_3d!`, so every FMA rounds
@@ -37,14 +36,30 @@
    * element -> point assembly: the host `DSS_rhs!` accumulates, for each (point, equation),
      the elements in ascending element index.  A *point-CSR* built at setup holds each
      point's elements in that order and one thread walks one (point, equation) row.
-   * NCC gather: the host accumulates on two levels -- per facet an inner sum over the facet's
-     child nodes (`M_gatter_tmp[j] += Lt1*Lt2*Mg[i]`, i ascending), then
-     `M[IPp[j]] += M_gatter_tmp[j]` in facet order.  Both levels are reproduced (the inner
-     sums into a (facet, facet-node) scratch, then per-target CSR rows in facet order).
-   * NCC scatter, mass divide, tail: per (point, equation) rows, same expression order.
+   * mass divide, tail: per (point, equation) rows, same expression order.
    * DSS halo assembly (`assemble_mpi!`): packed to the shared rows only, but the same two
      phases, the same add/assign order (rank ascending, then position) and the same message
      layout.
+
+ The order is identical, but do NOT claim bitwise equality of the full filter: measured with
+ JEXPRESSO_FILTER_GPU_CHECK=3 on the production deck the equations differ by a few ulps
+ (~1e-15 relative; eq 5, rho*hl ~ 3e5, is 3.5e-10 absolute).  The same numbers to the last
+ digit came out of the pre-refactor device filter (NCCHECK_CONF_OLD vs NCCHECK_CONF), so the
+ residual is in the shared conforming arithmetic, not in the AMR maps this file now reuses.
+
+ The AMR (non-conforming) gather and scatter have NO second implementation in this file.
+ They are the Schur sweeps' sparse maps (`SchurNCMats`, schur_kernel.jl) applied as device
+ CSR matmuls (JEXPRESSO_FILTER_GPU_NCC=1):
+
+   * `BoutO` = `DSS_rhs!` + `DSS_nc_gather_rhs!` on the element array, in one SpMM; `Bout_gO`
+     is its parent-ghost / orphan row block, exchanged through the plan's own cache.
+   * `S` (hanging rows from the PRE-scatter values), `Sg` (the ghost children's rows) and
+     `ncf_orphan_scatter!`'s plan are the scatter, the same objects `_ncm_scatter!` and
+     `_gpu_scatter!` use.
+
+ A sparse row is one sum where the host loops add in two levels (per facet, then per parent),
+ so the AMR result agrees with the host to ROUNDING (~1e-15 relative), not bit for bit.
+ That is the measured contract: do not expect or claim bitwise parity on an AMR mesh.
 
  `JEXPRESSO_FILTER_GPU_CHECK=n` runs the host filter as well for the first n calls, on a copy
  of the input state, prints the max |device - host| per equation and then *keeps the device
@@ -54,8 +69,15 @@
 
  The device path is skipped -- and `filter!` runs exactly as before -- for `:lfilter_upper`
  (UPPER_FILTER[] != nothing), `momentum_z_filter` (MOMENTUM_Z_FILTER[] != nothing), a dense
- :Minv, a state that is not a host Vector{Float64}, ngl > 8, or (for the NCC part) a mesh
- whose hanging-facet scatter has a child node that is also a parent of another facet.
+ :Minv, a state that is not a host Vector{Float64}, ngl > 8, an AMR mesh with
+ JEXPRESSO_FILTER_GPU_NCC=0 (the default), or an AMR mesh whose shared SchurNCMats maps
+ cannot be built.  There is deliberately no NCC fallback of its own: when the shared maps
+ are unavailable the whole device filter steps aside (one warning) instead of running a
+ second, unexercised implementation.  Both AMR decisions are COLLECTIVE (`hasnc` = some rank
+ has some NC facet, then every rank's maps built): the exchanges are collective, and a rank
+ whose own facet lists are empty still has to take part.  The maps are the same
+ `SchurNCMats` object the Schur sweeps use, so when they were already built the filter pays
+ nothing for them.
 
  ## Env
 
@@ -63,25 +85,29 @@
    JEXPRESSO_FILTER_GPU_TIME=1   per-phase device timings (printed every 50 calls and the
                                  first 3)
    JEXPRESSO_FILTER_GPU_CHECK=n  compare against the host filter for the first n calls
-   JEXPRESSO_FILTER_GPU_NCC=0    keep the NCC gather/scatter on the host side of the device
-                                 path (debug; the NCC terms are then added by the host routines)
+   JEXPRESSO_FILTER_GPU_NCC=1    run the AMR gather/scatter on the device through the shared
+                                 SchurNCMats maps (default 0 = such meshes use the host filter)
    JEXPRESSO_FILTER_GPU_DSS=0    stage the whole point array through the host assembler
                                  instead of the packed shared-row exchange (debug)
    JEXPRESSO_FILTER_GPU_UAUX=0   do not refresh the host params.uaux mirror after the filter
    JEXPRESSO_FILTER_GPU_PIN=0    do not stage u through page-locked memory
 ==========================================================================================#
 
+using CUDA.CUSPARSE: CuSparseMatrixCSR
+
 #---------------------------------------------------------------------------------------
 # switches and phase timers
 #---------------------------------------------------------------------------------------
 const FG_TIME        = Ref(get(ENV, "JEXPRESSO_FILTER_GPU_TIME", "0") == "1")
 const FG_TIME_EVERY  = Ref(parse(Int, get(ENV, "JEXPRESSO_FILTER_GPU_TIME_EVERY", "50")))
-# The device NCC gather/scatter is implemented (kernels + host-staged MPI) and its synthetic
-# unit test (tools/filter_gpu_step_test.jl --ncc) is the only validation it has so far: it has
-# NOT yet been checked against the host DSS_nc_gather_rhs!/DSS_nc_scatter_rhs_cols! on a mesh
-# that really carries hanging facets.  Until it is, the default is to keep such meshes on the
-# *host* filter entirely (JEXPRESSO_FILTER_GPU_NCC=0): the whole-filter fallback in
-# _fg_supported is what makes that safe, because a partially applied NCC would be silently
+# The device NCC gather/scatter has no kernels of its own: it applies the shared SchurNCMats
+# maps (the ones the Schur sweeps use) as device CSR matmuls, and has been checked against the
+# host filter on an AMR mesh that carries hanging facets (NCCHECK_FIX3: 28 local-local facets
+# per rank, 497-505 hanging rows, worst relative deviation 1.14e-15, worst absolute 3.49e-10
+# on eq 5 where rho*hl ~ 3e5 -- i.e. agreement at rounding, not bitwise; see the header).
+# The default is still to keep such meshes on the *host* filter entirely
+# (JEXPRESSO_FILTER_GPU_NCC=0); when the maps cannot be built the whole device filter steps
+# aside (the fallback in _fg_supported), because a partially applied NCC would be silently
 # wrong rather than merely slow.
 const FG_NCC         = Ref(get(ENV, "JEXPRESSO_FILTER_GPU_NCC", "0") == "1")
 const FG_DSS         = Ref(get(ENV, "JEXPRESSO_FILTER_GPU_DSS", "1") == "1")
@@ -121,8 +147,10 @@ end
 
 # --- 1. per-element tensor filter ------------------------------------------------------
 # Replicates `_filter_elem_3d!` (filter.jl) for every equation of one element and writes the
-# element array.  Layouts:
-#   db[m + neqs*(e-1 + nelem*(n-1))],  n = i + ngl*(j-1) + ngl^2*(k-1)   (element fastest)
+# element array.  Layout:
+#   db[(e-1 + nelem*(n-1)) + 1 + nE*(m-1)],  n = i + ngl*(j-1) + ngl^2*(k-1),  nE = nelem*ngl^3
+# -- i.e. a plain (nE, neqs) matrix whose column order is the shared `BoutO`'s (EidxO:
+# element fastest, node slowest), so the AMR gather is one SpMM.
 #   du[ip + npoin*(m-1)]   the flat state, the same layout as `u`;  dqe likewise
 # ddv[e] selects the per-element matrix pair of :filter_basis => "orthogonal_xy"
 # (1/2/3 = the element's local vertical direction, see _elem_vertical_dir); 0 = use the
@@ -141,6 +169,7 @@ function _fg_kc_elem!(db, du, dqe, dconn, dJe, dω, dfx, dfyt, dfzt, dh, dht, do
     bzeta = i + ngl*(j-1)                                 # zeta: reads sh[bzeta + ngl2*(l-1)]
     ωi = dω[i]; ωj = dω[j]; ωk = dω[k]
     dbase = e - 1 + nelem*(n-1)
+    nE    = nelem*ngl3
     Je    = dJe[dbase + 1]
     for m = 1:neqs
         CUDA.sync_threads()
@@ -174,20 +203,22 @@ function _fg_kc_elem!(db, du, dqe, dconn, dJe, dω, dfx, dfyt, dfzt, dh, dht, do
             @inbounds acc += w * sh[bzeta + ngl2*(l-1)]
         end
         # b[e,i,j,k,m] = fqf * ω[i]*ω[j]*ω[k]*Je : the host's left-to-right product
-        @inbounds db[m + neqs*dbase] = acc * ωi * ωj * ωk * Je
+        @inbounds db[dbase + 1 + nE*(m-1)] = acc * ωi * ωj * ωk * Je
     end
     return nothing
 end
 
-# --- 2. element -> point assembly (DSS_rhs!) -------------------------------------------
-function _fg_kc_asm!(dB, db, aptr, aent, npoin::Int, neqs::Int)
+# --- 2. element -> point assembly (DSS_rhs!), conforming path only ----------------------
+# (on an AMR mesh the assembly and the NCC gather are the shared `BoutO` SpMM, see
+# _fg_apply!)
+function _fg_kc_asm!(dB, db, aptr, aent, npoin::Int, neqs::Int, nE::Int)
     g = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
     g > npoin*neqs && return nothing
     m  = (g - 1) ÷ npoin + 1
     ip = g - (m - 1)*npoin
     acc = @inbounds dB[g]
     for k = Int(aptr[ip]):Int(aptr[ip+1])-1
-        @inbounds acc += db[m + neqs*Int(aent[k])]
+        @inbounds acc += db[Int(aent[k]) + 1 + nE*(m-1)]
     end
     @inbounds dB[g] = acc
     return nothing
@@ -223,38 +254,11 @@ function _fg_kc_cp!(dst, src, n::Int)
     return nothing
 end
 
-# --- 6. NCC: per-facet inner sums ------------------------------------------------------
-# s[(jj-1) + ngl2*(idx-1) + nsrc*(m-1)] = sum over the child nodes i of facet idx, in
-# ascending i (the host's `for i2; for i1`), of Lt1[j1,i1]*Lt2[j2,i2]*Mel[i].
-function _fg_kc_ncsum!(ds, db, dfacbase, dmask_f, dinterp, dhalf, nsrc::Int, ngl::Int,
-                       ngl2::Int, neqs::Int)
-    t = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
-    t > nsrc*neqs && return nothing
-    m   = (t - 1) ÷ nsrc + 1
-    r   = t - (m - 1)*nsrc
-    idx = (r - 1) ÷ ngl2 + 1
-    jj  = r - (idx - 1)*ngl2
-    j1  = (jj - 1) % ngl + 1
-    j2  = (jj - 1) ÷ ngl + 1
-    h1  = Int(dhalf[idx])
-    h2  = Int(dhalf[nsrc + idx])
-    b0  = ngl2*(idx - 1)
-    hm  = ngl*ngl
-    acc = 0.0
-    for i2 = 1:ngl, i1 = 1:ngl
-        ii = i1 + ngl*(i2 - 1)
-        Int(dmask_f[b0 + ii]) != 0 && continue
-        w = @inbounds dinterp[i1 + ngl*(j1-1) + hm*(h1-1)] *
-                      dinterp[i2 + ngl*(j2-1) + hm*(h2-1)]
-        @inbounds acc += w * db[Int(dfacbase[b0 + ii])*neqs + m]
-    end
-    @inbounds ds[r + nsrc*(m-1)] = acc
-    return nothing
-end
-
-# --- 7. ordered row accumulation (the gather's workhorse) ------------------------------
+# --- 6. ordered row accumulation -------------------------------------------------------
 # One thread per (target row, equation); the CSR entries are walked in order, so the
-# rounding sequence is the host's.
+# rounding sequence is the host's.  Used for the received NCC gather values (one add per
+# ghost parent), the DSS halo assembly and the orphan scatter -- never for the facet math
+# itself, which is the shared BoutO/S/Sg SpMM.
 function _fg_kc_rowadd!(dM, dsrc, dptr, dent, dw, dtgt, ntgt::Int, nrow::Int, nsrc::Int,
                         neqs::Int)
     t = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
@@ -271,7 +275,7 @@ function _fg_kc_rowadd!(dM, dsrc, dptr, dent, dw, dtgt, ntgt::Int, nrow::Int, ns
     return nothing
 end
 
-# --- 8. ordered row assignment (last writer wins, as in the host `for idx` loops) ------
+# --- 7. ordered row assignment (last writer wins, as in the host `for idx` loops) ------
 function _fg_kc_rowset!(dM, dsrc, dptr, dent, dtgt, ntgt::Int, nrow::Int, nsrc::Int,
                         neqs::Int)
     t = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
@@ -288,85 +292,7 @@ function _fg_kc_rowset!(dM, dsrc, dptr, dent, dtgt, ntgt::Int, nrow::Int, nsrc::
     return nothing
 end
 
-# --- 9. NCC: the sub-buffer of contributions no facet of their own cell gathers -------
-function _fg_kc_unc!(dsub, db, uptr, uent, nsub::Int, neqs::Int)
-    t = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
-    t > nsub*neqs && return nothing
-    m  = (t - 1) ÷ nsub + 1
-    s  = t - (m - 1)*nsub
-    acc = 0.0
-    for k = Int(uptr[s]):Int(uptr[s+1])-1
-        @inbounds acc += db[Int(uent[k])*neqs + m]
-    end
-    @inbounds dsub[s + nsub*(m-1)] = acc
-    return nothing
-end
-
-# --- 10. NCC scatter: hanging child nodes from their parent facet ---------------------
-# The host writes M[IPc_list[i,idx]] for every facet in ascending idx, so the last facet that
-# reaches a child node wins (dscat_facet); the sum over the parent facet's nodes is in
-# ascending jj, as in the host loop.
-function _fg_kc_scat!(dM, dIPp, dscat_facet, dscat_ih, dinterp, dhalf, nfac::Int,
-                      npoin::Int, ngl::Int, ngl2::Int, neqs::Int)
-    t = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
-    t > npoin*neqs && return nothing
-    m  = (t - 1) ÷ npoin + 1
-    ip = t - (m - 1)*npoin
-    idx = Int(dscat_facet[ip])
-    idx == 0 && return nothing
-    ih  = Int(dscat_ih[ip])
-    i1  = (ih - 1) % ngl + 1
-    i2  = (ih - 1) ÷ ngl + 1
-    h1  = Int(dhalf[idx])
-    h2  = Int(dhalf[nfac + idx])
-    b0  = ngl2*(idx - 1)
-    hm  = ngl*ngl
-    acc = 0.0
-    for j2 = 1:ngl, j1 = 1:ngl
-        w = @inbounds dinterp[i1 + ngl*(j1-1) + hm*(h1-1)] *
-                      dinterp[i2 + ngl*(j2-1) + hm*(h2-1)]
-        @inbounds acc += w * dM[Int(dIPp[b0 + j1 + ngl*(j2-1)]) + npoin*(m-1)]
-    end
-    @inbounds dM[ip + npoin*(m-1)] = acc
-    return nothing
-end
-
-# --- 11. NCC scatter: the ghost children's interpolation, into the send buffer --------
-function _fg_kc_scatg!(dG, dM, dIPp_cg, dhalf_cg, ncg::Int, ngl::Int, ngl2::Int, neqs::Int,
-                       npoin::Int)
-    t = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
-    t > ncg*ngl2*neqs && return nothing
-    m   = (t - 1) ÷ (ncg*ngl2) + 1
-    r   = t - (m - 1)*(ncg*ngl2)
-    idx = (r - 1) ÷ ngl2 + 1
-    ii  = r - (idx - 1)*ngl2
-    i1  = (ii - 1) % ngl + 1
-    i2  = (ii - 1) ÷ ngl + 1
-    h1  = Int(dhalf_cg[idx])
-    h2  = Int(dhalf_cg[ncg + idx])
-    b0  = ngl2*(idx - 1)
-    hm  = ngl*ngl
-    acc = 0.0
-    for j2 = 1:ngl, j1 = 1:ngl
-        w = @inbounds dinterp[i1 + ngl*(j1-1) + hm*(h1-1)] *
-                      dinterp[i2 + ngl*(j2-1) + hm*(h2-1)]
-        @inbounds acc += w * dM[Int(dIPp_cg[b0 + j1 + ngl*(j2-1)]) + npoin*(m-1)]
-    end
-    @inbounds dG[r + ncg*ngl2*(m-1)] = acc
-    return nothing
-end
-
-# --- 12. the gather's orphan rows (plan.lx): X[npg + x] = orph_w[x] * B[orph_s[x]] ----
-function _fg_kc_xbuf!(dX, dB, dw, dt, nrow0::Int, no::Int, npoin::Int, neqs::Int)
-    t = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
-    t > no*neqs && return nothing
-    m = (t - 1) ÷ no + 1
-    x = t - (m - 1)*no
-    @inbounds dX[nrow0 + x + (nrow0 + no)*(m-1)] = dw[x] * dB[Int(dt[x]) + npoin*(m-1)]
-    return nothing
-end
-
-# --- 13. gather rows into the packed staging buffer (hstage[k, m] = dsrc[idx[k], m]) --
+# --- 8. gather rows into the packed staging buffer (hstage[k, m] = dsrc[idx[k], m]) --
 function _fg_kc_pack!(dh, dsrc, didx, n::Int, nsrc::Int, neqs::Int)
     t = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
     t > n*neqs && return nothing
@@ -376,7 +302,7 @@ function _fg_kc_pack!(dh, dsrc, didx, n::Int, nsrc::Int, neqs::Int)
     return nothing
 end
 
-# --- 14. zero a list of rows of a point array -----------------------------------------
+# --- 9. zero a list of rows of a point array -----------------------------------------
 function _fg_kc_zero_rows!(dM, dtgt, ntgt::Int, nrow::Int, neqs::Int)
     t = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
     t > ntgt*neqs && return nothing
@@ -411,31 +337,6 @@ function _fg_csr(rows::Vector{Int32}, pay::Vector{Int32}, wgt::Vector{Float64})
     return tl, ptr, ent, w
 end
 _fg_csr(rows, pay) = _fg_csr(rows, pay, ones(length(pay)))
-
-#----------
-# The node ordering of a facet, matching the IPc_list / IPp_list / Mg convention: the
-# flattened facet grid runs with the first in-facet direction fastest.
-function _fg_facet_nodes(fid::Int, ngl::Int)
-    out = Vector{Int32}(undef, ngl*ngl)
-    c = 0
-    for i2 = 1:ngl, i1 = 1:ngl
-        c += 1
-        if fid == 1                                            # front:  (i, ngl, k)
-            out[c] = Int32(i1 + ngl*(ngl-1) + ngl*ngl*(i2-1))
-        elseif fid == 2                                        # back:   (i, 1, k)
-            out[c] = Int32(i1 + ngl*ngl*(i2-1))
-        elseif fid == 3                                        # bottom: (i, j, ngl)
-            out[c] = Int32(i1 + ngl*(i2-1) + ngl*ngl*(ngl-1))
-        elseif fid == 4                                        # top:    (i, j, 1)
-            out[c] = Int32(i1 + ngl*(i2-1))
-        elseif fid == 5                                        # right:  (1, j, k)
-            out[c] = Int32(1 + ngl*(i1-1) + ngl*ngl*(i2-1))
-        else                                                   # left:   (ngl, j, k)
-            out[c] = Int32(ngl + ngl*(i1-1) + ngl*ngl*(i2-1))
-        end
-    end
-    return out
-end
 
 #----------
 Base.@kwdef mutable struct FiltGPU
@@ -485,62 +386,41 @@ Base.@kwdef mutable struct FiltGPU
     hstage::Any = nothing
     hstage2::Any = nothing
     comm::Any = nothing
-    # NCC
+    # AMR (JEXPRESSO_FILTER_GPU_NCC=1): the shared SchurNCMats maps on the device
     ncc::Bool = false
+    nccwhy::String = ""
+    ncm::Any = nothing             # the SchurNCMats these device matrices came from
     nfac::Int = 0
+    hasnc::Bool = false            # ANY rank has facets (collective: the fallback must agree)
     npg::Int = 0
     ncg::Int = 0
-    nsub::Int = 0
-    dIPp::Any = nothing
-    dIPp_cg::Any = nothing
-    dfacbase::Any = nothing
-    dfacbase_pg::Any = nothing
-    dmask_f::Any = nothing
-    dmask_pg::Any = nothing
-    dhalf::Any = nothing
-    dhalf_pg::Any = nothing
-    dhalf_cg::Any = nothing
-    dinterp::Any = nothing
-    dS::Any = nothing
-    dSpg::Any = nothing
-    dG::Any = nothing
-    dghostP::Any = nothing
-    dX::Any = nothing
-    dC::Any = nothing
-    dC2::Any = nothing
+    nE::Int = 0
+    nh::Int = 0                    # hanging rows of S
+    nslot_p::Int = 0               # rows of Bout_gO (parent-ghost + orphan gather rows)
+    nslot_c::Int = 0               # rows of Sg (ghost children)
+    dBoutO::Any = nothing          # npoin x nE : DSS_rhs! + DSS_nc_gather_rhs!
+    dBout_gO::Any = nothing        # nslot_p x nE
+    dS::Any = nothing              # nh x npoin : hanging rows from the pre-scatter values
+    dSg::Any = nothing             # nslot_c x npoin
+    dgbp::Any = nothing            # nslot_p x neqs gather send buffer
+    dgbc::Any = nothing            # nslot_c x neqs scatter send buffer
+    dsh::Any = nothing             # nh x neqs hanging-row sums
+    dC::Any = nothing              # received gather values
+    dC2::Any = nothing             # received scatter values
     hX::Any = nothing
     hY::Any = nothing
     hZ::Any = nothing
-    # gather: facet sums -> points
-    lptr::Any = nothing
-    lent::Any = nothing
-    ltgt::Any = nothing
-    lolw::Any = nothing
-    lnt::Int = 0
-    # unc / app
-    uptr::Any = nothing
-    uent::Any = nothing
-    dsub::Any = nothing
-    amptr::Any = nothing
-    ame::Any = nothing
-    amw::Any = nothing
-    amt::Any = nothing
-    amnt::Int = 0
-    agptr::Any = nothing
-    age::Any = nothing
-    agw::Any = nothing
-    agt::Any = nothing
-    agnt::Int = 0
     # gather: the received parent-ghost values -> points
     rptr::Any = nothing
     rent::Any = nothing
     rtgt::Any = nothing
     rw1::Any = nothing
     rnt::Int = 0
-    nrecv_g::Int = 0
-    # scatter
-    dscat_facet::Any = nothing
-    dscat_ih::Any = nothing
+    # scatter: the hanging rows -> points, and the received child values -> points
+    sptr::Any = nothing
+    sent::Any = nothing
+    stgt::Any = nothing
+    snt::Int = 0
     cptr::Any = nothing
     cent::Any = nothing
     ctgt::Any = nothing
@@ -548,11 +428,7 @@ Base.@kwdef mutable struct FiltGPU
     nrecv_c::Int = 0
     # orphans (plan.lx)
     lx::Bool = false
-    norph::Int = 0
-    nxrows::Int = 0
     disend::Any = nothing
-    dorecv::Any = nothing
-    dorecvw::Any = nothing
     doipu::Any = nothing
     dOsend::Any = nothing
     optr::Any = nothing
@@ -561,8 +437,6 @@ Base.@kwdef mutable struct FiltGPU
     ow1::Any = nothing
     ont::Int = 0
     norecv::Int = 0
-    dox_w::Any = nothing
-    dox_s::Any = nothing
     # DSS halo assembler
     dss::Any = nothing
     hB::Any = nothing
@@ -602,7 +476,32 @@ end
 
 const FILT_GPU = Ref{Any}(nothing)
 
+# Drop the previous mesh's filter state and hand its device memory back BEFORE the new
+# generation is allocated, the way _schur_gpu_data does for the Schur arrays.  Without it the
+# old FiltGPU is still referenced (by FILT_GPU[] and by the caller's local) while _fg_setup!
+# allocates the new one, so BOTH generations are resident through the rebuild.  On the 60x60 km
+# L2 case that doubles the filter's footprint at exactly the moment the mesh triples, and the
+# new allocations are what failed ("Out of GPU memory ... 41.389 MiB" inside _fg_setup!, remesh
+# at t=200, 10 ranks per GPU).  The caller must drop its own reference first -- see the two
+# `G = nothing` lines at the call sites -- or the collection cannot free anything.
+function _fg_drop_state!()
+    FILT_GPU[] === nothing && return nothing
+    FILT_GPU[] = nothing
+    GC.gc(true)
+    CUDA.reclaim()
+    return nothing
+end
+
 _fg_icu(v) = CUDA.CuArray(Int32.(v))
+
+# The late fallback (an AMR mesh whose shared maps did not build) must be taken on EVERY rank
+# or none: the host filter is collective too, and a rank running the device exchanges while
+# another runs the host filter would deadlock.  The maps are built from the same mesh on
+# every rank, so this is normally unanimous already; one int allreduce makes it so.
+function _fg_ncc_unanimous(G::FiltGPU)
+    G.ncc && return true
+    return MPI.Allreduce(0, MPI.MIN, G.comm) == 1
+end
 
 # gip -> local point.  mesh.gip2ip is a Vector{Int} of length gnpoin with 0 for the global
 # points this rank does not hold (Geom.jl / mesh.jl), so `haskey` is the wrong test; the
@@ -680,19 +579,27 @@ function _fg_setup!(params, npoin::Int, nelem::Int, ngl::Int, neqs::Int)
     G.fx_h = Float64.(params.fx); G.fyt_h = Float64.(params.fy_t); G.fzt_h = Float64.(params.fz_t)
 
     # ---- work buffers
+    # dB and db are plain (points, eqs) / (element nodes, eqs) matrices so that the AMR
+    # gather is a single SpMM against the shared BoutO; linear indexing keeps the kernels
+    # unchanged.
     nn = npoin*neqs
+    G.nE    = nelem*ngl3
     G.du    = CUDA.zeros(Float64, nn)
-    G.dB    = CUDA.zeros(Float64, nn)
-    G.db    = CUDA.zeros(Float64, neqs*nelem*ngl3)
+    G.dB    = CUDA.zeros(Float64, npoin, neqs)
+    G.db    = CUDA.zeros(Float64, G.nE, neqs)
     G.duaux = CUDA.zeros(Float64, nn)
     G.hstage  = _fg_stage(nn)
     G.hstage2 = _fg_stage(nn)
 
-    _fg_ncc_setup!(G, params)
+    _fg_ncm_setup!(G, params)
     _fg_dss_setup!(G, params)
     FILT_GPU[] = G
     return G
 end
+
+# host CSC -> device CSR.  (schur_gpu.jl has `_csr` for the same one-line conversion, but
+# that file is only loaded with JEXPRESSO_SCHUR_GPU=1; the filter must also run without it.)
+_fg_csrdev(A::SparseMatrixCSC) = CuSparseMatrixCSR(SparseMatrixCSC{Float64, Int32}(A))
 
 function _fg_stage(n::Int)
     if FG_PIN[]
@@ -705,265 +612,110 @@ function _fg_stage(n::Int)
 end
 
 #---------------------------------------------------------------------------------------
-# NCC planning
+# AMR (non-conforming) maps
+#
+# There is no NCC math in this file.  The gather is the Schur sweeps' `BoutO` / `Bout_gO`
+# (DSS_rhs! + DSS_nc_gather_rhs! on the element array, schur_kernel.jl) and the scatter is
+# the Schur sweeps' `S` / `Sg` plus `ncf_orphan_scatter!`'s plan -- exactly the objects
+# `_ncm_scatter!` and `_gpu_scatter!` use.  This function only converts them to device CSR
+# and builds the small host maps (received rows -> local points).
 #---------------------------------------------------------------------------------------
-function _fg_ncc_setup!(G::FiltGPU, params)
+function _fg_ncm_setup!(G::FiltGPU, params)
     m    = params.mesh
-    ngl  = G.ngl; ngl2 = G.ngl2; neqs = G.neqs; nelem = G.nelem; npoin = G.npoin
+    ngl  = G.ngl; ngl2 = G.ngl2; neqs = G.neqs; npoin = G.npoin
     nfac = length(m.non_conforming_facets)
     npg  = length(m.non_conforming_facets_parents_ghost)
     ncg  = length(m.non_conforming_facets_children_ghost)
     G.nfac = nfac; G.npg = npg; G.ncg = ncg
-    interp = Float64.(params.interp)
-    G.dinterp = _fg_cu(interp)
-    ok = true
-    why = ""
+    # Collective: whether ANY rank carries an NC facet of ANY kind.  The three lists are per
+    # rank and mutually exclusive (a facet is local-local, child-of-ghost-parent or
+    # ghost-child-of-local-parent), so a rank can have nfac = 0 and still take part in the
+    # exchanges.  Every rank must take the same branch: the exchanges are collective.
+    G.hasnc = MPI.Allreduce(nfac + npg + ncg, MPI.MAX, G.comm) > 0
+    G.hasnc || return nothing                # conforming mesh everywhere: nothing AMR to do
 
-    # ---- per-facet child element-node bases, half indices and the host's skip masks
-    facbase = Vector{Int32}(undef, max(nfac*ngl2, 1))
-    maskf   = Vector{Int32}(undef, max(nfac*ngl2, 1))
-    half    = Vector{Int32}(undef, max(2*nfac, 1))
-    for (idx, ncf) in enumerate(m.non_conforming_facets)
-        e = Int(ncf[1]); fid = Int(ncf[3])
-        nd = _fg_facet_nodes(fid, ngl)
-        b0 = ngl2*(idx - 1)
-        for i = 1:ngl2
-            facbase[b0 + i] = Int32(e - 1 + nelem*(Int(nd[i]) - 1))
-        end
-        half[idx] = Int32(ncf[4]); half[nfac + idx] = Int32(ncf[5])
+    # ---- the shared maps (built once per mesh, also used by the Schur sweeps).  Called on
+    # every rank whenever the mesh is AMR anywhere -- the build is collective too, even on a
+    # rank whose own lists are empty.
+    A = try
+        _schur_ncmats(params)
+    catch err
+        G.nccwhy = "the shared SchurNCMats build failed: " * sprint(showerror, err)
+        return nothing
     end
-    facbase_pg = Vector{Int32}(undef, max(npg*ngl2, 1))
-    mask_pg    = Vector{Int32}(undef, max(npg*ngl2, 1))
-    half_pg    = Vector{Int32}(undef, max(2*npg, 1))
-    for (idx, ncf) in enumerate(m.non_conforming_facets_parents_ghost)
-        e = Int(ncf[1]); fid = Int(ncf[2])
-        nd = _fg_facet_nodes(fid, ngl)
-        b0 = ngl2*(idx - 1)
-        for i = 1:ngl2
-            facbase_pg[b0 + i] = Int32(e - 1 + nelem*(Int(nd[i]) - 1))
+    G.ncm     = A
+    G.nE      = G.nelem*G.ngl3
+    G.nh      = length(A.Sh)
+    G.nslot_p = size(A.Bout_gO, 1)
+    G.nslot_c = size(A.Sg, 1)
+    G.lx      = A.plan !== nothing && A.plan.lx
+
+    G.dBoutO   = _fg_csrdev(A.BoutO)
+    G.dBout_gO = G.nslot_p > 0 ? _fg_csrdev(A.Bout_gO) : nothing
+    G.dS       = G.nh      > 0 ? _fg_csrdev(A.S)       : nothing
+    G.dSg      = G.nslot_c > 0 ? _fg_csrdev(A.Sg)      : nothing
+    G.dgbp = G.nslot_p > 0 ? CUDA.zeros(Float64, G.nslot_p, neqs) : nothing
+    G.dgbc = G.nslot_c > 0 ? CUDA.zeros(Float64, G.nslot_c, neqs) : nothing
+    G.dsh  = G.nh > 0 ? CUDA.zeros(Float64, G.nh, neqs) : nothing
+
+    # ---- the gather's received rows -> local points (A.glocal is the cache's gid list)
+    gl = A.glocal
+    crow = Int32[]
+    for k = 1:length(gl)
+        lip = _fg_loc(m.gip2ip, Int(gl[k]))
+        if lip == 0
+            G.nccwhy = "NCC gather: gid $(Int(gl[k])) has no local point"
+            return nothing
         end
-        half_pg[idx] = Int32(ncf[3]); half_pg[npg + idx] = Int32(ncf[4])
+        push!(crow, Int32(lip))
     end
-    half_cg = Vector{Int32}(undef, max(2*ncg, 1))
-    for (idx, ncf) in enumerate(m.non_conforming_facets_children_ghost)
-        half_cg[idx] = Int32(ncf[3]); half_cg[ncg + idx] = Int32(ncf[4])
-    end
+    tl, ptr, ent, w = _fg_csr(crow, Int32.(1:length(crow)))
+    G.rtgt = _fg_icu(tl); G.rptr = _fg_icu(ptr); G.rent = _fg_icu(ent)
+    G.rw1 = _fg_cu(w); G.rnt = length(tl)
+    G.dC = CUDA.zeros(Float64, max(G.nslot_p, length(crow), 1)*neqs)
+    G.hX = zeros(max(G.nslot_p, 1), neqs)
 
-    # ---- the gather plan (built by DSS_nc_gather_mass! at setup)
-    plan = nfac > 0 ? ncf_plan_of(m.non_conforming_facets) : nothing
-    if nfac > 0 && plan === nothing
-        ok = false
-        why = "no ncf gather plan for this mesh (DSS_nc_gather_mass! has not run)"
-    end
-    if ok && nfac > 0
-        for idx = 1:nfac, i = 1:ngl2
-            b0 = ngl2*(idx - 1)
-            ipc = Int(m.IPc_list[i, idx]); ipp = Int(m.IPp_list[i, idx])
-            maskf[b0 + i] = (plan.skip[i, idx] || ipc == ipp) ? Int32(1) : Int32(0)
-        end
-        for idx = 1:npg, i = 1:ngl2
-            b0 = ngl2*(idx - 1)
-            ipc = Int(m.ip2gip[Int(m.IPc_list_pg[i, idx])])
-            ipp = Int(m.pgip_ghost[b0 + i])
-            mask_pg[b0 + i] = (plan.skip_pg[i, idx] || ipc == ipp) ? Int32(1) : Int32(0)
-        end
-        G.lx = plan.lx
-    end
-
-    G.dfacbase    = _fg_icu(facbase)
-    G.dfacbase_pg = _fg_icu(facbase_pg)
-    G.dmask_f     = _fg_icu(maskf)
-    G.dmask_pg    = _fg_icu(mask_pg)
-    G.dhalf       = _fg_icu(half)
-    G.dhalf_pg    = _fg_icu(half_pg)
-    G.dhalf_cg    = _fg_icu(half_cg)
-    G.dIPp        = _fg_icu(length(m.IPp_list)    > 0 ? m.IPp_list    : Int[])
-    G.dIPp_cg     = _fg_icu(length(m.IPp_list_cg) > 0 ? m.IPp_list_cg : Int[])
-
-    G.nsub = ok && nfac > 0 ? plan.nsub : 0
-    G.dS      = CUDA.zeros(Float64, max(nfac*ngl2*neqs, 1))
-    G.dSpg    = CUDA.zeros(Float64, max(npg*ngl2*neqs, 1))
-    G.dG      = CUDA.zeros(Float64, max(ncg*ngl2*neqs, 1))
-    G.dghostP = CUDA.zeros(Float64, max(npg*ngl2*neqs, 1))
-    G.dX      = CUDA.zeros(Float64, 1)
-    G.dC      = CUDA.zeros(Float64, 1)
-    G.dC2     = CUDA.zeros(Float64, 1)
-    G.hX      = zeros(1, 1)
-    G.hY      = zeros(1, 1)
-    G.hZ      = zeros(1, 1)
-    G.ltgt = _fg_icu(Int[]); G.lptr = _fg_icu(Int32[1]); G.lent = _fg_icu(Int[])
-    G.lolw = _fg_cu(Float64[]); G.lnt = 0
-    G.uptr = _fg_icu(Int32[1]); G.uent = _fg_icu(Int[]); G.dsub = CUDA.zeros(Float64, 1)
-    G.amt = _fg_icu(Int[]);  G.amptr = _fg_icu(Int32[1]); G.ame = _fg_icu(Int[])
-    G.amw = _fg_cu(Float64[]); G.amnt = 0
-    G.agt = _fg_icu(Int[]);  G.agptr = _fg_icu(Int32[1]); G.age = _fg_icu(Int[])
-    G.agw = _fg_cu(Float64[]); G.agnt = 0
-    G.rtgt = _fg_icu(Int[]); G.rptr = _fg_icu(Int32[1]); G.rent = _fg_icu(Int[])
-    G.rw1 = _fg_cu(Float64[]); G.rnt = 0; G.nrecv_g = 0
-    G.dscat_facet = CUDA.zeros(Int32, npoin)
-    G.dscat_ih    = CUDA.zeros(Int32, npoin)
-    G.ctgt = _fg_icu(Int[]); G.cptr = _fg_icu(Int32[1]); G.cent = _fg_icu(Int[])
-    G.cnt = 0; G.nrecv_c = 0
-    G.disend = _fg_icu(Int[]); G.dorecv = _fg_icu(Int[]); G.dorecvw = _fg_cu(Float64[])
-    G.doipu  = _fg_icu(Int[]); G.dOsend = CUDA.zeros(Float64, 1)
-    G.optr = _fg_icu(Int32[1]); G.oent = _fg_icu(Int[]); G.otgt = _fg_icu(Int[])
-    G.ow1 = _fg_cu(Float64[]); G.ont = 0; G.norecv = 0
-
-    if ok && nfac > 0
-        # ---- facet sums -> points (rows = the parent points, in facet order)
-        rows = Int32[]; pay = Int32[]
-        for idx = 1:nfac, jj = 1:ngl2
-            push!(rows, Int32(m.IPp_list[jj, idx]))
-            push!(pay, Int32(jj + ngl2*(idx - 1)))
-        end
-        tl, ptr, ent, w = _fg_csr(rows, pay)
-        G.ltgt = _fg_icu(tl); G.lptr = _fg_icu(ptr); G.lent = _fg_icu(ent)
-        G.lolw = _fg_cu(w); G.lnt = length(tl)
-
-        # ---- unc: the sub-buffer of contributions no facet of their own cell gathers
-        urow = Int32[]; ue = Int32[]
-        if plan.nsub > 0
-            unc = plan.unc
-            for x in axes(unc, 2)
-                e = Int(unc[1,x]); i = Int(unc[2,x]); j = Int(unc[3,x]); k = Int(unc[4,x])
-                s = Int(unc[5,x])
-                n = i + ngl*(j-1) + ngl2*(k-1)
-                push!(urow, Int32(s)); push!(ue, Int32(e - 1 + nelem*(n-1)))
-            end
-            tl2, ptr2, ent2, _ = _fg_csr(urow, ue)
-            G.uptr = _fg_icu(ptr2); G.uent = _fg_icu(ent2)
-            G.dsub = CUDA.zeros(Float64, max(plan.nsub*neqs, 1))
-        end
-
-        # ---- app: rows = the targets, entries (weight, sub-buffer row), x ascending
-        amrow = Int32[]; amw = Float64[]; ams = Int32[]
-        agrow = Int32[]; agw = Float64[]; ags = Int32[]
-        app = plan.app
-        for x in axes(app, 2)
-            s = Int(app[1,x]); kind = Int(app[2,x]); f = Int(app[3,x]); fi = Int(app[4,x])
-            h1 = Int(app[5,x]); h2 = Int(app[6,x])
-            i1 = (fi - 1) % ngl + 1
-            i2 = (fi - 1) ÷ ngl + 1
-            for j2 = 1:ngl, j1 = 1:ngl
-                jj = j1 + ngl*(j2 - 1)
-                w  = interp[i1, j1, h1] * interp[i2, j2, h2]
-                if kind == 1
-                    push!(amrow, Int32(m.IPp_list[jj, f])); push!(amw, w); push!(ams, Int32(s))
-                else
-                    push!(agrow, Int32((f - 1)*ngl2 + jj)); push!(agw, w); push!(ags, Int32(s))
-                end
-            end
-        end
-        tlm, ptrm, entm, wm = _fg_csr(amrow, ams, amw)
-        G.amt = _fg_icu(tlm); G.amptr = _fg_icu(ptrm); G.ame = _fg_icu(entm)
-        G.amw = _fg_cu(wm); G.amnt = length(tlm)
-        tlg, ptrg, entg, wg = _fg_csr(agrow, ags, agw)
-        G.agt = _fg_icu(tlg); G.agptr = _fg_icu(ptrg); G.age = _fg_icu(entg)
-        G.agw = _fg_cu(wg); G.agnt = length(tlg)
-
-        # ---- the received parent-ghost values (rows of C, in order k) -> points
-        gl = plan.lx ? plan.gip_local_x : m.pgip_local
-        crow = Int32[]
-        for k = 1:length(gl)
-            gid = Int(gl[k])
-            lip = _fg_loc(m.gip2ip, gid)
-            if lip == 0
-                ok = false
-                why = "NCC gather: gid $gid has no local point"
-                break
-            end
-            push!(crow, Int32(lip))
-        end
-        if ok
-            tl3, ptr3, ent3, w3 = _fg_csr(crow, Int32.(1:length(crow)))
-            G.rtgt = _fg_icu(tl3); G.rptr = _fg_icu(ptr3); G.rent = _fg_icu(ent3)
-            G.rw1 = _fg_cu(w3); G.rnt = length(tl3)
-            G.nxrows = plan.lx ? (npg*ngl2 + length(plan.orph_s)) : npg*ngl2
-            G.nrecv_g = length(crow)
-            G.dC = CUDA.zeros(Float64, max(G.nrecv_g*neqs, 1))
-            if plan.lx
-                G.norph = length(plan.orph_s)
-                G.dox_w = _fg_cu(plan.orph_w)
-                G.dox_s = _fg_icu(plan.orph_s)
-                G.dX = CUDA.zeros(Float64, max((npg*ngl2 + G.norph)*neqs, 1))
-            else
-                G.norph = 0
-            end
-            G.hX = zeros(max(G.nxrows, 1), neqs)
-        end
-
-        # ---- the scatter: the last facet that reaches a child node wins, and the host's
-        # per-facet `for idx` order has no read-after-write dependency (checked here)
-        if ok
-            scf = zeros(Int32, npoin); sci = zeros(Int32, npoin)
-            for idx = 1:nfac, i = 1:ngl2
-                ip = Int(m.IPc_list[i, idx])
-                scf[ip] = Int32(idx); sci[ip] = Int32(i)
-            end
-            written = Set{Int}()
-            for idx = 1:nfac, i = 1:ngl2
-                push!(written, Int(m.IPc_list[i, idx]))
-            end
-            reads = Set{Int}()
-            for idx = 1:nfac, j = 1:ngl2
-                push!(reads, Int(m.IPp_list[j, idx]))
-            end
-            for idx = 1:ncg, j = 1:ngl2
-                push!(reads, Int(m.IPp_list_cg[j, idx]))
-            end
-            if !isempty(intersect(written, reads))
-                ok = false
-                why = "an NCC child node is also a read parent of another facet " *
-                      "(multi-level AMR); the device scatter cannot preserve the host order"
-            end
-            G.dscat_facet = CUDA.CuArray(scf)
-            G.dscat_ih    = CUDA.CuArray(sci)
-        end
-
-        # ---- the received child values -> points (assignment, k ascending)
-        if ok
-            cgl = m.cgip_local
-            drow = Int32[]
-            for k = 1:length(cgl)
-                gid = Int(cgl[k])
-                lip = _fg_loc(m.gip2ip, gid)
-                if lip == 0
-                    ok = false
-                    why = "NCC scatter: gid $gid has no local point"
-                    break
-                end
-                push!(drow, Int32(lip))
-            end
-            if ok
-                tl4, ptr4, ent4, w4 = _fg_csr(drow, Int32.(1:length(drow)))
-                G.ctgt = _fg_icu(tl4); G.cptr = _fg_icu(ptr4); G.cent = _fg_icu(ent4)
-                G.nrecv_c = length(drow)
-                G.hY = zeros(max(ncg*ngl2, 1), neqs)
-            end
-        end
-
-        # ---- the orphan scatter (plan.lx)
-        if ok && plan.lx
-            G.disend  = _fg_icu(plan.osend_ip)
-            G.dorecv  = _fg_icu(plan.orecv_ip)
-            G.dorecvw = _fg_cu(plan.orecv_w)
-            G.doipu   = _fg_icu(plan.oip_u)
-            tl5, ptr5, ent5, w5 = _fg_csr(Int32.(plan.orecv_ip), Int32.(1:length(plan.orecv_ip)),
-                                          plan.orecv_w)
-            G.otgt = _fg_icu(tl5); G.optr = _fg_icu(ptr5); G.oent = _fg_icu(ent5)
-            G.ow1 = _fg_cu(w5); G.ont = length(tl5)
-            G.norecv = length(plan.orecv_ip)
-            G.dOsend = CUDA.zeros(Float64, max(length(plan.osend_ip)*neqs, 1))
-            G.hZ = zeros(max(length(plan.osend_ip), 1), neqs)
-            G.dC2 = CUDA.zeros(Float64, max(length(plan.orecv_ip)*neqs, 1))
-        end
+    # ---- the scatter's hanging rows (Sh is sorted unique) -> points
+    if G.nh > 0
+        tl2, ptr2, ent2, _ = _fg_csr(Int32.(A.Sh), Int32.(1:G.nh))
+        G.stgt = _fg_icu(tl2); G.sptr = _fg_icu(ptr2); G.sent = _fg_icu(ent2)
+        G.snt = length(tl2)
     end
 
-    G.ncc = ok
-    if !G.ncc
-        @warn "filter_gpu_step: the device NCC gather/scatter is unavailable -- $why. " *
-              "The filter falls back to the host (filter!) for this mesh."
+    # ---- the scatter's received child values -> local points
+    cgl = m.cgip_local
+    drow = Int32[]
+    for k = 1:length(cgl)
+        lip = _fg_loc(m.gip2ip, Int(cgl[k]))
+        if lip == 0
+            G.nccwhy = "NCC scatter: gid $(Int(cgl[k])) has no local point"
+            return nothing
+        end
+        push!(drow, Int32(lip))
     end
+    tl3, ptr3, ent3, _ = _fg_csr(drow, Int32.(1:length(drow)))
+    G.ctgt = _fg_icu(tl3); G.cptr = _fg_icu(ptr3); G.cent = _fg_icu(ent3)
+    G.cnt = length(tl3); G.nrecv_c = length(drow)
+    G.hY = zeros(max(G.nslot_c, 1), neqs)
+
+    # ---- the orphan scatter (plan.lx): the same exchange the host ncf_orphan_scatter! runs
+    if G.lx
+        plan = A.plan
+        G.disend = _fg_icu(plan.osend_ip)
+        G.doipu  = _fg_icu(plan.oip_u)
+        tl4, ptr4, ent4, w4 = _fg_csr(Int32.(plan.orecv_ip), Int32.(1:length(plan.orecv_ip)),
+                                      plan.orecv_w)
+        G.otgt = _fg_icu(tl4); G.optr = _fg_icu(ptr4); G.oent = _fg_icu(ent4)
+        G.ow1 = _fg_cu(w4); G.ont = length(tl4)
+        G.norecv = length(plan.orecv_ip)
+        G.dOsend = CUDA.zeros(Float64, max(length(plan.osend_ip)*neqs, 1))
+        G.hZ = zeros(max(length(plan.osend_ip), 1), neqs)
+    end
+    # received child values and received orphan values share this buffer; size it by BOTH
+    # receive counts (the send side nslot_c says nothing about how much comes back)
+    G.dC2 = CUDA.zeros(Float64, max(G.nslot_c, G.nrecv_c, G.norecv, 1)*neqs)
+
+    G.ncc = true
     return nothing
 end
 
@@ -1039,23 +791,16 @@ end
 # The staged MPI pieces
 #---------------------------------------------------------------------------------------
 
-# the NCC gather's ghost exchange: X (device) -> host -> SendReceiveCache -> host -> device
-function _fg_ncc_ghost_exchange!(G::FiltGPU, params)
+# The AMR gather beyond the local points: Bout_gO's rows (parent-ghost facets plus, when
+# the plan has them, the orphan rows) -> host -> the plan's own SendReceiveCache -> the local
+# points, exactly the exchange `_ncm_ghost_gather!` runs.
+function _fg_ncm_gather!(G::FiltGPU, params)
     nq = G.neqs
-    plan = ncf_plan_of(params.mesh.non_conforming_facets)
-    nrow = G.nxrows
-    if G.lx
-        # the exchanged buffer is the parent-ghost rows followed by the orphan rows
-        copyto!(G.dX, 1, G.dghostP, 1, G.npg*G.ngl2*nq)
-        G.norph > 0 && _fg_run!(G.norph*nq, _fg_kc_xbuf!, G.dX, G.dB, G.dox_w, G.dox_s,
-                                G.npg*G.ngl2, G.norph, G.npoin, nq)
-        cache = plan.cache_x
-        copyto!(G.hX, 1, G.dX, 1, nrow*nq)
-    else
-        cache = params.cache_ghost_p
-        copyto!(G.hX, 1, G.dghostP, 1, nrow*nq)
-    end
-    C = send_and_receive_cols!(cache, @view G.hX[1:nrow, :])
+    nrow = G.nslot_p
+    # the exchange itself is always run: a rank with no parent-ghost rows of its own may still
+    # be the one the other ranks' children send to (it would never receive otherwise)
+    nrow > 0 && copyto!(G.hX, G.dgbp)
+    C = send_and_receive_cols!(G.ncm.gcache, @view G.hX[1:nrow, :])
     nrc = size(C, 1)
     if nrc > 0
         copyto!(G.dC, 1, vec(C), 1, nrc*nq)
@@ -1065,42 +810,44 @@ function _fg_ncc_ghost_exchange!(G::FiltGPU, params)
     return nothing
 end
 
-# the NCC scatter: hung child nodes from their parents, the ghost exchange, the orphans
-function _fg_ncc_scatter!(G::FiltGPU, params)
-    nq = G.neqs; ngl = G.ngl; ngl2 = G.ngl2
-    # local children
-    _fg_run!(G.npoin*nq, _fg_kc_scat!, G.dB, G.dIPp, G.dscat_facet, G.dscat_ih, G.dinterp,
-             G.dhalf, G.nfac, G.npoin, ngl, ngl2, nq)
-    # ghost children -> send buffer -> MPI -> assign
-    if G.ncg > 0
-        _fg_run!(G.ncg*ngl2*nq, _fg_kc_scatg!, G.dG, G.dB, G.dIPp_cg, G.dhalf_cg,
-                 G.ncg, ngl, ngl2, nq, G.npoin)
-        copyto!(G.hY, 1, G.dG, 1, G.ncg*ngl2*nq)
-        C = send_and_receive_cols!(params.cache_ghost_c, @view G.hY[1:G.ncg*ngl2, :])
-        nrc = size(C, 1)
-        if nrc > 0
-            G.dC2 === nothing && (G.dC2 = CUDA.zeros(Float64, nrc*nq))
-            copyto!(G.dC2, 1, vec(C), 1, nrc*nq)
-            _fg_run!(G.cnt*nq, _fg_kc_rowset!, G.dB, G.dC2, G.cptr, G.cent, G.ctgt,
-                     G.cnt, G.npoin, nrc, nq)
-        end
+# The AMR scatter, through the shared maps: all reads come from the PRE-scatter values
+# (`S` = the hanging rows, `Sg` = the ghost children's rows), then the rows are assigned,
+# then the same orphan exchange `ncf_orphan_scatter!` runs -- the order of `_ncm_scatter!`.
+function _fg_ncm_scatter!(G::FiltGPU, params)
+    nq = G.neqs
+    A  = G.ncm
+    G.nh > 0      && mul!(G.dsh,  G.dS,  G.dB)
+    G.nslot_c > 0 && mul!(G.dgbc, G.dSg, G.dB)
+    if G.nh > 0
+        _fg_run!(G.snt*nq, _fg_kc_rowset!, G.dB, G.dsh, G.sptr, G.sent, G.stgt,
+                 G.snt, G.npoin, G.nh, nq)
+    end
+    # exchanges are always run (even with no rows of this rank's own to send): the partner
+    # rank may be waiting for them
+    G.nslot_c > 0 && copyto!(G.hY, 1, G.dgbc, 1, G.nslot_c*nq)
+    C = send_and_receive_cols!(params.cache_ghost_c, @view G.hY[1:G.nslot_c, :])
+    nrc = size(C, 1)
+    if nrc > 0
+        copyto!(G.dC2, 1, vec(C), 1, nrc*nq)
+        _fg_run!(G.cnt*nq, _fg_kc_rowset!, G.dB, G.dC2, G.cptr, G.cent, G.ctgt,
+                 G.cnt, G.npoin, nrc, nq)
     end
     # orphans (plan.lx)
     if G.lx
-        plan = ncf_plan_of(params.mesh.non_conforming_facets)
+        plan = A.plan
         no = length(plan.osend_ip)
         if no > 0
             _fg_run!(no*nq, _fg_kc_pack!, G.dOsend, G.dB, G.disend, no, G.npoin, nq)
             copyto!(G.hZ, 1, G.dOsend, 1, no*nq)
-            C = send_and_receive_cols!(plan.ocache, @view G.hZ[1:no, :])
-            nrc = size(C, 1)
-            if nrc > 0
-                copyto!(G.dC2, 1, vec(C), 1, nrc*nq)
-                nu = length(plan.oip_u)
-                nu > 0 && _fg_run!(nu*nq, _fg_kc_zero_rows!, G.dB, G.doipu, nu, G.npoin, nq)
-                G.ont > 0 && _fg_run!(G.ont*nq, _fg_kc_rowadd!, G.dB, G.dC2, G.optr, G.oent,
-                                      G.ow1, G.otgt, G.ont, G.npoin, nrc, nq)
-            end
+        end
+        C = send_and_receive_cols!(plan.ocache, @view G.hZ[1:no, :])
+        nrc = size(C, 1)
+        nrc > 0 && copyto!(G.dC2, 1, vec(C), 1, nrc*nq)
+        nu = length(plan.oip_u)
+        nu > 0 && _fg_run!(nu*nq, _fg_kc_zero_rows!, G.dB, G.doipu, nu, G.npoin, nq)
+        if nrc > 0 && G.ont > 0
+            _fg_run!(G.ont*nq, _fg_kc_rowadd!, G.dB, G.dC2, G.optr, G.oent,
+                     G.ow1, G.otgt, G.ont, G.npoin, nrc, nq)
         end
     end
     return nothing
@@ -1260,30 +1007,23 @@ function _fg_apply!(G::FiltGPU, du, params, npoin::Int, nelem::Int, ngl::Int, ne
         FG_TIME[] && _fg_tick!(2, t0)
         t0 = time_ns()
 
-        # ---- 2. NCC gather (AMR): facet sums, then the ordered adds into B
-        if ladapt && G.ncc && G.nfac > 0
-            _fg_run!(G.nfac*G.ngl2*neqs, _fg_kc_ncsum!, G.dS, G.db, G.dfacbase, G.dmask_f,
-                     G.dinterp, G.dhalf, G.nfac*G.ngl2, ngl, G.ngl2, neqs)
-            _fg_run!(G.npg*G.ngl2*neqs, _fg_kc_ncsum!, G.dSpg, G.db, G.dfacbase_pg,
-                     G.dmask_pg, G.dinterp, G.dhalf_pg, G.npg*G.ngl2, ngl, G.ngl2, neqs)
-            copyto!(G.dghostP, G.dSpg)
-            G.lnt > 0 && _fg_run!(G.lnt*neqs, _fg_kc_rowadd!, G.dB, G.dS, G.lptr, G.lent,
-                                  G.lolw, G.ltgt, G.lnt, npoin, G.nfac*G.ngl2, neqs)
-            if G.nsub > 0
-                _fg_run!(G.nsub*neqs, _fg_kc_unc!, G.dsub, G.db, G.uptr, G.uent, G.nsub, neqs)
-                G.amnt > 0 && _fg_run!(G.amnt*neqs, _fg_kc_rowadd!, G.dB, G.dsub, G.amptr,
-                                       G.ame, G.amw, G.amt, G.amnt, npoin, G.nsub, neqs)
-            end
-            G.agnt > 0 && _fg_run!(G.agnt*neqs, _fg_kc_rowadd!, G.dghostP, G.dsub, G.agptr,
-                                   G.age, G.agw, G.agt, G.agnt, G.npg*G.ngl2, G.nsub, neqs)
-            _fg_ncc_ghost_exchange!(G, params)
+        # ---- 2. AMR gather (JEXPRESSO_FILTER_GPU_NCC=1): the shared SchurNCMats maps.
+        # `BoutO` is DSS_rhs! + DSS_nc_gather_rhs! on the element array in one SpMM;
+        # `Bout_gO` is the parent-ghost / orphan row block that goes through the plan's cache.
+        if ladapt && G.ncc && G.hasnc
+            mul!(G.dB, G.dBoutO, G.db)
+            G.dBout_gO === nothing || mul!(G.dgbp, G.dBout_gO, G.db)
+            _fg_ncm_gather!(G, params)
         end
         FG_TIME[] && _fg_tick!(3, t0)
         t0 = time_ns()
 
         _fg_tr("element filter launched")
-        # ---- 3. element -> point assembly (DSS_rhs!)
-        _fg_run!(n, _fg_kc_asm!, G.dB, G.db, G.aptr, G.aent, npoin, neqs)
+        # ---- 3. element -> point assembly (DSS_rhs!), conforming path only -- on an AMR
+        #        mesh `BoutO` above has already done it
+        if !(ladapt && G.ncc && G.hasnc)
+            _fg_run!(n, _fg_kc_asm!, G.dB, G.db, G.aptr, G.aent, npoin, neqs, G.nE)
+        end
         _fg_tr("element -> point assembly launched")
         FG_TIME[] && _fg_tick!(4, t0)
         t0 = time_ns()
@@ -1304,9 +1044,9 @@ function _fg_apply!(G::FiltGPU, du, params, npoin::Int, nelem::Int, ngl::Int, ne
         FG_TIME[] && _fg_tick!(6, t0)
         t0 = time_ns()
 
-        # ---- 6. NCC scatter (AMR)
-        if ladapt && G.ncc && G.nfac > 0
-            _fg_ncc_scatter!(G, params)
+        # ---- 6. AMR scatter (the shared S / Sg maps + the orphan plan)
+        if ladapt && G.ncc && G.hasnc
+            _fg_ncm_scatter!(G, params)
         end
         FG_TIME[] && _fg_tick!(7, t0)
         t0 = time_ns()
@@ -1317,6 +1057,7 @@ function _fg_apply!(G::FiltGPU, du, params, npoin::Int, nelem::Int, ngl::Int, ne
     end
     return nothing
 end
+
 
 function _filter_gpu_step!(u, params, t; ladapt::Bool = false, repeat::Int = 1)
     t0    = time_ns()
@@ -1329,9 +1070,22 @@ function _filter_gpu_step!(u, params, t; ladapt::Bool = false, repeat::Int = 1)
     if G === nothing || G.npoin != npoin || G.nelem != nelem || G.ngl != ngl || G.neqs != neqs ||
        G.id_conn !== params.mesh.connijk || G.id_Je !== params.metrics.Je ||
        G.id_Minv !== params.Minv || G.id_qe !== params.qp.qe
+        G = nothing                       # drop the old generation before the rebuild
+        _fg_drop_state!()                 # ... and release its device memory (see _fg_drop_state!)
         G = _fg_setup!(params, npoin, nelem, ngl, neqs)
         G.id_conn = params.mesh.connijk; G.id_Je = params.metrics.Je
         G.id_Minv = params.Minv;         G.id_qe = params.qp.qe
+    end
+    # The AMR maps are the shared SchurNCMats.  When they cannot be built, step aside for
+    # the WHOLE filter -- there is deliberately no second, hand-written NCC path here (see
+    # the header); a clear fallback is better than a duplicate nobody exercises.
+    if ladapt && G.hasnc && !_fg_ncc_unanimous(G)
+        if !FG_WARNED[]
+            FG_WARNED[] = true
+            @warn "JEXPRESSO_FILTER_GPU_NCC=1 but the device AMR maps are unavailable -- " *
+                  "$(G.nccwhy). Using the host filter! (this warning is printed once)."
+        end
+        return false
     end
     FG_TIME[] && _fg_tick!(1, t0)
     t0 = time_ns()
@@ -1432,7 +1186,7 @@ function _filter_gpu_step!(u, params, t; ladapt::Bool = false, repeat::Int = 1)
         FG_LAST .= FG_PHASE; FG_LASTN[] = FG_NCALL[]
         flush(stdout)
     end
-    return u
+    return true
 end
 
 #---------------------------------------------------------------------------------------
@@ -1457,9 +1211,20 @@ function _filter_gpu_state_step!(u_dev, params, t, dt = nothing;
     if G === nothing || G.npoin != npoin || G.nelem != nelem || G.ngl != ngl || G.neqs != neqs ||
        G.id_conn !== params.mesh.connijk || G.id_Je !== params.metrics.Je ||
        G.id_Minv !== params.Minv || G.id_qe !== params.qp.qe
+        G = nothing                       # drop the old generation before the rebuild
+        _fg_drop_state!()                 # ... and release its device memory (see _fg_drop_state!)
         G = _fg_setup!(params, npoin, nelem, ngl, neqs)
         G.id_conn = params.mesh.connijk; G.id_Je = params.metrics.Je
         G.id_Minv = params.Minv;         G.id_qe = params.qp.qe
+    end
+    # see _filter_gpu_step!: no second NCC path, the whole filter steps aside
+    if ladapt && G.hasnc && !_fg_ncc_unanimous(G)
+        if !FG_WARNED[]
+            FG_WARNED[] = true
+            @warn "JEXPRESSO_FILTER_GPU_NCC=1 but the device AMR maps are unavailable -- " *
+                  "$(G.nccwhy). Using the host filter! (this warning is printed once)."
+        end
+        return false
     end
     _fg_upload_matrices!(G, params)
     devr = get(params.inputs, :filter_dev_eqs, 1:neqs)
@@ -1494,7 +1259,7 @@ function _filter_gpu_state_step!(u_dev, params, t, dt = nothing;
     FG_TRACE_CALL[] += 1
     FG_NCALL[] += 1
     _fg_tr("state entry done (rhs uaux ctx fed: ", fed, ")")
-    return u_dev
+    return true
 end
 
 function _filter_gpu_state_try!(u_dev, params, t, dt = nothing;
@@ -1508,8 +1273,7 @@ function _filter_gpu_state_try!(u_dev, params, t, dt = nothing;
         end
         return false
     end
-    _filter_gpu_state_step!(u_dev, params, t, dt; ladapt = ladapt, repeat = repeat)
-    return true
+    return _filter_gpu_state_step!(u_dev, params, t, dt; ladapt = ladapt, repeat = repeat)
 end
 
 function _fg_supported_state(params, u_dev)
@@ -1532,8 +1296,7 @@ function _filter_gpu_try!(u, params, t; ladapt::Bool = false, repeat::Int = 1)
         end
         return false
     end
-    _filter_gpu_step!(u, params, t; ladapt = ladapt, repeat = repeat)
-    return true
+    return _filter_gpu_step!(u, params, t; ladapt = ladapt, repeat = repeat)
 end
 
 function _fg_supported(params, u)
@@ -1548,11 +1311,17 @@ function _fg_supported(params, u)
     MOMENTUM_Z_FILTER[] === nothing ||
         return false, "momentum_z_filter (DBG_MOMZ_FILTER=1) is implemented on the host only"
     Int(params.mesh.ngl) <= 8 || return false, "ngl > 8"
-    if !FG_NCC[] && length(params.mesh.non_conforming_facets) > 0
-        return false, "this mesh has $(length(params.mesh.non_conforming_facets)) " *
-                      "non-conforming facets and the device NCC path is not enabled " *
-                      "(JEXPRESSO_FILTER_GPU_NCC=1 turns it on; it is off by default because " *
-                      "it is not yet validated against the host on a production AMR mesh)"
+    if !FG_NCC[]
+        # the facet lists are per rank (and mutually exclusive); reduce so every rank
+        # agrees on the branch -- the host filter and the device exchanges are both collective
+        mnc = params.mesh
+        anync = MPI.Allreduce(length(mnc.non_conforming_facets) +
+                              length(mnc.non_conforming_facets_parents_ghost) +
+                              length(mnc.non_conforming_facets_children_ghost),
+                              MPI.MAX, get_mpi_comm()) > 0
+        anync && return false, "this mesh has non-conforming facets and the device NCC " *
+                      "path is not enabled (JEXPRESSO_FILTER_GPU_NCC=1 runs it through the " *
+                      "shared SchurNCMats maps; off by default)"
     end
     return true, ""
 end

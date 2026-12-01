@@ -446,11 +446,7 @@ function _schur_gpu_data(params, op, sch)
     t0 = time()
     npoin = Int(mesh.npoin); nelem = Int(mesh.nelem); ngl = Int(mesh.ngl)
     nh = length(A.Sh)
-    rows = Int[]; cols = Int[]; vals = TFloat[]
-    for r = 1:nh, kk = A.Sptr[r]:A.Sptr[r + 1] - 1
-        push!(rows, r); push!(cols, A.Scol[kk]); push!(vals, A.Sval[kk])
-    end
-    S = sparse(rows, cols, vals, max(nh, 1), npoin)
+    S = A.S                      # the scatter CSC, built once with the other ncm maps
     z() = CUDA.zeros(TFloat, npoin)
     e4() = CUDA.zeros(TFloat, ngl, ngl, ngl, nelem)
     G3() = CUDA.zeros(TFloat, npoin, 3)
@@ -2010,7 +2006,7 @@ function _gpu_fimp!(du, u, params, op; dev::Bool = false)
     t = time()
     if dev
         qc = _fimp_qe_dev(params); qed = qc.q; mq = qc.m
-        Vd = [CuArray{TFloat}(undef, npoin) for _ = 1:nimp]
+        Vd = _imex_scratch(D).Vfimp[1:nimp]    # resident scratch, never freed
         for (q, ieq) in enumerate(vars)
             off = (ieq - 1) * npoin
             @cuda threads = 256 blocks = cld(npoin, 256) _kv_sub!(
@@ -2023,7 +2019,8 @@ function _gpu_fimp!(du, u, params, op; dev::Bool = false)
                 V[ip, q] = u[off + ip] - qe[ip, ieq]
             end
         end
-        Vd = [CuArray(V[:, q]) for q = 1:nimp]
+        Vd = _imex_scratch(D).Vfimp[1:nimp]
+        for q = 1:nimp; copyto!(Vd[q], V[:, q]); end   # a SubArray source falls back to scalar indexing
     end
     t = _ft!(1, t)
     for grp in Iterators.partition(1:nimp, 3)
@@ -2036,7 +2033,7 @@ function _gpu_fimp!(du, u, params, op; dev::Bool = false)
     cdq = LQ ? cc.cdq : cdt
     cgp = LP ? cc.cgp : cb; cpb = LP ? cc.cpb : cb
     cdp = LP ? cc.cdp : cdt
-    E = [CUDA.zeros(TFloat, N, N, N, nelem) for _ = 1:nimp]
+    E = _imex_scratch(D).Efimp[1:nimp]         # resident scratch, never freed
     wJ = _fimp_wJ(D, params)
     t = _ft!(3, t)
     dummyV = Vd[sρ]
@@ -2064,7 +2061,6 @@ function _gpu_fimp!(du, u, params, op; dev::Bool = false)
         end
     end
     t = _ft!(6, t)
-    _free!(Vd..., E...)
     _ft!(7, t); _ft_report(D)
     return du
 end
@@ -2195,7 +2191,7 @@ function _gpu_rhs_project!(W::Matrix{TFloat}, nq::Int, params)
     D = _rhs_gpu_data(params)
     npoin = D.npoin
     t = time()
-    Wd = [CuArray{TFloat}(undef, npoin) for _ = 1:nq]
+    Wd = _imex_scratch(D).Wproj[1:nq]          # resident scratch, never freed
     for q = 1:nq; copyto!(Wd[q], 1, W, (q - 1) * npoin + 1, npoin); end
     t = _rg!(1, t)
     for grp in Iterators.partition(1:nq, 3)
@@ -2204,7 +2200,6 @@ function _gpu_rhs_project!(W::Matrix{TFloat}, nq::Int, params)
     t = _rg!(2, t)
     for q = 1:nq; copyto!(W, (q - 1) * npoin + 1, Wd[q], 1, npoin); end
     _rg!(3, t)
-    _free!(Wd...)
     return W
 end
 
@@ -2237,14 +2232,14 @@ function _gpu_rhs_assemble!(RHS, rel::Array{TFloat, 5}, nq::Int, params)
     end
     _RHS_INV_E[] = nothing
     t = _rg!(4, t)
-    Rs = [CuArray{TFloat}(undef, npoin) for _ = 1:nq]
+    Rs = _imex_scratch(D).Rasm[1:nq]           # resident scratch, never freed
     for grp in Iterators.partition(1:nq, 3)
         _gpu_assemble_n!(Tuple(Rs[grp]), Tuple(E[grp]), D)
     end
     t = _rg!(5, t)
     for q = 1:nq; copyto!(RHS, (q - 1) * npoin + 1, Rs[q], 1, npoin); end
     _rg!(6, t)
-    _free!(Rd, E..., Rs...)
+    _free!(Rd)                                 # E / Rs are the resident scratch
     _rg_report(D)
     return RHS
 end

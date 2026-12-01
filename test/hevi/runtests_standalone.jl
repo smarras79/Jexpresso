@@ -11,7 +11,7 @@
  the one a single-rank run cannot reach.
 =============================================================================#
 
-using Test, MPI, LinearAlgebra, Printf, OrdinaryDiffEq
+using Test, MPI, LinearAlgebra, Printf, OrdinaryDiffEq, StaticArrays
 using Logging: with_logger, NullLogger
 
 MPI.Initialized() || MPI.Init()
@@ -29,6 +29,12 @@ include(joinpath(SRC, "ark.jl"))
 include(joinpath(SRC, "hevi.jl"))
 
 say(args...) = RANK == 0 && (println(args...); flush(stdout))
+
+# `_amrt!` is the AMR timing hook from src/kernel/Adaptivity/Projection.jl, and
+# `build_column_topology` calls it.  That file drags in GridapP4est, which this
+# standalone suite deliberately does not load, so stub the hook out: the timers
+# are not what is under test here.
+_amrt!(args...) = nothing
 
 const NELX, NELY, NELZ, P = 2, 2, 5, 2
 const LZ = 1000.0
