@@ -134,7 +134,7 @@ function apply_boundary_conditions_dirichlet!(u, uaux, t, qe,
                                               bdy_edge_in_elem, bdy_edge_type, bdy_face_in_elem, bdy_face_type,
                                               connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                               Tabs, qn,
-                                              ω, neqs, inputs, AD::DiscGal, SD)
+                                              ω, neqs, inputs, AD::DiscGal, SD; to_el::Bool = false)
     nothing
 end
 
@@ -153,7 +153,7 @@ function apply_boundary_conditions_neumann!(u, uaux, t,qe,
                                             S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                             τ_f, wθ, wqv,
                                             Tabs, qn,
-                                            ω, neqs, inputs, AD, SD)
+                                            ω, neqs, inputs, AD, SD; to_el::Bool = false)
 
     build_custom_bcs_neumann!(SD, t,
                               @view(coords[:, :]),
@@ -164,7 +164,7 @@ function apply_boundary_conditions_neumann!(u, uaux, t,qe,
                               connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                               τ_f, wθ, wqv,
                               Tabs, qn,
-                              neqs, dirichlet!, neumann, inputs)
+                              neqs, dirichlet!, neumann, inputs; to_el = to_el)
 end
 
 
