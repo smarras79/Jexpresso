@@ -1144,15 +1144,11 @@ function _build_rhs!(RHS, u, params, time)
         # actually produced. The deck headers tell people to check whether μ is
         # pinned at the C₂Δ(‖v‖+c) cap, and without this the only way to see
         # that is to open the VTU and eyeball a piecewise-constant field.
-        ldsgs_step && dsgs_monitor(params, Float64(time))
-
-        # The roll, AFTER compute_dsgs_viscosity! has read the buffers. See the
-        # block above `ldsgs_step` for why the order is the whole point.
-        if ldsgs_step && DSGS_STRICT[]
-            params.dsgs_qnm1 .= params.dsgs_qnm2
-            params.dsgs_qnm2 .= params.uaux
-            params.dsgs_thist[] = time
-        end
+        # One line per step, at the stage that sits on t = tⁿ (τ = 0), where the
+        # three stencil values are step-level states. dsgs_monitor itself checks
+        # JEXPRESSO_DSGS_MONITOR. The history roll lives in master's DynSGS block
+        # above, which owns the qn/qnm1/qnm2 rotation and dsgs_nhist.
+        (time - params.dsgs_thist[] <= 1.0e-8*params.Δt) && dsgs_monitor(params, Float64(time))
     end
     # with the face integrals on the element nodes (lsurf_el) they were added before the gather and the DSS
     lsurf_el || @timeit_debug JEXPRESSO_TIMER "BC_neumann" apply_boundary_conditions_neumann!(u, params.uaux, time, params.qp.qe,
