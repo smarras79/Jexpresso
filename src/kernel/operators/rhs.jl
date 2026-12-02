@@ -5,7 +5,9 @@
 # from the one the solve used by A*(F(U)-U) -- the acoustic operator on the
 # filtered-out modes -- a stiff error injected explicitly every stage, which
 # destabilised GIGALES (energy eq, mu 0.15) in the stratosphere.
-const FILTER_IN_RHS = Ref(true)
+# Master applies the modal filter once per STEP from the integrator (cb_filter,
+# time_loop!); this in-RHS filter would add one per RK stage on top of it.
+const FILTER_IN_RHS = Ref(false)
 
 # Jexpresso.jl only does `using CUDA` when a device path is switched on
 # (JEXPRESSO_SCHUR_GPU / JEXPRESSO_FILTER_GPU), and this file is included long
