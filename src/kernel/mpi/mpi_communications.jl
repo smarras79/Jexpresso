@@ -68,8 +68,8 @@ mutable struct AssemblerCache
     active_recv_ranks::Vector{Int}
 
     # Preallocated requests
-    requests::MPI.MultiRequest
-    requests_back::MPI.MultiRequest
+    requests::MPI.UnsafeMultiRequest       # buffers are cache fields, rooted for the cache lifetime
+    requests_back::MPI.UnsafeMultiRequest  # (MultiRequest boxes a Buffer per Isend/Irecv)
 end
 
 function setup_assembler(SD, a, index_a, owner_a)
@@ -80,7 +80,7 @@ function setup_assembler(SD, a, index_a, owner_a)
     rank = MPI.Comm_rank(comm)
     rank_sz = MPI.Comm_size(comm)
 
-    global_max_index = maximum(index_a)
+    global_max_index = isempty(index_a) ? 0 : maximum(index_a)   # a rank may hold none of the indices
 
     m = size(a, 2)
 
@@ -229,8 +229,8 @@ function setup_assembler(SD, a, index_a, owner_a)
             recv_idx_buffers, recvback_idx_buffers,
             send_i, send_data_buffers, recv_data_buffers, send_data_sizes, recv_data_sizes,
             active_send_ranks, active_recv_ranks,
-            MPI.MultiRequest(n_req),
-            MPI.MultiRequest(n_req_back))
+            MPI.UnsafeMultiRequest(n_req),
+            MPI.UnsafeMultiRequest(n_req_back))
 end
 
 
@@ -257,6 +257,11 @@ end
 # parsed to a discarded `Cmd("efficiency needs to be tested\n")`
 # expression at module top level. Removed along with the dead
 # definition.)
+# Time spent waiting in the halo exchanges (1: assemble_mpi!, 2: send_and_receive!),
+# accumulated always (two time_ns per call); hevi_profile_report! prints and resets it.
+# A rank that waits long is a LIGHT rank: busy = step - waits measures the imbalance.
+const JE_MPI_WAIT = zeros(2)
+
 function assemble_mpi!(a, cache::AssemblerCache; operator = +)
     comm = cache.comm
     T = eltype(a)
@@ -286,7 +291,9 @@ function assemble_mpi!(a, cache::AssemblerCache; operator = +)
         req_idx += 1
     end
 
+    _tw = time_ns()
     MPI.Waitall(cache.requests)
+    JE_MPI_WAIT[1] += (time_ns() - _tw) * 1e-9
 
     # Apply operator to received contributions
     @inbounds for rk in cache.active_recv_ranks
@@ -324,7 +331,9 @@ function assemble_mpi!(a, cache::AssemblerCache; operator = +)
         req_idx += 1
     end
 
+    _tw = time_ns()
     MPI.Waitall(cache.requests_back)
+    JE_MPI_WAIT[1] += (time_ns() - _tw) * 1e-9
 
     # Unpack recvback data
     @inbounds for rk in cache.active_send_ranks
@@ -358,7 +367,13 @@ mutable struct SendReceiveCache{T}
     original_senders::Vector{Int}
     
     # MPI request handling (pre-allocated to exact size)
-    requests::MPI.MultiRequest
+    requests::MPI.UnsafeMultiRequest       # buffers are cache fields, rooted for the cache lifetime
+
+    # Multi-column exchange (send_and_receive_cols!): buffers for m columns, allocated on first use
+    cols_m::Int
+    cols_send::Vector{Vector{T}}
+    cols_recv::Vector{Vector{T}}
+    cols_combined::Matrix{T}
     
     function SendReceiveCache{T}(comm::MPI.Comm, data2send::AbstractArray{T}, send_targets::Vector{Int}) where T
         rank_sz = MPI.Comm_size(comm)
@@ -441,7 +456,8 @@ mutable struct SendReceiveCache{T}
         new{T}(comm, rank_sz, rank, send_counts, send_targets,
                send_buffers, send_indices,
                recv_sizes, recv_buffers, combined_recv_data, original_senders,
-               MPI.MultiRequest(req_idx))
+               MPI.UnsafeMultiRequest(req_idx),
+               0, Vector{T}[], Vector{T}[], Matrix{T}(undef, 0, 0))
     end
 end
 
@@ -476,7 +492,9 @@ function send_and_receive!(cache::SendReceiveCache{T}, data2send::AbstractArray)
         end
     end
     # Wait for all communication
+    _tw = time_ns()
     MPI.Waitall(cache.requests)
+    JE_MPI_WAIT[2] += (time_ns() - _tw) * 1e-9
 
     # Combine received data (original_senders already pre-filled!)
     write_idx = 1
@@ -489,6 +507,58 @@ function send_and_receive!(cache::SendReceiveCache{T}, data2send::AbstractArray)
     end
     
     return nothing
+end
+
+"""
+    send_and_receive_cols!(cache, X) -> C
+
+All columns of `X` (rows = the entries of `send_targets`) in one message per partner, instead
+of one `send_and_receive!` per column. Row k of `C` corresponds to entry k of
+`cache.combined_recv_data` of the single-column exchange.
+"""
+function send_and_receive_cols!(cache::SendReceiveCache{T}, X::AbstractMatrix) where T
+    m = size(X, 2)
+    if cache.cols_m != m
+        cache.cols_send     = [Vector{T}(undef, cache.send_counts[r] * m) for r in 1:cache.size]
+        cache.cols_recv     = [Vector{T}(undef, cache.recv_sizes[r] * m) for r in 1:cache.size]
+        cache.cols_combined = Matrix{T}(undef, sum(cache.recv_sizes), m)
+        cache.cols_m        = m
+    end
+    fill!(cache.send_indices, 1)
+    @inbounds for i in 1:length(cache.send_targets)
+        r   = cache.send_targets[i] + 1
+        pos = cache.send_indices[r]
+        cnt = cache.send_counts[r]
+        buf = cache.cols_send[r]
+        for j in 1:m
+            buf[(j - 1) * cnt + pos] = X[i, j]
+        end
+        cache.send_indices[r] = pos + 1
+    end
+    req_idx = 0
+    @inbounds for i in 0:cache.size-1
+        if cache.send_counts[i+1] > 0
+            req_idx += 1
+            MPI.Isend(cache.cols_send[i+1], cache.comm, cache.requests[req_idx]; dest=i, tag=5)
+        end
+        if cache.recv_sizes[i+1] > 0
+            req_idx += 1
+            MPI.Irecv!(cache.cols_recv[i+1], cache.comm, cache.requests[req_idx]; source=i, tag=5)
+        end
+    end
+    MPI.Waitall(cache.requests)
+    C = cache.cols_combined
+    w = 0
+    @inbounds for i in 0:cache.size-1
+        cnt = cache.recv_sizes[i+1]
+        cnt > 0 || continue
+        buf = cache.cols_recv[i+1]
+        for j in 1:m, k in 1:cnt
+            C[w + k, j] = buf[(j - 1) * cnt + k]
+        end
+        w += cnt
+    end
+    return C
 end
 
 function send_and_receive!(combined_recv_data, data2send, send_targets, comm)
@@ -782,4 +852,55 @@ function get_ghost_ips(gelm_ghost, gfacets_ghost, gfacets_owner, conn, pelm2elm,
     ips_recv, ips_owner  = send_and_receive(ips_send, ips_targets, comm)
 
     return ips_recv, ips_owner
+end
+#=
+canonical_ghost_gids!(mesh, comm): a child rank's ids for the parent nodes of its nc faces
+on another rank (mesh.pgip_ghost) can be PERIODIC-IMAGE ids (restructure_for_periodicity
+builds them from the image side). The gathers compare them with ip2gip of the child's own
+nodes to skip the nodes a child face shares with its parent (DSS_nc_gather_rhs!, SchurNCMats,
+the algebraic preconditioner, the IMEX3D hanging flags); with an image id that test fails, and
+a shared corner/edge node is gathered to its parent AND kept by the DSS, i.e. counted twice.
+The parent rank maps each id with gip2ip, exactly as the gather does to find its target, and
+sends back ip2gip of that point; pgip_ghost is rewritten with those ids. pgip_local (what the
+parent looks up) and the child lists are left as they are; gip2ip is completed so the parent's
+own id of every local point maps back to it. Collective; returns the number of ids replaced.
+=#
+function canonical_ghost_gids!(mesh, comm)
+    nr = MPI.Comm_size(comm); rank = MPI.Comm_rank(comm)
+    gh = mesh.pgip_ghost; ow = mesh.pgip_owner
+    for ip = 1:length(mesh.ip2gip)
+        g = Int(mesh.ip2gip[ip])
+        (1 <= g <= length(mesh.gip2ip) && mesh.gip2ip[g] == 0) && (mesh.gip2ip[g] = ip)
+    end
+    function a2a(sendv)
+        sc = Int[length(v) for v in sendv]
+        rc = MPI.Alltoall(MPI.UBuffer(sc, 1), comm)
+        recv = [Vector{Int}(undef, rc[r]) for r = 1:nr]
+        reqs = MPI.Request[]
+        for r = 0:nr - 1
+            rc[r + 1] > 0 && push!(reqs, MPI.Irecv!(recv[r + 1], comm; source = r, tag = 77))
+            sc[r + 1] > 0 && push!(reqs, MPI.Isend(sendv[r + 1], comm; dest = r, tag = 77))
+        end
+        MPI.Waitall(reqs)
+        return recv
+    end
+    sendv = [Int[] for _ = 1:nr]
+    for k in eachindex(gh); push!(sendv[Int(ow[k]) + 1], Int(gh[k])); end
+    recv = a2a(sendv)
+    nbad = 0
+    function canon(g)
+        ip = (1 <= g <= length(mesh.gip2ip)) ? Int(mesh.gip2ip[g]) : 0
+        ip > 0 || (nbad += 1; return g)
+        return Int(mesh.ip2gip[ip])
+    end
+    back = a2a([Int[canon(x) for x in recv[r]] for r = 1:nr])
+    pos = zeros(Int, nr); nfix = 0
+    for k in eachindex(gh)
+        t = Int(ow[k]) + 1; pos[t] += 1; c = back[t][pos[t]]
+        c != Int(gh[k]) && (nfix += 1; gh[k] = c)
+    end
+    nall = MPI.Allreduce(nfix, +, comm); nbadall = MPI.Allreduce(nbad, +, comm)
+    rank == 0 && (nall > 0 || nbadall > 0) &&
+        @info "canonical_ghost_gids!: $nall periodic-image parent ids replaced by the parent ranks' own ids ($nbadall not found on the parent rank)"
+    return nall
 end

@@ -1,3 +1,21 @@
+# FILTER_IN_RHS: the CG filter is normally applied to the state handed to rhs!,
+# i.e. once per explicit stage. The IMEX/HEVI ARK stepper turns this off and
+# filters once per STEP instead (ark.jl, ark_step_filter!): filtering a stage
+# value in place after its implicit solve makes the re-evaluated f_imp differ
+# from the one the solve used by A*(F(U)-U) -- the acoustic operator on the
+# filtered-out modes -- a stiff error injected explicitly every stage, which
+# destabilised GIGALES (energy eq, mu 0.15) in the stratosphere.
+const FILTER_IN_RHS = Ref(true)
+
+# Jexpresso.jl only does `using CUDA` when a device path is switched on
+# (JEXPRESSO_SCHUR_GPU / JEXPRESSO_FILTER_GPU), and this file is included long
+# before that conditional.  On a plain CPU run the module therefore has no
+# `CUDA` binding, and a bare `x isa CUDA.CuArray` throws UndefVarError the first
+# time rhs! runs -- which is what turned every CI case red once the device layer
+# landed.  Resolve the name at run time and short-circuit: without CUDA loaded
+# the device branch is unreachable anyway.
+@inline _is_cuda_array(x) = isdefined(@__MODULE__, :CUDA) && x isa CUDA.CuArray
+
 # PERF: `using Distributions` removed — the file never references
 # Distributions.* (the few random draws use Base.rand directly).
 # Distributions pulls in StatsBase / StatsFuns / SpecialFunctions and
@@ -66,8 +84,15 @@ end
 
 
 function resetRHSToZero_inviscid!(params)
-    fill!(params.rhs_el, zero(params.T))   
-    fill!(params.RHS,    zero(params.T))
+    fill!(params.rhs_el, zero(params.T))
+    # perf/device-opt: on the device path _gpu_rhs_assemble! ends with
+    #   copyto!(RHS, (q-1)*npoin+1, Rs[q], 1, npoin)
+    # i.e. it OVERWRITES every slice of params.RHS, so the host memset of RHS
+    # (npoin*neqs = 6.6 MB per RHS call, ~30 MB/step) buys nothing.  The host
+    # path accumulates into RHS and still needs it.
+    if !(get(ENV, "JEXPRESSO_RHS_GPU", "0") == "1" && get(ENV, "JEXPRESSO_STATE_DEV", "0") == "1")
+        fill!(params.RHS, zero(params.T))
+    end
 end
 
 function reset_filters!(params)
@@ -386,18 +411,40 @@ function _dsgs_boundary_pairs!(params, SD)
     return nothing
 end
 
+# S3: rhs! with the state and the result on the device (no H2D/D2H on this path)
+function rhs_dev!(du, u, params, time)
+    # Match rhs!'s forcing refresh, including stage-time rollback and AMR.
+    # The host layer-integration plan only needs a transfer when refresh is due.
+    uv_nudge_maybe!(params, u, time; host_state = Array)
+    _RHS_DEV[] = true
+    try
+        _build_rhs!(du, u, params, time)
+    finally
+        _RHS_DEV[] = false
+    end
+    return du
+end
+
 function rhs!(du, u, params, time)
     backend = params.inputs[:backend]
     # for @timers, do not delete
     timers = params.timers
 
     if (backend == CPU())
+        # the mean wind profile of the uv nudging, once per :uv_nudge_interval (uv_nudging.jl)
+        uv_nudge_maybe!(params, u, time)
+        if RHS_GPU[] && RHS_GPU_DUAL[] > 0 && rhs_gpu_on(params)
+            # device and host from the same state, compared (rhs_device.jl); continues with the device's
+            @timeit_debug JEXPRESSO_TIMER "build_rhs" _rhs_gpu_dual!(u, params, time)
+        else
         @timeit_debug JEXPRESSO_TIMER "build_rhs" _build_rhs!(@view(params.RHS[:,:]), u, params, time)
+        end
 
         # The Laguerre (semi-infinite) elements are assembled inside _build_rhs!,
         # before the global DSS and the boundary constraints (see there).
 
         @timeit_debug JEXPRESSO_TIMER "RHStoDU" RHStoDU!(du, @view(params.RHS[:,:]), params.neqs, params.mesh.npoin)
+        isdefined(@__MODULE__, :_wb_capturing) && _wb_capturing() && _wb_rhs_done!(du, u, params)
     else
         if (params.SOL_VARS_TYPE == PERT())
             lpert = true
@@ -710,62 +757,37 @@ end
 end
 end
 
-function _build_rhs!(RHS, u, params, time)
+# the MOST / Neumann face integrals onto the element nodes (host; reference of the device MOST)
+function _rhs_neumann_el_host!(u, params, time)
+    SD = params.SD; AD = params.AD; neqs = params.neqs
+    xmin = params.mesh.xmin; xmax = params.mesh.xmax
+    ymin = params.mesh.ymin; ymax = params.mesh.ymax
+    zmin = params.mesh.zmin; zmax = params.mesh.zmax
+    apply_boundary_conditions_neumann!(u, params.uaux, time, params.qp.qe,
+                                       params.mesh.coords,
+                                       params.metrics.nx, params.metrics.ny, params.metrics.nz,
+                                       params.mesh.npoin, params.mesh.npoin_linear,
+                                       params.mesh.poin_in_bdy_edge, params.mesh.poin_in_bdy_face,
+                                       params.mesh.nedges_bdy, params.mesh.nfaces_bdy, params.mesh.ngl,
+                                       params.mesh.ngr, params.mesh.nelem_semi_inf, params.basis.ψ, params.basis.dψ,
+                                       xmax, ymax, zmax, xmin, ymin, zmin, params.RHS, params.rhs_el, params.ubdy,
+                                       params.mesh.connijk_lag, params.mesh.bdy_edge_in_elem, 
+                                       params.mesh.bdy_edge_type, params.mesh.bdy_face_in_elem, params.mesh.bdy_face_type,
+                                       params.mesh.connijk, params.metrics.Jef, params.S_face, 
+                                       params.S_flux, params.F_surf, params.M_surf_inv, params.M_edge_inv, params.Minv,
+                                       params.WM.τ_f, params.WM.wθ, params.WM.wqv,
+                                       params.mp.Tabs, params.mp.qn,
+                                       params.ω, neqs, params.inputs, AD, SD; to_el = true)
+    return nothing
+end
 
-    T       = Float64
-    SD      = params.SD
-    VT      = params.VT
-    QT      = params.QT
-    CL      = params.CL
-    AD      = params.AD
-    neqs    = params.neqs
-    ngl     = params.mesh.ngl
-    nelem   = params.mesh.nelem
-    npoin   = params.mesh.npoin
-    lsource = params.inputs[:lsource]
-    xmin    = params.mesh.xmin
-    xmax    = params.mesh.xmax
-    ymin    = params.mesh.ymin
-    ymax    = params.mesh.ymax
-    zmin    = params.mesh.zmin
-    zmax    = params.mesh.zmax
-    Δt      = params.Δt
-    # for @timers, do not delete
-    timers  = params.timers
-# @time begin
-    if SD == NSD_1D()
-        comm = get_mpi_comm()
-    else
-        comm = params.mesh.parts.comm
-    end
-    mpisize = MPI.Comm_size(comm)
-    #-----------------------------------------------------------------------------------
-    # Inviscid rhs:
-    #-----------------------------------------------------------------------------------    
-    @timeit_debug JEXPRESSO_TIMER "resetRHS_inv" resetRHSToZero_inviscid!(params)
-    # Modal filter (:lfilter): applied once per completed time step by
-    # filter_step! (DiscreteCallback in TimeIntegrators.jl), NOT here.
-    # Filtering the stage input in place at every RK stage breaks the
-    # Runge-Kutta update and can destabilise forced flows.
-    @timeit_debug JEXPRESSO_TIMER "u2uaux" u2uaux!(@view(params.uaux[:,:]), u, params.neqs, params.mesh.npoin)
-
-    # Realizability repair, BEFORE any flux sees the state. No-op unless the
-    # deck sets :lpositivity => true. See src/kernel/positivity/.
-    @timeit_debug JEXPRESSO_TIMER "positivity" apply_positivity!(u, params, SD)
-
-    if params.lnc_facets
-        @timeit_debug JEXPRESSO_TIMER "conformity4ncf_q" conformity4ncf_q!(params.uaux, params.rhs_el_tmp, @view(params.utmp[:,1:neqs]), params.vaux,
-                          params.g_dss_cache,
-                          params.mesh.SD,
-                          params.QT, params.mesh.connijk,
-                          params.mesh, params.Minv,
-                          params.metrics.Je, params.ω, params.AD,
-                          params.q_el, params.q_el_pro,
-                          params.cache_ghost_p, params.q_ghost_p,
-                          params.cache_ghost_c, params.q_ghost_c,
-                          params.interp; neqs = neqs)
-    end
-    
+# Dirichlet walls + microphysics + the precipitation terms of _build_rhs! (host), after the
+# conformity projection; also the reference of the device front end (rhs_device.jl)
+function _rhs_bc_micro_host!(u, params, time)
+    SD = params.SD; AD = params.AD; neqs = params.neqs
+    xmin = params.mesh.xmin; xmax = params.mesh.xmax
+    ymin = params.mesh.ymin; ymax = params.mesh.ymax
+    zmin = params.mesh.zmin; zmax = params.mesh.zmax
     @timeit_debug JEXPRESSO_TIMER "reset_bdyflux" resetbdyfluxToZero!(params)
     @timeit_debug JEXPRESSO_TIMER "BC_dirichlet" apply_boundary_conditions_dirichlet!(u, params.uaux, time, params.qp.qe,
                                          params.mesh.coords,
@@ -819,12 +841,142 @@ function _build_rhs!(RHS, u, params, time)
         end
         @timeit_debug JEXPRESSO_TIMER "uaux2u" uaux2u!(u, params.uaux, params.neqs, params.mesh.npoin)
     end
+    return nothing
+end
+
+function _build_rhs!(RHS, u, params, time)
+
+    T       = Float64
+    SD      = params.SD
+    VT      = params.VT
+    QT      = params.QT
+    CL      = params.CL
+    AD      = params.AD
+    neqs    = params.neqs
+    ngl     = params.mesh.ngl
+    nelem   = params.mesh.nelem
+    npoin   = params.mesh.npoin
+    lsource = params.inputs[:lsource]
+    xmin    = params.mesh.xmin
+    xmax    = params.mesh.xmax
+    ymin    = params.mesh.ymin
+    ymax    = params.mesh.ymax
+    zmin    = params.mesh.zmin
+    zmax    = params.mesh.zmax
+    Δt      = params.Δt
+    # for @timers, do not delete
+    timers  = params.timers
+# @time begin
+    if SD == NSD_1D()
+        comm = get_mpi_comm()
+    else
+        comm = params.mesh.parts.comm
+    end
+    mpisize = MPI.Comm_size(comm)
+    #-----------------------------------------------------------------------------------
+    # Inviscid rhs:
+    #-----------------------------------------------------------------------------------    
+    @timeit_debug JEXPRESSO_TIMER "resetRHS_inv" resetRHSToZero_inviscid!(params)
+    if (params.inputs[:lfilter] && FILTER_IN_RHS[])
+        reset_filters!(params)
+        if (params.laguerre)
+            reset_laguerre_filters!(params)
+            @timeit_debug JEXPRESSO_TIMER "filter" filter!(u, params, time, params.uaux, params.mesh.connijk, params.metrics.Je, SD, params.SOL_VARS_TYPE;
+                    connijk_lag = params.mesh.connijk_lag, Je_lag = params.metrics_lag.Je, ladapt = inputs[:ladapt])
+        else
+            @timeit_debug JEXPRESSO_TIMER "filter" filter!(u, params, time, params.uaux, params.mesh.connijk, params.metrics.Je, SD, params.SOL_VARS_TYPE; ladapt = inputs[:ladapt])
+        end
+        # filter! was handed params.uaux itself and finishes with
+        # uaux2u!(u, uaux, ...), so params.uaux already holds the filtered
+        # state and u was written from it. Reloading uaux from u here is an
+        # exact no-op that costs a full 2*npoin*neqs sweep per RHS evaluation.
+    else
+        if _is_cuda_array(u)
+            # S3: the state already lives on the device; copy it into the rhs ctx
+            c = _rhs_ctx!(params)
+            @inbounds for q = 1:params.neqs
+                copyto!(c.Q, (q - 1) * npoin + 1, u, (q - 1) * npoin + 1, npoin)
+            end
+        else
+            @timeit_debug JEXPRESSO_TIMER "u2uaux" u2uaux!(@view(params.uaux[:,:]), u, params.neqs, params.mesh.npoin)
+        end
+    end
+
+    # The filter is itself a conforming projection (nc gather/scatter), so when it runs
+    # here it replaces this. Under IMEX's per-step filter (FILTER_IN_RHS[] false) it does
+    # not run here, and the stage state must still be made conforming.
+    # 3D AMR: the nc maps as the sparse matrices of schur_kernel.jl (JEXPRESSO_RHS_NCMAT=0: the loops)
+    lncm = inputs[:ladapt] == true && SD == NSD_3D() && rhs_ncmat_on()
+    lsurf_el = SD == NSD_3D() && get(ENV, "JEXPRESSO_SURF_FLUX_EL", "1") == "1"
+    lncm && rhs_gpu_on(params) && _rhs_gpu_begin!()
+    # RHS_CTX_RELOAD_DEV (2026-11-04): _rhs_gpu_begin!() 刚把 _RHS_CTX_FRESH[] 置 false，
+    # 而 _gpu_rhs_front! 里的 _rhs_ctx! 会用 host 的 params.uaux 覆盖 c.Q（device 状态下它是陈旧的）。
+    # 这里在 _rhs_gpu_begin!() 之后把真实状态 u 重新灌进 c.Q。
+    if _is_cuda_array(u)
+        # PERF: the block below overwrites all of c.Q from `u`, so the upload of the
+        # stale host mirror that _rhs_ctx! would do (npoin*neqs*T = 6.6 MB/rank per
+        # rhs! call) is pure waste.  FRESH=true skips exactly that copy; the ctx is
+        # still rebuilt if the mesh changed (that path sets FRESH itself).
+        _RHS_CTX_FRESH[] = true
+        let c2 = _rhs_ctx!(params), np2 = params.mesh.npoin
+            for q = 1:params.neqs
+                copyto!(c2.Q, (q - 1) * np2 + 1, u, (q - 1) * np2 + 1, np2)
+            end
+        end
+    end
+    if lncm && lsurf_el && !(params.inputs[:lfilter] && FILTER_IN_RHS[]) && rhs_gpu_on(params) && rhs_gpu_front_on(params)
+        # conformity, Dirichlet walls, microphysics and the precipitation terms on the device (rhs_device.jl)
+        @timeit_debug JEXPRESSO_TIMER "reset_bdyflux" resetbdyfluxToZero!(params)
+        @timeit_debug JEXPRESSO_TIMER "rhs_front_gpu" _gpu_rhs_front_checked!(u, params, time)
+    else
+    if (inputs[:ladapt] == true) && !(params.inputs[:lfilter] && FILTER_IN_RHS[]) && lncm && rhs_gpu_on(params)
+        @timeit_debug JEXPRESSO_TIMER "conformity4ncf_q" _gpu_rhs_project_checked!(params.uaux, neqs, params)
+    elseif (inputs[:ladapt] == true) && !(params.inputs[:lfilter] && FILTER_IN_RHS[]) && lncm
+        @timeit_debug JEXPRESSO_TIMER "conformity4ncf_q" _ncm_project!(params.uaux, neqs, _schur_ncmats(params),
+                                                                       params, params.g_dss_cache, params.vaux)
+    elseif (inputs[:ladapt] == true) && !(params.inputs[:lfilter] && FILTER_IN_RHS[])
+        @timeit_debug JEXPRESSO_TIMER "conformity4ncf_q" conformity4ncf_q!(params.uaux, params.rhs_el_tmp, @view(params.utmp[:,1:neqs]), params.vaux,
+                          params.g_dss_cache,
+                          params.mesh.SD,
+                          params.QT, params.mesh.connijk,
+                          params.mesh, params.Minv,
+                          params.metrics.Je, params.ω, params.AD,
+                          params.q_el, params.q_el_pro,
+                          params.cache_ghost_p, params.q_ghost_p,
+                          params.cache_ghost_c, params.q_ghost_c,
+                          params.interp; neqs = neqs)
+    end
+    
+    _rhs_bc_micro_host!(u, params, time)
+    end
 
      
+    if lncm && lsurf_el && rhs_gpu_on(params) && rhs_gpu_inv_on(params)
+        # on the device; its element arrays are added to the host's ones at the device assembly
+        @timeit_debug JEXPRESSO_TIMER "inviscid_rhs_el" _gpu_rhs_inviscid_checked!(u, params, lsource)
+    else
     @timeit_debug JEXPRESSO_TIMER "inviscid_rhs_el" inviscid_rhs_el!(u, params, params.mesh.connijk, params.qp.qe, params.mesh.coords, lsource, 
                      params.mp.S_micro, params.mp.qn, params.mp.flux_lw, params.mp.flux_sw, SD)
+    end
 
-    if params.lnc_facets
+    # Boundary fluxes (MOST) as face integrals on the ELEMENT nodes, so that the non-conforming
+    # gather below hands the share of the fine floor faces' hanging nodes to their parents;
+    # added to the assembled RHS after the gather (JEXPRESSO_SURF_FLUX_EL=0, the old order),
+    # that share was overwritten by the scatter and lost at every level transition on the floor.
+    if lncm && lsurf_el && rhs_gpu_on(params) && rhs_gpu_most_on(params)
+        @timeit_debug JEXPRESSO_TIMER "BC_neumann" _gpu_rhs_most_checked!(u, params, time)
+    elseif lsurf_el
+        @timeit_debug JEXPRESSO_TIMER "BC_neumann" _rhs_neumann_el_host!(u, params, time)
+    end
+
+    # rhs! on the device: the element arrays (inviscid + viscous, summed) are gathered, assembled,
+    # divided by the mass and scattered there in one go, after the viscous block
+    lrgpu = lncm && lsurf_el && rhs_gpu_on(params)
+    if lrgpu
+    elseif lncm
+        @timeit_debug JEXPRESSO_TIMER "DSS_rhs" _ncm_accum_el!(params.RHS, params.rhs_el, neqs, _schur_ncmats(params), params)
+    else
+    if inputs[:ladapt] == true
         DSS_nc_gather_rhs!(params.RHS, SD, QT, params.rhs_el,
                            params.mesh.non_conforming_facets,
                            params.mesh.non_conforming_facets_parents_ghost, params.cache_ghost_p,
@@ -842,17 +994,54 @@ function _build_rhs!(RHS, u, params, time)
     end
     
     @timeit_debug JEXPRESSO_TIMER "DSS_rhs" DSS_rhs!(params.RHS, params.rhs_el, params.mesh.connijk, nelem, ngl, neqs, SD, AD)
+    end
 
     #-----------------------------------------------------------------------------------
-    # DynSGS-MHD: advance the step-cadenced BDF2 history.
+    # DynSGS: the step-cadenced BDF2 history.
     #
-    # params.qp.qnm1/qnm2 below are advanced on every RK *stage*, so a BDF2
-    # stencil built on them is not an approximation of ∂q/∂t at all. DynSGS
-    # keeps its own pair and rolls it exactly once per time step. `time`
-    # sweeps t + cᵢΔt within a step, so the >= 0.999Δt gate fires once per
-    # step regardless of the stage layout. params.uaux is current here:
-    # inviscid_rhs_el! refreshed it from u at the top of this call.
-    #-----------------------------------------------------------------------------------
+    # params.qp.qnm1/qnm2 are advanced on every RK *stage*, so a BDF2 stencil
+    # built on them is not an approximation of ∂q/∂t at all. DynSGS keeps its
+    # own pair and advances it exactly once per time step. `time` sweeps
+    # t + cᵢΔt within a step, so the >= 0.999Δt test fires on the FIRST stage
+    # of each step regardless of the tableau.
+    #
+    # THE ROLL ITSELF IS AT THE END OF THE VISCOUS BLOCK, NOT HERE, AND THAT
+    # ORDER IS THE WHOLE POINT. It used to be here, i.e. BEFORE
+    # compute_dsgs_viscosity! read the buffers, and it writes `uaux` into
+    # dsgs_qnm2 -- so the call site, which passes (q, q1, q2) =
+    # (uaux, dsgs_qnm2, dsgs_qnm1), was handed q1 IDENTICAL TO q. The BDF2
+    # stencil then collapsed:
+    #
+    #     3q - 4q1 + q2  ->  3qⁿ - 4qⁿ + qⁿ⁻¹  =  -(qⁿ - qⁿ⁻¹)
+    #
+    # i.e. minus HALF the first-order backward difference, so
+    #
+    #     R = |-½ ∂q/∂t - ∂q/∂t| = 1.5 |∂q/∂t|
+    #
+    # and the "residual" was the physical TENDENCY, not the residual. That is
+    # not a small error: the entire premise of the model is that R vanishes for
+    # a solution that satisfies the PDE, and this version cannot vanish for any
+    # solution that is moving. It is what made the coefficient O(10³-10⁴) m²/s
+    # on a rising bubble whose physical eddy viscosity is O(10²) -- the
+    # "cold-start spike" recorded in DSGS.md -- and, once the 3D path started
+    # normalising on the perturbation rather than the hydrostatic background
+    # (50x smaller denominators on this problem), it pinned μ at the
+    # C₂Δ(|v|+c) cap and killed CompEuler/rtb3d_dsgs in its first step.
+    #
+    # Rolling AFTER the read leaves dsgs_qnm2 = qⁿ⁻¹ and dsgs_qnm1 = qⁿ⁻² while
+    # uaux = qⁿ, which is the stencil the model asks for.
+    #
+    # ldsgs_step also gates the COMPUTATION of the coefficient (viscous_rhs_el!
+    # reads params.dsgs_fresh), for the same consistency reason: `uaux` equals
+    # qⁿ only on the first stage. On stages 2..N it is the stage state, and
+    #
+    #     3q_stage - 4qⁿ⁻¹ + qⁿ⁻²  =  2Δt·∂q/∂t + 3(q_stage - qⁿ)
+    #
+    # whose second term is again O(|∂q/∂t|) and swamps the truncation error the
+    # sensor exists to measure. So the coefficient is built once per step, on
+    # the stage where the three levels are consistent, and held for the rest of
+    # the step -- which is also 4-5x less reduction work per step.
+    #
     # The :lvisc test is not redundant. params_setup only allocates the
     # dsgs_qnm* buffers when lvisc is on, so a case that keeps
     # visc_model = DSGS() but sets :lvisc => false -- the natural way to
@@ -910,17 +1099,35 @@ function _build_rhs!(RHS, u, params, time)
         _DSGS_FROZEN[] = get(params.inputs, :dsgs_freeze_stage, false) &&
                          params.dsgs_nhist[] >= 3 && τ > 1.0e-8*h
     end
+    params.dsgs_hist[]  = time >= params.tspan[1] + 1.999*params.Δt
+    # Spin-up ramp, off unless the deck asks (:dsgs_ramp_steps). See
+    # DSGS_RAMP_STEPS in SGS.jl for why an ABL wants it and a shock does not.
+    DSGS_RAMP[] = dsgs_ramp_factor(time, params.tspan[1], params.Δt,
+                                   DSGS_RAMP_STEPS[])
 
     #-----------------------------------------------------------------------------------
     # Viscous rhs:
     #-----------------------------------------------------------------------------------
     if (params.inputs[:lvisc] == true)
 
+        lvgpu = lrgpu && rhs_gpu_visc_on(params)
+        if lvgpu
+            # on the device, added to its element arrays (rhs_device.jl)
+            @timeit_debug JEXPRESSO_TIMER "viscous_rhs_el" _gpu_rhs_viscous_checked!(u, params)
+        else
         @timeit_debug JEXPRESSO_TIMER "resetRHS_visc" resetRHSToZero_viscous!(params, SD)
         
         @timeit_debug JEXPRESSO_TIMER "viscous_rhs_el" viscous_rhs_el!(u, params, params.mesh.connijk, params.qp.qe, SD)
+        end
         
-        if params.lnc_facets
+        if lvgpu
+        elseif lrgpu
+            params.rhs_el .+= params.rhs_diff_el      # the assembly is linear: one device assembly for both
+        elseif lncm
+            @timeit_debug JEXPRESSO_TIMER "DSS_rhs_visc" _ncm_accum_el!(params.RHS_visc, params.rhs_diff_el, neqs,
+                                                                       _schur_ncmats(params), params)
+        else
+        if inputs[:ladapt] == true
             DSS_nc_gather_rhs!(params.RHS_visc, SD, QT, params.rhs_diff_el,
                                params.mesh.non_conforming_facets,
                                params.mesh.non_conforming_facets_parents_ghost, params.cache_ghost_p,
@@ -931,9 +1138,25 @@ function _build_rhs!(RHS, u, params, time)
         end
         
         @timeit_debug JEXPRESSO_TIMER "DSS_rhs_visc" DSS_rhs!(params.RHS_visc, params.rhs_diff_el, params.mesh.connijk, nelem, ngl, neqs, SD, AD)
-        params.RHS[:,:] .= @view(params.RHS[:,:]) .+ @view(params.RHS_visc[:,:])
+        end
+        lrgpu || (params.RHS[:,:] .= @view(params.RHS[:,:]) .+ @view(params.RHS_visc[:,:]))
+
+        # JEXPRESSO_DSGS_MONITOR=1 -- one line per step with what the model
+        # actually produced. The deck headers tell people to check whether μ is
+        # pinned at the C₂Δ(‖v‖+c) cap, and without this the only way to see
+        # that is to open the VTU and eyeball a piecewise-constant field.
+        ldsgs_step && dsgs_monitor(params, Float64(time))
+
+        # The roll, AFTER compute_dsgs_viscosity! has read the buffers. See the
+        # block above `ldsgs_step` for why the order is the whole point.
+        if ldsgs_step && DSGS_STRICT[]
+            params.dsgs_qnm1 .= params.dsgs_qnm2
+            params.dsgs_qnm2 .= params.uaux
+            params.dsgs_thist[] = time
+        end
     end
-    @timeit_debug JEXPRESSO_TIMER "BC_neumann" apply_boundary_conditions_neumann!(u, params.uaux, time, params.qp.qe,
+    # with the face integrals on the element nodes (lsurf_el) they were added before the gather and the DSS
+    lsurf_el || @timeit_debug JEXPRESSO_TIMER "BC_neumann" apply_boundary_conditions_neumann!(u, params.uaux, time, params.qp.qe,
                                        params.mesh.coords,
                                        params.metrics.nx, params.metrics.ny, params.metrics.nz,
                                        params.mesh.npoin, params.mesh.npoin_linear,
@@ -959,8 +1182,15 @@ function _build_rhs!(RHS, u, params, time)
         params.RHS .+= params.RHS_lag
     end
 
-    @timeit_debug JEXPRESSO_TIMER "DSS_global_RHS" DSS_global_RHS!(@view(params.RHS[:,:]), params.g_dss_cache, params.neqs)
-    params.bc_cons === nothing || apply_bc_constraints_rhs!(params.RHS, params.bc_cons)
+    if lrgpu
+        if _is_cuda_array(RHS)
+            @timeit_debug JEXPRESSO_TIMER "DSS_global_RHS" _gpu_rhs_assemble_checked!(RHS, params.rhs_el, neqs, params)
+        else
+            @timeit_debug JEXPRESSO_TIMER "DSS_global_RHS" _gpu_rhs_assemble_checked!(params.RHS, params.rhs_el, neqs, params)
+        end
+    else
+        @timeit_debug JEXPRESSO_TIMER "DSS_global_RHS" DSS_global_RHS!(@view(params.RHS[:,:]), params.g_dss_cache, params.neqs)
+    end
     
     #if (rem(time, Δt) == 0 && time > 0.0)
     if (time > 0.0)
@@ -968,11 +1198,12 @@ function _build_rhs!(RHS, u, params, time)
         params.qp.qnm2 .= params.uaux
     end
     
+    lrgpu && return nothing                       # divided by the mass and scattered on the device
     for ieq=1:neqs
         divide_by_mass_matrix!(@view(params.RHS[:,ieq]), params.vaux, params.Minv, neqs, npoin, AD)
-        
-        if params.lnc_facets
-            
+        if lncm
+            _ncm_scatter!(@view(params.RHS[:,ieq]), _schur_ncmats(params), params)
+        elseif inputs[:ladapt] == true && SD != NSD_3D()
             DSS_nc_scatter_rhs!(@view(params.RHS[:,ieq]), SD, QT,
                                 params.mesh.non_conforming_facets,
                                 params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
@@ -980,6 +1211,15 @@ function _build_rhs!(RHS, u, params, time)
                                 params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
                                 params.mesh.gip2ip, params.mesh.cgip_local, ngl-1, params.interp)
         end
+    end
+    if !lncm && inputs[:ladapt] == true && SD == NSD_3D()
+        # all equations in one ghost exchange
+        DSS_nc_scatter_rhs_cols!(@view(params.RHS[:,1:neqs]), SD, QT,
+                                 params.mesh.non_conforming_facets,
+                                 params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
+                                 params.q_el_pro,
+                                 params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
+                                 params.mesh.gip2ip, params.mesh.cgip_local, ngl-1, params.interp)
     end
 end
 # end
@@ -1717,6 +1957,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                         params.mesh.connijk, params.inputs, params.rhs_el,
                         Int64(params.mesh.nelem), Int64(params.neqs),
                         connijk, Float64(params.mesh.Δeffective_l),
+                        params.mesh.Δelem_filter, Int64(params.mesh.nop),
                         params.QT, params.VT, SD, params.AD, params.SOL_VARS_TYPE,
                         params.sgs, params.mp)
 end
@@ -1915,10 +2156,16 @@ function _viscous_rhs_el_2d!(uaux, qe, uprimitive,
                              connijk_mesh, inputs, rhs_el,
                              nelem, neqs,
                              connijk, Δ,
+                             Δelem_filter, nop,
                              QT, VT, SD, AD, SOL_VARS_TYPE,
                              sgs, mp)
     micro = size(Tabs, 1)
+    # See _viscous_rhs_el_3d!: prefer the per-element, isotropy-aware filter
+    # width over the single global Δeffective_l.
+    luse_local_Δ = length(Δelem_filter) == nelem && nop > 0
+    Δ_effective  = Δ
     for iel = 1:nelem
+        Δ_effective = luse_local_Δ ? Δelem_filter[iel]/nop : Δ
         for j = 1:ngl, i=1:ngl
             ip = connijk[iel,i,j]
             user_primitives!(@view(uaux[ip,:]),
@@ -1932,7 +2179,7 @@ function _viscous_rhs_el_2d!(uaux, qe, uprimitive,
                                ngl, dψ,
                                dξdx, dξdy,
                                dηdx, dηdy,
-                               connijk_mesh, iel, Δ^2,
+                               connijk_mesh, iel, Δ_effective^2,
                                micro, SD)
         end
 
@@ -1955,7 +2202,7 @@ function _viscous_rhs_el_2d!(uaux, qe, uprimitive,
                                  connijk_mesh,
                                  inputs, rhs_el,
                                  iel, ieq, sgs,
-                                 QT, VT, SD, AD; Δ=Δ)
+                                 QT, VT, SD, AD; Δ=Δ_effective)
             else
                 _expansion_visc!(rhs_diffξ_el,
                                  rhs_diffη_el,
@@ -1974,7 +2221,7 @@ function _viscous_rhs_el_2d!(uaux, qe, uprimitive,
                                  connijk_mesh,
                                  inputs, rhs_el,
                                  iel, ieq,
-                                 QT, VT, SD, AD; Δ=Δ)
+                                 QT, VT, SD, AD; Δ=Δ_effective)
             end
         end
     end
@@ -2106,6 +2353,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                         params.mesh.elem_to_face, params.mesh.bdy_face_type,
                         Int64(params.mesh.nelem), Int64(params.neqs),
                         params.mesh.ad_lvl, connijk, Float64(params.mesh.Δeffective_l),
+                        params.mesh.Δelem_filter, Int64(params.mesh.nop),
                         params.QT, params.VT, SD, params.AD, params.SOL_VARS_TYPE,
                         params.sgs, params.mp)
 end
@@ -2122,13 +2370,27 @@ function _viscous_rhs_el_3d!(uaux, qe, uprimitive,
                              elem_to_face, bdy_face_type,
                              nelem, neqs,
                              ad_lvl, connijk, Δ,
+                             Δelem_filter, nop,
                              QT, VT, SD, AD, SOL_VARS_TYPE,
                              sgs, mp)
     Δ_effective = Δ
     micro = size(mp.Tabs, 1)
+    # Δ_effective is the LES FILTER WIDTH, and nu_t = (C_s*Δ)^2 |S| makes it a
+    # direct multiplier on how dissipative the run is.
+    #
+    # Δelem_filter is per element and is chosen ONCE, by
+    # compute_element_size_driver from :les_filter_width (default :max =
+    # max(dx,dy,dz)); see the comment there for why the coarsest direction is
+    # the right one and not the cell volume.
+    #
+    # Δ (= mesh.Δeffective_l) is only the fallback for a mesh built before
+    # Δelem_filter existed: ONE number for the whole domain, the largest
+    # element's shortest edge over nop -- neither local nor consistent with the
+    # choice above, which is why it is a fallback and not a mode.
+    luse_local_Δ = length(Δelem_filter) == nelem && nop > 0
 
     for iel = 1:nelem
-        Δ_effective = calculate_effective_delta(Δ, ad_lvl[iel])
+        Δ_effective = luse_local_Δ ? Δelem_filter[iel]/nop : calculate_effective_delta(Δ, ad_lvl[iel])
         for k = 1:ngl, j = 1:ngl, i=1:ngl
             ip = connijk[iel,i,j,k]
 

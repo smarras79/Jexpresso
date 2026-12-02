@@ -1,9 +1,9 @@
-function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, TFloat)
+function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs::Dict, OUTPUT_DIR::String, TFloat)
     
     comm = MPI.COMM_WORLD
     rank = MPI.Comm_rank(comm)
     if rank == 0
-        println(" Initialize analytic neutral ABL ........................ ")
+        @info " Initialize analytic neutral ABL ........................ "
     end
     
     #---------------------------------------------------------------------------------
@@ -70,7 +70,7 @@ function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
 
                     randnoise = 0.0
                     if z < 800.0
-                        randnoise = 2*amp*(rand() - 1.0)
+                        randnoise = amp*(2*rand() - 1.0)
                     end
                     θ    = θ + randnoise
                     
@@ -110,6 +110,7 @@ function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
                 	q.qe[ip,4] = q.qn[ip,4]
                 	q.qe[ip,5] = q.qn[ip,5]
                 	q.qe[ip,6] = q.qn[ip,end]
+
                     end
                 end
             end    
@@ -189,7 +190,7 @@ function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
             converged      = false
             
             if rank == 0
-                println("Starting iterative hydrostatic balance correction...")
+                @info "Starting iterative hydrostatic balance correction..."
             end
 
             for iter = 1:max_iterations
@@ -238,13 +239,13 @@ function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
                 if max_correction < tolerance
                     converged = true
                     if rank == 0
-                        println("Hydrostatic balance converged after $iter iterations (max correction: $(max_correction) Pa)")
+                        @info "Hydrostatic balance converged after $iter iterations (max correction: $(max_correction) Pa)"
                     end
                     break
                 end
                 
                 if rank == 0 && iter % 3 == 0
-                    println("Iteration $iter: max pressure correction = $(max_correction) Pa")
+                    @info "Iteration $iter: max pressure correction = $(max_correction) Pa"
                 end
             end
 
@@ -282,9 +283,9 @@ function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
             end
             
             if rank == 0
-                println("Final hydrostatic balance verification: max imbalance = $(max_imbalance) Pa")
+                @info "Final hydrostatic balance verification: max imbalance = $(max_imbalance) Pa"
                 relative_imbalance = max_imbalance / p_surface * 100.0
-                println("Relative imbalance: $(relative_imbalance)%")
+                @info "Relative imbalance: $(relative_imbalance)%"
             end
             
             # Store calculated pressures
@@ -297,7 +298,7 @@ function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
             for ip = 1:mesh.npoin
                 randnoise = 0.0
                 if mesh.coords[3,ip] < 800.0
-                    randnoise = 2*amp*(rand() - 1.0)
+                    randnoise = amp*(2*rand() - 1.0)
                 end
                 θ     = data_interpolate[ip,1] + randnoise  # theta from column 2
                 qv    = data_interpolate[ip,2] / 1000.0     # qv from column 3, convert g/kg to kg/kg
@@ -315,18 +316,34 @@ function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
                 q.qn[ip,6] = Press
                 
                 #Store initial data_interpolate state for plotting and analysis of perturbations
-                q.qe[ip,1] = q.qn[ip,1]
-                q.qe[ip,2] = q.qn[ip,2]
-                q.qe[ip,3] = q.qn[ip,3]
-                q.qe[ip,4] = q.qn[ip,4]
-                q.qe[ip,5] = q.qn[ip,5]
+                # Reference state = the UNPERTURBED sounding. qe is never updated, and the
+                # IMEX operator linearises about it (theta_bar = rho*theta/rho); copying the
+                # perturbed qn here froze +-0.25 K node noise into theta_bar below 800 m for
+                # the whole run and put an element-periodic zigzag into w'theta'.
+                θe = θ - randnoise
+                ρe = perfectGasLaw_θPtoρ(PhysConst; Press=Press, θ=θe)
+                q.qe[ip,1] = ρe
+                q.qe[ip,2] = ρe*u
+                q.qe[ip,3] = ρe*v
+                q.qe[ip,4] = ρe*w
+                q.qe[ip,5] = ρe*θe
                 q.qe[ip,6] = q.qn[ip,6]
             end
         end
     end
     
     if rank == 0
-        println(" Initialize analytic neutral ABL ........................ DONE ")
+        @info " Initialize analytic neutral ABL ........................ DONE "
+    end
+    #
+    # VTK RESTART: overwrite qn from a previous VTK output snapshot.
+    # qe (reference/background state) is kept from the sounding init above.
+    # Only :lrestart_vtk => true and :restart_vtk_input_dir are required;
+    # :restart_vtk_iout and :tinit are auto-detected from simulation.pvd.
+    #
+    if get(inputs, :lrestart_vtk, false) == true
+        PhysConst = PhysicalConst{Float64}()
+        read_vtk_restart!(q, mesh, inputs, PhysConst; output_dir=OUTPUT_DIR)
     end
     
     return q
@@ -347,11 +364,11 @@ function user_get_adapt_flags(inputs, old_ad_lvl, q, qe, connijk, nelem, ngl)
                 m += 1
             end
         end
-        # println(q[ips,4] - qe[ips,4])
+        # @info q[ips,4] - qe[ips,4]
         theta      = q[ips, 4] ./ q[ips, 1]
         theta_ref  = qe[ips, 4] ./ qe[ips, 1]
         dtheta     = theta - theta_ref
-        # println(dtheta)
+        # @info dtheta
         if any(dtheta .> tol) && (old_ad_lvl[iel] < max_level)
             adapt_flags[iel] = refine_flag
         end

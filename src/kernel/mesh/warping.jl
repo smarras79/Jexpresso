@@ -179,7 +179,7 @@ function warp_mesh_3D!(mesh,inputs)
     z_transition_end = inputs[:z_transition_end]    # Height where grid becomes fully flat (60% of domain)
     
     for ip = 1:mesh.npoin
-        sigma[ip] = mesh.z[ip]
+        sigma[ip] = mesh.coords[3,ip]
         
         # Original warped coordinate (follows topography)
         z_warped = zsurf[ip] + sigma[ip] * (ztop - zsurf[ip]) / ztop
@@ -210,8 +210,17 @@ function warp_mesh_3D!(mesh,inputs)
             # else: damping_factor remains 1.0 for sigma[ip] < z_transition_start
         end
 
-        mesh.z[ip] = sigma[ip] + damping_factor * (z_warped - sigma[ip])
-       
+        mesh.coords[3,ip] = sigma[ip] + damping_factor * (z_warped - sigma[ip])
+
+    end
+
+    # KEEP THE TWO COPIES OF THE VERTICAL COORDINATE IN STEP, as stretching.jl
+    # does after it writes coords[3,:]. The 3D metric terms are built from
+    # mesh.x/y/z, and so are the initial sounding interpolation and the
+    # :les_projection locator: without this the discretisation ran on the FLAT
+    # grid while the column topology and the wall model saw the terrain.
+    @inbounds for ip = 1:mesh.npoin
+        mesh.z[ip] = mesh.coords[3, ip]
     end
     
     #= Parameters for damping control (in normalized vertical coordinates) 

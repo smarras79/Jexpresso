@@ -72,7 +72,15 @@ using SciMLBase: CallbackSet, DiscreteCallback,
 import SciMLBase: get_du, get_tmp_cache, u_modified!,
                   AbstractODEIntegrator, init, step!, check_error,
                   get_proposed_dt, set_proposed_dt!,
-                  terminate!, remake
+                  terminate!, remake,
+                  # solve! drives an already-`init`-ed integrator to the end of
+                  # its tspan. Used by the two-phase pre-compilation pass in
+                  # TimeIntegrators.jl, which splits `solve` into
+                  # `init` + `step!` (phase 1) + `solve!` (phase 2).
+                  # NOTE the LinearSolve call sites spell theirs
+                  # `LinearSolve.solve!(...)` explicitly, so this bare name
+                  # collides with nothing.
+                  solve!
 import ClimaParams as CP
 import Thermodynamics as TD
 import Thermodynamics.Parameters as TP
@@ -123,10 +131,20 @@ using PrecompileTools
 
 
 TInt   = Int64
-TFloat = Float64
+# JEXPRESSO_PREC=32 selects single precision for the whole solve (default 64).
+# Everything downstream keys off TFloat, including the device-layer annotations
+# genericised for this switch (schur_gpu/schur_dev/rhs_device/schur_gpu_ncx/schur_kernel).
+const TFloat = get(ENV, "JEXPRESSO_PREC", "64") == "32" ? Float32 : Float64
+# JEXPRESSO_PREC_SOLVE=32 (mixed precision): the state, the explicit RHS and the physics stay
+# in TFloat, while the implicit Schur solve (matvec, Krylov vectors, element kernels) runs in
+# TSolve.  The solve is ~46% of a step and is pure linear algebra, i.e. the one place where the
+# 64x FP32:FP64 rate of a GA102 card is usable; the tolerance-sensitive numerics (saturation
+# adjustment, positivity repair) stay in TFloat.
+const TSolve = get(ENV, "JEXPRESSO_PREC_SOLVE", "64") == "32" ? Float32 : TFloat
 cpu    = true
 
 using DocStringExtensions
+using Profile          # take_heap_snapshot, for the JEXPRESSO_HEAP_SNAP probe
 
 include(joinpath( "..", "problems", "AbstractEquations.jl"))
 
@@ -179,6 +197,7 @@ include(joinpath( "kernel", "positivity", "Positivity.jl"))
 include(joinpath( "kernel", "positivity", "positivity_driver.jl"))
 
 include(joinpath( "kernel", "physics", "CM_MOST.jl"))
+include(joinpath( "kernel", "physics", "uv_nudging.jl"))
 
 include(joinpath( "kernel", "physics", "atmos_to_rad.jl"))
 
@@ -253,6 +272,77 @@ include(joinpath( "kernel", "operators", "rhs_laguerre.jl"))
 
 include(joinpath( "kernel", "operators", "filter.jl"))
 
+# JEXPRESSO_FILTER_GPU=1: the whole per-step 3D ::TOTAL filter on the device
+# (kernel/operators/filter_gpu_step.jl, included below once CUDA is loaded).  The
+# implementation installs itself into FILTER_GPU_IMPL at load time; while that Ref is
+# empty -- i.e. with the flag off, the default -- ark_step_filter! calls the host
+# filter! exactly and only as before.
+const FILTER_GPU      = Ref(get(ENV, "JEXPRESSO_FILTER_GPU", "0") == "1")
+const FILTER_GPU_IMPL = Ref{Any}(nothing)       # (u, p, t; ladapt, repeat) -> Bool
+const FILTER_GPU_STATE_IMPL = Ref{Any}(nothing) # (u_dev, p, t, dt; ladapt, repeat) -> Bool,
+                                                # for JEXPRESSO_STATE_DEV=1 (state on the device)
+
+#-----------------------------------------------------------------------------
+# Split time integration: HEVI (vertically implicit), acoustic substepping,
+# and IMEX3D (fully three-dimensional implicit acoustics).
+#
+# Order matters here only where one file names another's types in a method
+# signature: columns.jl defines ColumnTopology/ColumnComm, operator.jl defines
+# HEVIOperator, and both are referenced by factorize.jl. ark.jl is
+# independent of all three -- it talks to the implicit operator only through
+# the hooks `ark_hooks` resolves off `params` -- and hevi.jl / imex3d.jl tie
+# them together. krylov.jl is self-contained and must precede imex3d.jl, which
+# names GMRESWorkspace in a field type.
+#-----------------------------------------------------------------------------
+include(joinpath( "kernel", "solvers", "hevi", "columns.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "vdiffusion.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "operator.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "factorize.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "acoustic.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "ark.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "hevi.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "cfl_diagnostics.jl"))
+include(joinpath( "io", "wall_watch.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "substep.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "krylov.jl"))
+# precond_api.jl declares the three generic functions a stage-solve
+# preconditioner answers and the `:imex_precond => :custom` build path. It names
+# no concrete type, so it goes before the two files that add methods to it
+# (schur_precond.jl, imex3d.jl) and before the two builders that call it
+# (schur_stage.jl, imex3d.jl).
+include(joinpath( "kernel", "solvers", "hevi", "precond_api.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "vprecond_algebraic.jl"))
+# schur.jl builds its operator out of hevi_apply_A!, so it follows operator.jl;
+# imex3d.jl is the only consumer, so it precedes that.
+# schur_kernel.jl defines SchurKernel, which schur.jl names in a field type,
+# so it precedes it.
+include(joinpath( "kernel", "solvers", "hevi", "schur_kernel.jl"))
+include(joinpath( "kernel", "solvers", "hevi", "schur.jl"))
+# schur_precond.jl probes schur.jl's operator and factorises it with the
+# machinery in factorize.jl / columns.jl, so it follows all three.
+include(joinpath( "kernel", "solvers", "hevi", "schur_precond.jl"))
+# schur_stage.jl is the production stage solve built on the two above; it
+# names GMRESWorkspace, so it follows krylov.jl, and imex3d.jl consumes it.
+include(joinpath( "kernel", "solvers", "hevi", "schur_stage.jl"))
+# JEXPRESSO_SCHUR_GPU=1: the scalar Schur stage solve on a CUDA GPU (needs CUDA.jl in the env)
+if get(ENV, "JEXPRESSO_SCHUR_GPU", "0") == "1"
+    using CUDA
+    include(joinpath( "kernel", "solvers", "hevi", "schur_gpu.jl"))
+    # the same stage solve with both ends on the device (JEXPRESSO_STATE_DEV=1
+    # in _ark_step_dev!); it reuses schur_gpu.jl's data, sweeps and GMRES, so it
+    # must follow it
+    include(joinpath( "kernel", "solvers", "hevi", "schur_dev.jl"))
+    include(joinpath( "kernel", "solvers", "hevi", "dev_stage_test.jl"))
+end
+# JEXPRESSO_FILTER_GPU=1: the whole per-step 3D ::TOTAL filter on the device.  Independent
+# of the Schur path: load CUDA here if nothing above did (the tree is run as a script, so
+# this test is evaluated on every start and not baked into a precompile image).
+if get(ENV, "JEXPRESSO_FILTER_GPU", "0") == "1"
+    isdefined(@__MODULE__, :CUDA) || @eval using CUDA
+    include(joinpath( "kernel", "operators", "filter_gpu_step.jl"))
+end
+include(joinpath( "kernel", "solvers", "hevi", "imex3d.jl"))
+
 include(joinpath( "kernel", "solvers", "TimeIntegrators.jl"))
 
 # Proper Orthogonal Decomposition and the reduced-order-model basis it builds.
@@ -297,6 +387,7 @@ include(joinpath( "kernel", "mpi", "mpi_communications.jl"))
 include(joinpath( "io", "mod_inputs.jl"))
 
 include(joinpath( "io", "les_statistics.jl"))
+include(joinpath( "io", "les_projection.jl"))
 
 include(joinpath( "io", "mod_print_io.jl"))
 
@@ -318,6 +409,11 @@ include(joinpath( "io", "print_matrix.jl"))
 include(joinpath( "io", "soundings.jl"))
 
 include(joinpath( "io", "read_dp_scream.jl"))
+
+include(joinpath( "io", "qn_profile.jl"))
+include(joinpath( "io", "gigales_stats.jl"))
+
+include(joinpath( "io", "crash_guard.jl"))
 
 include(joinpath( "auxiliary", "auxiliary_functions.jl"))
 
@@ -574,7 +670,7 @@ function run_case(eqs::AbstractString, eqs_case::AbstractString;
     # the orchestration top-to-bottom in this module's scope. The
     # function/case-file redefinitions it performs are silent (only
     # module redefinitions print the WARNING).
-    Base.include(@__MODULE__, joinpath(@__DIR__, "run.jl"))
+    Base.invokelatest(Base.include, @__MODULE__, joinpath(@__DIR__, "run.jl"))
     return nothing
 end
 

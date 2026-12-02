@@ -4,14 +4,15 @@
 
 This document describes the Marras–Nazarov Dynamic SGS model (`DSGS`), how it is
 formulated for a general conservation law, and how it is implemented for each of
-the three equation sets that use it in Jexpresso:
+the four equation sets that use it in Jexpresso:
 
 1. [The general conservation law](#1-the-general-conservation-law)
 2. [1D CompEuler — `sod1d`, `case1`](#2-1d-compeuler--sod1d-case1)
 3. [2D CompEuler θ-form — `theta_dsgs`](#3-2d-compeuler-θ-form--theta_dsgs)
 4. [2D ideal GLM-MHD — `orszagTangBormanis2024`](#4-2d-ideal-glm-mhd--orszagtangbormanis2024)
-5. [Code map, inputs and output](#5-code-map-inputs-and-output)
-6. [Defects found and fixed](#6-defects-found-and-fixed)
+5. [3D CompEuler θ-form — `rtb3d_dsgs`, `LESICP2-64x64x60-dynsgs`](#5-3d-compeuler-θ-form--rtb3d_dsgs-lesicp2-64x64x60-dynsgs)
+6. [Code map, inputs and output](#6-code-map-inputs-and-output)
+7. [Defects found and fixed](#7-defects-found-and-fixed)
 
 **References**
 
@@ -736,6 +737,7 @@ staying stable, at the cost of a thinner (but still comfortable) pressure
 margin — which is exactly what putting less viscosity in the smooth regions
 should look like.
 
+
 ---
 
 ### 4.10 Shallow water: `SoliWaveIslandDSGS`
@@ -834,6 +836,17 @@ path is bit-for-bit what it was.
 :Pr_lam      => 0.71,         # molecular Pr — NOT :Pr
 ```
 
+**`JEXPRESSO_DSGS_MONITOR=1`** prints one line per step with $\nu$ max/mean,
+the normalising denominators, and the coordinates of the node that produced
+the worst ratio — flagged if that node is on a boundary. It is what found
+defect 9, and it is the first thing to turn on when a DynSGS run misbehaves.
+
+**On `:dsgs_C1`.** Because the default sensor is a *tendency* sensor and not
+the paper's residual, the paper's $C_1 = 1$ carries no authority. It over-fires
+during a spin-up from rest by roughly 4× — measured on both bubble cases —
+and `CompEuler/rtb3d_dsgs` therefore runs at `:dsgs_C1 => 0.25`, with the
+sweep that established it recorded in the deck.
+
 **Output.** The per-element coefficients are broadcast to nodes by
 `broadcast_dsgs_to_nodes!` and written to VTK as one point-data field per
 equation, named after the solution variable each one damps:
@@ -863,7 +876,7 @@ isolines on top) from a finished Orszag–Tang run.
 
 ---
 
-## 6. Defects found and fixed
+## 7. Defects found and fixed
 
 Writing this document meant reading the three paths side by side, which turned
 up five defects. All are now fixed; they are recorded here because the fixes
@@ -956,6 +969,106 @@ reasoning matters if the model is revisited.
    $p = (\gamma-1)\rho e_{int}$, so $a^2 = \gamma(\gamma-1)e_{int}$; the cap was
    inflated by $1/\sqrt{\gamma-1} \approx 1.58$ at $\gamma = 1.4$, letting
    $\mu_{res}$ govern more often than the Marras bound intends. *Fixed.*
+
+6. **The sensor is a TENDENCY sensor, not the strict residual — and that is
+   now said out loud rather than assumed.** `_build_rhs!` advances the
+   step-cadenced pair *above* the viscous block and writes `uaux` (the current
+   state) into `dsgs_qnm2`, while every call site passes
+   `(q, q1, q2) = (uaux, dsgs_qnm2, dsgs_qnm1)`. So `q1` holds the same
+   contents as `q` and the stencil collapses:
+
+   $$3q^n - 4q^1 + q^2 \;\to\; 3q^n - 4q^n + q^{n-1} = -(q^n - q^{n-1})$$
+
+   giving $R \approx 1.5\lvert\partial q/\partial t\rvert$.
+
+   That was found and "fixed" — and the fix was reverted, because it makes the
+   model worse and the measurement says so. Rolling *after* the read gives the
+   literal BDF2, so $R = \lvert\partial q/\partial t - M^{-1}\mathrm{RHS}\rvert$;
+   but `params.RHS` at that point holds the **inviscid** flux divergence only
+   (the viscous term is added a few lines later) while $\partial q/\partial t$
+   is the derivative of the solution the viscous term helped produce. So the
+   strict residual equals **the artificial viscosity's own contribution**, and
+   the model reads itself. On a weak-form Galerkin RHS that is a contraction.
+   Measured on `CompEuler/sod1d` at $t = 0.2$ (element 85 is the shock,
+   element 1 is $x=0$):
+
+   | | $\mu_{max}$ | where |
+   |---|---|---|
+   | tendency (default) | $1.83\times10^{-3}$ | element 85 — **the shock** |
+   | strict BDF2 | $1.19\times10^{-4}$ | element 1 — the boundary |
+
+   with visible oscillations in $\rho$ and $\rho E$ in the second. So the
+   default is `:dsgs_residual => :tendency`, named for what it is, and
+   `:strict` is kept as an option because the question of how to get a true
+   residual out of a weak-form RHS is worth returning to — the answer is
+   probably to compare against `RHS_inviscid + RHS_visc` from the *previous*
+   step, which is the consistency error of the scheme rather than either of
+   these.
+
+7. **There was no warm-up guard.** The stencil needs three step-cadenced
+   levels and a run starts with one, so the first two steps produce nothing
+   meaningful. `params.dsgs_hist` holds the model at $\mu = 0$ until
+   $t \ge t_{init} + 2\Delta t$. Written in `time` rather than as a roll
+   counter because `time` is already snapshotted and restored by the
+   integrator warm-up, the precompile pass and the restart path.
+
+8. **The denominator floors were used as values where they should be gates
+   (3D only).** The floors exist so a field with $\lVert q-\langle q\rangle\rVert = 0$
+   gives $0/\mathrm{floor} = 0$ rather than $0/\varepsilon$. But for the
+   momenta the floor is an **acoustic** scale, $10^{-3}\bar\rho\bar c = 0.25$
+   kg/(m²s), i.e. $\lvert u\rvert = 0.33$ m/s in an atmosphere whose flow
+   speeds are 10 m/s. A bubble starting from rest therefore divides a real
+   vertical-momentum tendency by a floor 40× below the scale the flow will
+   reach. *Fixed* in the 3D workers by setting $\mathrm{denom}_i = \infty$
+   while the measured norm is still below the floor, so that equation is
+   excluded from the max until its own field develops structure. **Not**
+   applied to the 1D or 2D paths: 1D carries no floors at all, and the 2D ones
+   are what `sod1d`, `theta_dsgs` and `ffs_step` were tuned against.
+
+9. **The residual was taken at boundary nodes, where it is the boundary
+   condition.** The largest single defect in the *picture* the model produces,
+   and it affects every path.
+
+   `apply_boundary_conditions_dirichlet!` runs at the **top** of every RHS
+   call and projects the wall-normal momentum out of `uaux` at every free-slip
+   node. The inviscid RHS then puts it straight back, and the next call
+   projects it out again. So at a wall node
+
+   | | |
+   |---|---|
+   | $\mathrm{BDF2}(q^n, q^{n-1}, q^{n-2})$ | sees the **projected** states |
+   | $M^{-1}\mathrm{RHS}$ | does **not** contain the projection |
+
+   and the two differ by the whole projected flux, every step, for ever.
+
+   Measured on `CompEuler/rtb2d_dsgs`: the worst residual in the domain was on
+   a boundary node at **every step of the run**, always on the wall-normal
+   momentum equation, driving the element coefficient to ≈ 700 m²/s against
+   ≈ 14 in the interior. Since the coefficient is constant per element, every
+   element touching a wall lit up — a picture of red squares along the walls,
+   where there is no gradient at all, with the bubble the model is supposed to
+   be tracking two colour-bar decades down and invisible.
+
+   *Fixed*: `params.dsgs_wres` (built in `params_setup.jl` from the mesh's own
+   boundary-node lists) masks those nodes out of the per-element $L^\infty$.
+   The **denominators are not masked** — they are domain norms of the
+   *solution*, which is perfectly well defined on a boundary. An element keeps
+   its interior nodes (16 of 25 in 2D at `nop = 4`, 75 of 125 in 3D), and only
+   the max over the element is being taken.
+
+   After the fix, on the same case, $\nu_{max}$ drops from ≈ 700–1300 to
+   ≈ 130–210 and the worst residual moves to the bubble's edge — which is
+   where the initial condition's linear taper $\theta_c(1-r/r_0)$ has its
+   slope discontinuity, i.e. the actual under-resolved feature.
+
+> ⚠ Defect 9 (the boundary mask) changes the coefficient on **every** DynSGS
+> path, including `CompEuler/sod1d`, which has a committed reference in
+> `test/CI-ref/`. That reference has to be regenerated
+> (`.github/workflows/generate-ci-ref.yml`, or `test/generate_ci_ref.jl`)
+> before the CI suite will pass. Defect 8 is 3D-only. Defects 6 and 7 leave
+> the 1D and 2D coefficient unchanged in the default configuration — verified
+> by running `sod1d` and reproducing its published $\mu = 1.8\times10^{-3}$ at
+> the shock. The measurements in the tables below predate all of this.
 
 ### Verification
 

@@ -258,11 +258,20 @@ end
 
 
 function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n2o_ele_map, interp, project, SD::NSD_3D)
+    # mesh fields are untyped: the transfer runs behind a function barrier so the
+    # connectivity, ngl and every index below are concrete (it was dynamically
+    # dispatched per point and field, ~2 s per AMR transfer on 2200 elements)
+    _p8est_transfer_q_3d!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst.connijk, mesh_src.connijk,
+                          Int(mesh_dst.ngl), n2o_ele_map, interp, project)
+    return nothing
+end
+
+function _p8est_transfer_q_3d!(q_dst, q_src, lvl_src, lvl_dst, conn_dst, conn_src, nx::Int,
+                               n2o_ele_map, interp, project)
 
     # Dimensions of the source and destination grids (global variables nglx, ngly, nglz are assumed defined)
-    nx = mesh_dst.ngl
-    ny = mesh_dst.ngl
-    nz = mesh_dst.ngl
+    ny = nx
+    nz = nx
     np = nx * ny * nz  # Number of points
     nf = size(q_dst, 2)  # Number of fields
     child_order = [[1,2,2],[2,2,2],[1,2,1],[2,2,1],[1,1,2],[2,1,2],[1,1,1],[2,1,1]]
@@ -302,8 +311,8 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
             if lvl_src[k_src] == lvl_dst[k_dst]
                 for k=1:nz, j=1:ny, i=1:nx
                     for f in 1:nf
-                        ip_dst = mesh_dst.connijk[k_dst,i,j,k]
-                        ip_src = mesh_src.connijk[k_src,i,j,k]
+                        ip_dst = conn_dst[k_dst,i,j,k]
+                        ip_src = conn_src[k_src,i,j,k]
                         q_dst[ip_dst, f] = q_src[ip_src, f]
                     end
                 end
@@ -322,8 +331,8 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                     # Zero out q_dst for this element
                     for k=1:nz, j=1:ny, i=1:nx
                         for f in 1:nf
-                            ip_dst = mesh_dst.connijk[k_dst,i,j,k]
-                            ip_src = mesh_src.connijk[k_src,i,j,k]
+                            ip_dst = conn_dst[k_dst,i,j,k]
+                            ip_src = conn_src[k_src,i,j,k]
                             q_dst[ip_dst, f] = 0.0
                         end
                     end
@@ -332,7 +341,7 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                     for iz in 0:nz-1, iy in 0:ny-1, ix in 0:nx-1
                         for jx in 0:nx-1
                             for f in 1:nf
-                                ip_src = mesh_src.connijk[k_src,ix+1,iy+1,iz+1]
+                                ip_src = conn_src[k_src,ix+1,iy+1,iz+1]
                                 qx[(iz * ny + iy) * nx + jx + 1, f] += interp_x[jx + 1, ix + 1, cx] * q_src[ip_src, f]
                             end
                         end
@@ -342,7 +351,7 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                     for iy in 0:ny-1, jy in 0:ny-1
                         for iz in 0:nx-1, ix in 0:nx-1
                             for f in 1:nf
-                                # ip_dst = mesh_dst.connijk[k_dst,ix+1,jy+1]
+                                # ip_dst = conn_dst[k_dst,ix+1,jy+1]
                                 qxy[(iz * ny + jy) * nx + ix + 1, f] += interp_y[jy + 1, iy + 1, cy] * qx[(iz * ny + iy) * nx + ix + 1, f]
                             end
                         end
@@ -352,7 +361,7 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                     for iz in 0:nz-1, jz in 0:nz-1
                         for iy in 0:ny-1, ix in 0:nx-1
                             for f in 1:nf
-                                ip_dst = mesh_dst.connijk[k_dst,ix+1,iy+1,jz+1]
+                                ip_dst = conn_dst[k_dst,ix+1,iy+1,jz+1]
                                 q_dst[ip_dst, f] += interp_z[jz + 1, iz + 1, cz] * qxy[(iz * ny + iy) * nx + ix + 1, f]
                             end
                         end
@@ -371,8 +380,8 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
             if lvl_src[k_src] == lvl_dst[k_dst]
                 for k=1:nz, j=1:ny, i=1:nx
                     for f in 1:nf
-                        ip_dst = mesh_dst.connijk[k_dst,i,j,k]
-                        ip_src = mesh_src.connijk[k_src,i,j,k]
+                        ip_dst = conn_dst[k_dst,i,j,k]
+                        ip_src = conn_src[k_src,i,j,k]
                         q_dst[ip_dst, f] = q_src[ip_src, f]
                     end
                 end
@@ -391,8 +400,8 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                     # Zero out q_dst for this element
                     for k=1:nz, j=1:ny, i=1:nx
                         for f in 1:nf
-                            ip_dst = mesh_dst.connijk[k_dst,i,j,k]
-                            ip_src = mesh_src.connijk[k_src,i,j,k]
+                            ip_dst = conn_dst[k_dst,i,j,k]
+                            ip_src = conn_src[k_src,i,j,k]
                             q_dst[ip_dst, f] = 0.0
                         end
                     end
@@ -401,7 +410,7 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                     for iz in 0:nz-1, iy in 0:ny-1, ix in 0:nx-1
                         for jx in 0:nx-1
                             for f in 1:nf
-                                ip_src = mesh_src.connijk[k_src,ix+1,iy+1,iz+1]
+                                ip_src = conn_src[k_src,ix+1,iy+1,iz+1]
                                 # @info k_src
                                 qx[(iz * ny + iy) * nx + jx + 1, f] += interp_x[jx + 1, ix + 1, cx] * q_src[ip_src, f]
                             end
@@ -412,7 +421,7 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                     for iz in 0:nz-1, iy in 0:ny-1, jy in 0:ny-1
                         for ix in 0:nx-1
                             for f in 1:nf
-                                # ip_dst = mesh_dst.connijk[k_dst,ix+1,jy+1,iz+1]
+                                # ip_dst = conn_dst[k_dst,ix+1,jy+1,iz+1]
                                 qxy[(iz * ny + jy) * nx + ix + 1, f] += interp_y[jy + 1, iy + 1, cy] * qx[(iz * ny + iy) * nx + ix + 1, f]
                             end
                         end
@@ -422,7 +431,7 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                     for iz in 0:nz-1, jz in 0:nz-1
                         for iy in 0:ny-1, ix in 0:nx-1
                             for f in 1:nf
-                                ip_dst = mesh_dst.connijk[k_dst,ix+1,iy+1,jz+1]
+                                ip_dst = conn_dst[k_dst,ix+1,iy+1,jz+1]
                                 q_dst[ip_dst, f] += interp_z[jz + 1, iz + 1, cz] * qxy[(iz * ny + iy) * nx + ix + 1, f]
                             end
                         end
@@ -436,7 +445,7 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                 # Zero out q_dst for this element
                 for k=1:nz, j=1:ny, i=1:nx
                     for f in 1:nf
-                        ip_dst = mesh_dst.connijk[k_dst,i,j,k]
+                        ip_dst = conn_dst[k_dst,i,j,k]
                         q_dst[ip_dst, f] = 0.0
                     end
                 end
@@ -454,7 +463,7 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                     for iz in 0:nz-1, iy in 0:ny-1, ix in 0:nx-1
                         for jx in 0:nx-1
                             for f in 1:nf
-                                ip_src = mesh_src.connijk[k_src_i,ix+1,iy+1,iz+1]
+                                ip_src = conn_src[k_src_i,ix+1,iy+1,iz+1]
                                 qx[(iz * ny + iy) * nx + jx + 1, f] += project_x[jx + 1, ix + 1, cx] * q_src[ip_src, f]
                             end
                         end
@@ -464,7 +473,7 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                     for iz in 0:nz-1, iy in 0:ny-1, jy in 0:ny-1
                         for ix in 0:nx-1
                             for f in 1:nf
-                                # ip_dst = mesh_dst.connijk[k_dst,ix+1,jy+1]
+                                # ip_dst = conn_dst[k_dst,ix+1,jy+1]
                                 qxy[(iz * ny + jy) * nx + ix + 1, f] += project_y[jy + 1, iy + 1, cy] * qx[(iz * ny + iy) * nx + ix + 1, f]
                             end
                         end
@@ -474,7 +483,7 @@ function p8est_transfer_q!(q_dst, q_src, lvl_src, lvl_dst, mesh_dst, mesh_src, n
                     for iz in 0:nz-1, jz in 0:nz-1
                         for iy in 0:ny-1, ix in 0:nx-1
                             for f in 1:nf
-                                ip_dst = mesh_dst.connijk[k_dst,ix+1,iy+1,jz+1]
+                                ip_dst = conn_dst[k_dst,ix+1,iy+1,jz+1]
                                 q_dst[ip_dst, f] += project_z[jz + 1, iz + 1, cz] * qxy[(iz * ny + iy) * nx + ix + 1, f]
                             end
                         end
@@ -2121,11 +2130,353 @@ end
 
 
 
+#
+# Gather plan for the 3D hanging-facet gather, so that every element owning a hanging child node
+# contributes there exactly once:
+#
+# skip / skip_pg: a child cell at a convex edge of the refined region owns two (or three, at a
+#   corner) hanging facets sharing that edge; facet-by-facet gathering would add the cell's
+#   contribution at the shared child nodes once per facet. skip[i,idx] / skip_pg[i,idx] mark every
+#   (child cell, child node) already gathered by an earlier facet (local facets first, then
+#   parent-ghost facets).
+#
+# unc / app: at a concave edge a fine cell touches the coarse cell only along the edge, so none of
+#   its hanging facets reaches the child nodes on that edge, and that cell may sit on another rank
+#   than every facet that does. Such "uncovered" contributions (unc: [cell, i, j, k, s]) are summed
+#   per rank into a buffer over the local hanging child nodes s that receive one. The weights to the
+#   parent nodes depend only on the node's position on the parent face, so the gather is linear in
+#   these sums and each rank can send its own:
+#   - if the rank has a facet reaching s, it adds its sum with that facet's weights, like a facet
+#     contribution (app: [s, kind (1 local facet / 2 parent-ghost facet), facet idx, node idx on
+#     facet, half_1, half_2]);
+#   - otherwise ("orphan" node: only edge-only cells on this rank) it adds w * sum as extra rows
+#     (orph_s, orph_w) to the parent-ghost send, addressed to the parent nodes' owners; the parent
+#     gips, owners and weights come at setup from a rank covering s (via the owner of s).
+#   So no exchange beyond the parent-ghost send. When no rank has orphan rows (lx false) the
+#   parent-ghost send is the original one (cache_ghost_p); otherwise every rank uses cache_x over
+#   [parent-ghost rows; orphan rows] with gip_local_x.
+#   Assumes a hanging child node has one local ip per rank (no periodic duplicate of it).
+#
+# Built (collectively) by DSS_nc_gather_mass!, which has the connectivity, at every (re)mesh; the rhs
+# gather reuses it. Cached on the identity of the mesh lists.
+#
+struct NCFGatherPlan
+    skip::BitMatrix
+    skip_pg::BitMatrix
+    unc::Matrix{Int}
+    app::Matrix{Int}
+    nsub::Int
+    orph_s::Vector{Int}
+    orph_w::Vector{Float64}
+    lx::Bool
+    npg::Int                              # parent-ghost rows (length of the parent-ghost owner list)
+    targets_x::Vector{Int}
+    gip_local_x::Vector{Int}
+    gip_x::Vector{Int}                    # the gids targets_x is addressed to (sender side; SchurNCMats)
+    cache_x::Any                          # SendReceiveCache over targets_x, or nothing
+                                          # (Any: mpi_communications.jl is included after this file)
+    buf::Dict{Int, Matrix{Float64}}
+    xbuf::Dict{Int, Matrix{Float64}}
+    # orphan scatter (ncf_orphan_scatter!): the parents' owners send the parents' final values back
+    # (osend_ip: their local points, ocache: to the orphan ranks); the orphan rank sets
+    # u(orecv_ip) = sum of orecv_w * value over the rows, after zeroing oip_u
+    ocache::Any
+    osend_ip::Vector{Int}
+    orecv_ip::Vector{Int}
+    orecv_w::Vector{Float64}
+    oip_u::Vector{Int}
+    obuf::Dict{Int, Matrix{Float64}}
+    orph_ip::Vector{Int}                  # local point of each orphan row (orph_s order; diagnostics)
+end
+
+# concretely typed so that a cache hit in the per-stage gather does not allocate
+struct NCFGatherPlanCache
+    ncf::Any
+    ncf_pg::Any
+    IPc_list::Any
+    IPc_list_pg::Any
+    plan::NCFGatherPlan
+end
+
+const _NCF_GATHER_PLAN = Ref{Union{Nothing, NCFGatherPlanCache}}(nothing)
+
+# Wall-time accumulators for the 3D hanging-facet rhs gather/scatter [s] and call counts,
+# reported and reset per AMR window by time_loop! (report_ncf_timers):
+#   1 gather total   2 gather: uncovered contributions (local, no exchange)   3 gather: parent-ghost send
+#   4 scatter total  5 gather calls   6 scatter calls
+const NCF_TIMERS = zeros(6)
+
+function ncf_gather_plan(non_conforming_facets, non_conforming_facets_parents_ghost,
+                         IPc_list, IPp_list, IPc_list_pg, ip2gip, gip_gather_ghost, ngl,
+                         conn=nothing, gip2owner=nothing, gip_gather_owner=nothing, interp=nothing;
+                         gip2ip=nothing)
+    c = _NCF_GATHER_PLAN[]
+    if c !== nothing && c.ncf === non_conforming_facets && c.ncf_pg === non_conforming_facets_parents_ghost &&
+       c.IPc_list === IPc_list && c.IPc_list_pg === IPc_list_pg
+        return c.plan
+    end
+    conn === nothing && error("ncf_gather_plan: no plan for this mesh; DSS_nc_gather_mass! must run after every (re)mesh before the rhs gather")
+    comm = MPI.COMM_WORLD
+
+    ngl2    = ngl * ngl
+    skip    = falses(ngl2, length(non_conforming_facets))
+    skip_pg = falses(ngl2, length(non_conforming_facets_parents_ghost))
+    seen    = Set{Tuple{Int,Int}}()
+    owner   = Dict{Int, NTuple{5,Int}}()   # covered child node ip => (kind, facet idx, node idx on facet, half_1, half_2)
+    for (idx, ncf) in enumerate(non_conforming_facets)
+        for i = 1:ngl2
+            ipc = Int(IPc_list[i,idx])
+            ipc == IPp_list[i,idx] && continue
+            key = (Int(ncf[1]), ipc)
+            key in seen ? (skip[i,idx] = true) : push!(seen, key)
+            haskey(owner, ipc) || (owner[ipc] = (1, idx, i, Int(ncf[4]), Int(ncf[5])))
+        end
+    end
+    for (idx, ncf) in enumerate(non_conforming_facets_parents_ghost)
+        for i = 1:ngl2
+            ipc = Int(IPc_list_pg[i,idx])
+            ip2gip[ipc] == gip_gather_ghost[(idx-1) * ngl2 + i] && continue
+            key = (Int(ncf[1]), ipc)
+            key in seen ? (skip_pg[i,idx] = true) : push!(seen, key)
+            haskey(owner, ipc) || (owner[ipc] = (2, idx, i, Int(ncf[3]), Int(ncf[4])))
+        end
+    end
+
+    # hanging child nodes: covered by a facet on some rank (known on every rank holding a copy)
+    npoin   = length(ip2gip)
+    gowner  = Vector{Int}(gip2owner[1:npoin])
+    ncov    = zeros(Float64, npoin, 1)
+    for ip in keys(owner)
+        ncov[ip,1] = 1.0
+    end
+    asm_all = setup_assembler(NSD_3D(), ncov, Vector{Int}(ip2gip[1:npoin]), gowner)
+    assemble_mpi!(ncov, asm_all)
+
+    # local uncovered contributions and their buffer rows
+    s_of = Dict{Int,Int}()
+    unc  = Int[]
+    for e = 1:size(conn, 1), k = 1:ngl, j = 1:ngl, i = 1:ngl
+        ip = Int(conn[e,i,j,k])
+        (ncov[ip,1] > 0.5 && !((e, ip) in seen)) || continue
+        s = get!(s_of, ip, length(s_of) + 1)
+        append!(unc, (e, i, j, k, s))
+    end
+    app     = Int[]
+    orphans = Int[]
+    for (ip, s) in s_of
+        if haskey(owner, ip)
+            append!(app, (s, owner[ip]...))
+        else
+            push!(orphans, ip)
+        end
+    end
+    sort!(orphans)
+
+    # parent gips, owners and weights of a covered node, from one of its facets
+    function parent_targets(ip)
+        kind, f, fi, h1, h2 = owner[ip]
+        i1 = (fi - 1) % ngl + 1
+        i2 = (fi - 1) ÷ ngl + 1
+        pg = Int[]; po = Int[]; w = Float64[]
+        for j2 = 1:ngl, j1 = 1:ngl
+            jj = j1 + (j2 - 1) * ngl
+            if kind == 1
+                pip = Int(IPp_list[jj,f])
+                push!(pg, Int(ip2gip[pip])); push!(po, gowner[pip])
+            else
+                push!(pg, Int(gip_gather_ghost[(f-1) * ngl2 + jj])); push!(po, Int(gip_gather_owner[(f-1) * ngl2 + jj]))
+            end
+            push!(w, interp[i1,j1,h1] * interp[i2,j2,h2])
+        end
+        return pg, po, w
+    end
+
+    # orphan rows: covering ranks of a node some rank lacks a facet for send its targets to the
+    # node's owner, orphan ranks ask the owner (setup only)
+    norph = zeros(Float64, npoin, 1)
+    for ip in orphans
+        norph[ip,1] = 1.0
+    end
+    assemble_mpi!(norph, asm_all)
+    rg = Int[]; rpg = Int[]; rpo = Int[]; rw = Float64[]; rt = Int[]
+    for ip in sort!(collect(keys(owner)))
+        norph[ip,1] > 0.5 || continue
+        pg, po, w = parent_targets(ip)
+        append!(rg, fill(Int(ip2gip[ip]), ngl2)); append!(rpg, pg); append!(rpo, po); append!(rw, w)
+        append!(rt, fill(gowner[ip], ngl2))
+    end
+    Rg  = send_and_receive(rg,  rt, comm)[1]
+    Rpg = send_and_receive(rpg, rt, comm)[1]
+    Rpo = send_and_receive(rpo, rt, comm)[1]
+    Rw  = send_and_receive(rw,  rt, comm)[1]
+    rec = Dict{Int,Int}()
+    for k = 1:ngl2:length(Rg)
+        haskey(rec, Rg[k]) || (rec[Rg[k]] = k)
+    end
+    # a periodic boundary can give one gip several local ips: one request per gip, rows for each ip
+    s_of_g = Dict{Int,Vector{Int}}()
+    o_of_g = Dict{Int,Int}()
+    for ip in orphans
+        g = Int(ip2gip[ip])
+        push!(get!(s_of_g, g, Int[]), s_of[ip])
+        o_of_g[g] = gowner[ip]
+    end
+    qg = sort!(collect(keys(s_of_g)))
+    Qg, Qsrc = send_and_receive(qg, Int[o_of_g[g] for g in qg], comm)
+    ag = Int[]; apg = Int[]; apo = Int[]; aw = Float64[]; at = Int[]
+    for (g, src) in zip(Qg, Qsrc)
+        k = get(rec, g, 0)
+        k == 0 && error("ncf_gather_plan: no covering facet found for hanging node gip $g")
+        append!(ag, Rg[k:k+ngl2-1]); append!(apg, Rpg[k:k+ngl2-1]); append!(apo, Rpo[k:k+ngl2-1]); append!(aw, Rw[k:k+ngl2-1])
+        append!(at, fill(src, ngl2))
+    end
+    Ag  = send_and_receive(ag,  at, comm)[1]
+    Apg = send_and_receive(apg, at, comm)[1]
+    Apo = send_and_receive(apo, at, comm)[1]
+    Aw  = send_and_receive(aw,  at, comm)[1]
+    orph_s = Int[]; orph_w = Float64[]; x_gip = Int[]; x_owner = Int[]
+    done = Set{Int}()
+    for k = 1:ngl2:length(Ag)
+        g = Ag[k]
+        g in done && continue
+        push!(done, g)
+        for s in s_of_g[g], q = k:k+ngl2-1
+            Aw[q] == 0.0 && continue
+            push!(orph_s, s); push!(orph_w, Aw[q]); push!(x_gip, Apg[q]); push!(x_owner, Apo[q])
+        end
+    end
+    length(done) == length(qg) || error("ncf_gather_plan: $(length(qg) - length(done)) orphan nodes without parent targets")
+
+    npg = length(gip_gather_owner)
+    lx  = MPI.Allreduce(isempty(orph_s) ? 0 : 1, MPI.MAX, comm) == 1
+    if lx
+        targets_x   = vcat(Vector{Int}(gip_gather_owner), x_owner)
+        gip_x       = vcat(Vector{Int}(gip_gather_ghost[1:npg]), x_gip)
+        gip_local_x = send_and_receive(gip_x, targets_x, comm)[1]
+        cache_x     = SendReceiveCache(comm, zeros(Float64, length(targets_x)), targets_x)
+    else
+        targets_x, gip_local_x, gip_x, cache_x = Int[], Int[], Int[], nothing
+    end
+
+    # Orphan scatter. The scatter sets a hanging node from its parents only on ranks with a facet
+    # reaching it, so on an orphan rank the node kept its DSS value: its copies disagreed across
+    # ranks. The orphan rows are the transpose: the orphan rank asks the parents' owners for the
+    # parents' final values (same gids, owners and weights as the gather) and interpolates.
+    sub_ip = zeros(Int, length(s_of))
+    for (ip, s) in s_of
+        sub_ip[s] = ip
+    end
+    orph_ip  = Int[sub_ip[s] for s in orph_s]
+    ocache   = nothing; osend_ip = Int[]; orecv_ip = Int[]; orecv_w = Float64[]; oip_u = Int[]
+    if lx
+        g2ip = gip2ip === nothing ? Dict{Int,Int}(Int(ip2gip[ip]) => ip for ip = 1:npoin) : gip2ip
+        operm = sortperm(x_owner; alg = MergeSort)        # the order the values come back in
+        Rg, Rsrc = send_and_receive(x_gip, x_owner, comm)
+        osend_ip = Int[Int(g2ip[g]) for g in Rg]
+        all(>(0), osend_ip) || error("ncf_gather_plan: orphan scatter asks for a parent this rank does not hold")
+        echo = send_and_receive(Rg, Vector{Int}(Rsrc), comm)[1]
+        echo == x_gip[operm] || error("ncf_gather_plan: orphan scatter values would come back out of order")
+        ocache   = SendReceiveCache(comm, zeros(Float64, length(Rsrc)), Vector{Int}(Rsrc))
+        orecv_ip = orph_ip[operm]
+        orecv_w  = orph_w[operm]
+        oip_u    = sort!(unique(orph_ip))
+    end
+    if get(ENV, "JEXPRESSO_NCF_PLAN_VERBOSE", "0") == "1"
+        cnt = MPI.Allreduce([length(unc) ÷ 5, length(app) ÷ 6, length(orphans), length(orph_s),
+                             isempty(orphans) ? 0 : 1], MPI.SUM, comm)
+        MPI.Comm_rank(comm) == 0 &&
+            println(" # [ncf plan] edge-only (cell, node) contributions ", cnt[1], ": ", cnt[2],
+                    " hanging nodes through a facet of the same rank, ", cnt[3], " orphan nodes (",
+                    cnt[4], " rows) on ", cnt[5], " ranks")
+    end
+
+    plan = NCFGatherPlan(skip, skip_pg, reshape(unc, 5, :), reshape(app, 6, :), length(s_of),
+                         orph_s, orph_w, lx, npg, targets_x, gip_local_x, gip_x, cache_x,
+                         Dict{Int, Matrix{Float64}}(), Dict{Int, Matrix{Float64}}(),
+                         ocache, osend_ip, orecv_ip, orecv_w, oip_u, Dict{Int, Matrix{Float64}}(), orph_ip)
+    _NCF_GATHER_PLAN[] = NCFGatherPlanCache(non_conforming_facets, non_conforming_facets_parents_ghost, IPc_list, IPc_list_pg, plan)
+    return plan
+end
+
+# Buffer over the local hanging child nodes with uncovered contributions, m columns.
+function ncf_sub_buffer!(plan::NCFGatherPlan, m::Int)
+    b = get(plan.buf, m, nothing)
+    if b === nothing
+        b = zeros(Float64, plan.nsub, m)
+        plan.buf[m] = b
+    end
+    return b
+end
+
+# Parent-ghost rows followed by the orphan rows (lx), m columns.
+function ncf_x_buffer!(plan::NCFGatherPlan, M_gather_ghost, B, m::Int)
+    X = get(plan.xbuf, m, nothing)
+    if X === nothing
+        X = zeros(Float64, plan.npg + length(plan.orph_s), m)
+        plan.xbuf[m] = X
+    end
+    npg = plan.npg
+    @inbounds for ieq = 1:m
+        for r = 1:npg
+            X[r,ieq] = M_gather_ghost[r,ieq]
+        end
+        for x in eachindex(plan.orph_s)
+            X[npg + x,ieq] = plan.orph_w[x] * B[plan.orph_s[x],ieq]
+        end
+    end
+    return X
+end
+
+# Orphan scatter (see ncf_gather_plan), on all columns of M after the facet scatter: collective
+# whenever plan.lx. M may be a vector (one column).
+function ncf_orphan_scatter!(M::AbstractVecOrMat, plan::NCFGatherPlan)
+    plan.lx || return nothing
+    m = size(M, 2)
+    X = get(plan.obuf, m, nothing)
+    if X === nothing
+        X = zeros(Float64, length(plan.osend_ip), m)
+        plan.obuf[m] = X
+    end
+    @inbounds for j = 1:m, k in eachindex(plan.osend_ip)
+        X[k, j] = M[plan.osend_ip[k], j]
+    end
+    C = send_and_receive_cols!(plan.ocache, X)
+    @inbounds for j = 1:m
+        for ip in plan.oip_u
+            M[ip, j] = zero(eltype(M))
+        end
+        for k in eachindex(plan.orecv_ip)
+            M[plan.orecv_ip[k], j] += plan.orecv_w[k] * C[k, j]
+        end
+    end
+    return nothing
+end
+
+# the plan of this mesh, if DSS_nc_gather_mass! has built one (for the scatters)
+function ncf_plan_of(non_conforming_facets)
+    c = _NCF_GATHER_PLAN[]
+    return (c !== nothing && c.ncf === non_conforming_facets) ? c.plan : nothing
+end
+
+# parent-ghost send of all columns and accumulation at the receiving parent nodes (function barrier)
+function ncf_send_add!(M, cache, X, gl, gip2ip, neqs)
+    C = send_and_receive_cols!(cache, X)
+    @inbounds for ieq in 1:neqs, k in 1:min(length(gl), size(C, 1))
+        M[gip2ip[gl[k]], ieq] += C[k, ieq]
+    end
+    return nothing
+end
+
 function DSS_nc_gather_mass!(M, mesh, SD::NSD_3D, QT::Inexact, Mel::AbstractArray, conn::AbstractArray, conn_facets::AbstractArray,
                              non_conforming_facets, non_conforming_facets_parents_ghost, ip2gip, gip2ip, gip_gather_ghost, gip_gather_owner, N, interp)
 
     ngl          = N+1
     ngl2         = ngl * ngl
+    plan          = ncf_gather_plan(non_conforming_facets, non_conforming_facets_parents_ghost,
+                                    mesh.IPc_list, mesh.IPp_list, mesh.IPc_list_pg, ip2gip, gip_gather_ghost, ngl,
+                                    conn, mesh.gip2owner, gip_gather_owner, interp; gip2ip = gip2ip)
+    skip, skip_pg = plan.skip, plan.skip_pg
+    _amrt!("      nc mass: gather plan")
     Mg           = KernelAbstractions.zeros(CPU(),  TFloat, ngl2)
     Lt_1         = KernelAbstractions.zeros(CPU(),  TFloat, ngl, ngl)
     Lt_2         = KernelAbstractions.zeros(CPU(),  TFloat, ngl, ngl)
@@ -2133,7 +2484,7 @@ function DSS_nc_gather_mass!(M, mesh, SD::NSD_3D, QT::Inexact, Mel::AbstractArra
     Imn          = KernelAbstractions.zeros(CPU(),  TInt,   ngl2)
 
     # half 1 top, half 2 bottom
-    for ncf in non_conforming_facets
+    for (idx, ncf) in enumerate(non_conforming_facets)
         cell_ip_child, cell_ip_parent, local_parent_facet_id, half_1, half_2 = ncf
         if (local_parent_facet_id == 1) # front
             l = 1:ngl
@@ -2203,7 +2554,7 @@ function DSS_nc_gather_mass!(M, mesh, SD::NSD_3D, QT::Inexact, Mel::AbstractArra
                 i = i1 + (i2 - 1) * ngl
                 ipc = IPc[i]
                 ipp = IPp[i]
-                if ipc == ipp
+                if ipc == ipp || skip[i,idx]
                     continue
                 end
                 for j2 = 1:ngl
@@ -2217,6 +2568,7 @@ function DSS_nc_gather_mass!(M, mesh, SD::NSD_3D, QT::Inexact, Mel::AbstractArra
         end
     end
 
+    _amrt!("      nc mass: local facets")
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
     num_p_ghost = size(non_conforming_facets_parents_ghost, 1)
@@ -2289,7 +2641,7 @@ function DSS_nc_gather_mass!(M, mesh, SD::NSD_3D, QT::Inexact, Mel::AbstractArra
                 i = i1 + (i2 - 1) * ngl
                 ipc = ip2gip[IPc[i]]
                 ipp = gip_gather_ghost[(idx-1) * ngl2 + i]
-                if ipc == ipp
+                if ipc == ipp || skip_pg[i,idx]
                     continue
                 end
                 for j2 = 1:ngl
@@ -2302,10 +2654,46 @@ function DSS_nc_gather_mass!(M, mesh, SD::NSD_3D, QT::Inexact, Mel::AbstractArra
             end
         end
     end
+    # contributions not gathered by a facet of their own cell (see ncf_gather_plan)
+    B = ncf_sub_buffer!(plan, 1)
+    fill!(B, 0.0)
+    unc = plan.unc
+    for x in axes(unc, 2)
+        e, i, j, k, s = unc[1,x], unc[2,x], unc[3,x], unc[4,x], unc[5,x]
+        I = i + (j - 1)*ngl + (k - 1)*ngl2
+        for J = 1:ngl*ngl2
+            B[s,1] += Mel[I,J,e]
+        end
+    end
+    app = plan.app
+    for x in axes(app, 2)
+        s, kind, f, fi, h1, h2 = app[1,x], app[2,x], app[3,x], app[4,x], app[5,x], app[6,x]
+        v  = B[s,1]
+        i1 = (fi - 1) % ngl + 1
+        i2 = (fi - 1) ÷ ngl + 1
+        for j2 = 1:ngl
+            for j1 = 1:ngl
+                jj = j1 + (j2 - 1) * ngl
+                w  = interp[i1,j1,h1] * interp[i2,j2,h2]
+                if kind == 1
+                    M[mesh.IPp_list[jj,f]] += w * v
+                else
+                    M_gather_ghost[(f-1) * ngl2 + jj] += w * v
+                end
+            end
+        end
+    end
     # # @info "gip_gather_owner", rank, gip_gather_owner
-    M_local = send_and_receive(M_gather_ghost, gip_gather_owner, comm)[1]
-    gip_local = send_and_receive(gip_gather_ghost, gip_gather_owner, comm)[1]
-    # @info "M_local", rank, [(mesh.coords[1,gip2ip[gip]], mesh.coords[2,gip2ip[gip]], gip) for gip in gip_local]
+    _amrt!("      nc mass: ghost facets, unclaimed")
+    if plan.lx
+        X = ncf_x_buffer!(plan, reshape(M_gather_ghost, :, 1), B, 1)
+        M_local   = send_and_receive(vec(X), plan.targets_x, comm)[1]
+        gip_local = plan.gip_local_x
+    else
+        M_local = send_and_receive(M_gather_ghost, gip_gather_owner, comm)[1]
+        gip_local = send_and_receive(gip_gather_ghost, gip_gather_owner, comm)[1]
+    end
+    # @info "M_local", rank, [(mesh.x[gip2ip[gip]], mesh.y[gip2ip[gip]], gip) for gip in gip_local]
 
     # println("[DBG mass R$(rank)] pgip_ghost=$(collect(gip_gather_ghost))")
     # println("[DBG mass R$(rank)] pgip_owner=$(collect(gip_gather_owner))")
@@ -2496,9 +2884,12 @@ function DSS_nc_gather_rhs!(M, SD::NSD_3D, QT::Inexact, Mel::AbstractArray,
                             IPc_list, IPp_list, IPc_list_pg,
                             ip2gip, gip2ip, gip_gather_ghost, gip_local, N, neqs, interp)
     
+    t_start      = time_ns()
     ngl          = N+1
     ngl2         = ngl * ngl
-    
+    plan          = ncf_gather_plan(non_conforming_facets, non_conforming_facets_parents_ghost,
+                                    IPc_list, IPp_list, IPc_list_pg, ip2gip, gip_gather_ghost, ngl)
+    skip, skip_pg = plan.skip, plan.skip_pg
 
     # half 1 top, half 2 bottom
     for (idx, ncf) in enumerate(non_conforming_facets)
@@ -2547,7 +2938,7 @@ function DSS_nc_gather_rhs!(M, SD::NSD_3D, QT::Inexact, Mel::AbstractArray,
                     i   = i1 + (i2 - 1) * ngl
                     ipc = IPc[i]
                     ipp = IPp[i]
-                    if ipc == ipp
+                    if ipc == ipp || skip[i,idx]
                         continue
                     # M_gatter_tmp[i] -= Mg[i]
                     end
@@ -2612,7 +3003,7 @@ function DSS_nc_gather_rhs!(M, SD::NSD_3D, QT::Inexact, Mel::AbstractArray,
                     i   = i1 + (i2 - 1) * ngl
                     ipc = ip2gip[IPc[i]]
                     ipp = gip_gather_ghost[(idx-1) * ngl2 + i]
-                    if ipc == ipp
+                    if ipc == ipp || skip_pg[i,idx]
                         continue
                     # M_gatter_tmp[i] -= Mg[i]
                     end
@@ -2635,12 +3026,50 @@ function DSS_nc_gather_rhs!(M, SD::NSD_3D, QT::Inexact, Mel::AbstractArray,
     end
 
 
-    for ieq in 1:neqs
-        send_and_receive!(cache_ghost_p, @view(M_gather_ghost[:,ieq]))
-        for (gip, m_value) in zip(gip_local, cache_ghost_p.combined_recv_data)
-            M[gip2ip[gip], ieq] += m_value
+    # contributions not gathered by a facet of their own cell (see ncf_gather_plan)
+    t_x = time_ns()
+    B = ncf_sub_buffer!(plan, neqs)
+    fill!(B, 0.0)
+    unc = plan.unc
+    for x in axes(unc, 2)
+        e, i, j, k, s = unc[1,x], unc[2,x], unc[3,x], unc[4,x], unc[5,x]
+        for ieq = 1:neqs
+            B[s,ieq] += Mel[e,i,j,k,ieq]
         end
     end
+    app = plan.app
+    for x in axes(app, 2)
+        s, kind, f, fi, h1, h2 = app[1,x], app[2,x], app[3,x], app[4,x], app[5,x], app[6,x]
+        i1 = (fi - 1) % ngl + 1
+        i2 = (fi - 1) ÷ ngl + 1
+        for ieq = 1:neqs
+            v = B[s,ieq]
+            for j2 = 1:ngl
+                for j1 = 1:ngl
+                    jj = j1 + (j2 - 1) * ngl
+                    w  = interp[i1,j1,h1] * interp[i2,j2,h2]
+                    if kind == 1
+                        M[IPp_list[jj,f],ieq] += w * v
+                    else
+                        M_gather_ghost[(f-1) * ngl2 + jj,ieq] += w * v
+                    end
+                end
+            end
+        end
+    end
+
+    t_g = time_ns()
+    NCF_TIMERS[2] += (t_g - t_x) * 1e-9
+    # all equations in one exchange; with orphan rows (plan.lx) these ride along
+    if plan.lx
+        ncf_send_add!(M, plan.cache_x, ncf_x_buffer!(plan, M_gather_ghost, B, neqs), plan.gip_local_x, gip2ip, neqs)
+    else
+        ncf_send_add!(M, cache_ghost_p, @view(M_gather_ghost[:, 1:neqs]), gip_local, gip2ip, neqs)
+    end
+    t_end = time_ns()
+    NCF_TIMERS[3] += (t_end - t_g) * 1e-9
+    NCF_TIMERS[1] += (t_end - t_start) * 1e-9
+    NCF_TIMERS[5] += 1
 end
 
 function DSS_nc_scatter_rhs!(M, SD::NSD_3D, QT::Inexact, Mel::AbstractArray, conn::AbstractArray, conn_facets::AbstractArray,
@@ -2755,6 +3184,75 @@ function DSS_nc_scatter_rhs!(M, SD::NSD_3D, QT::Inexact, Mel::AbstractArray, con
     for (gip, m_value) in zip(gip_local, M_scatter_local)
         M[gip2ip[gip]] = m_value
     end
+    plan = ncf_plan_of(non_conforming_facets)       # hanging nodes no local facet reaches
+    plan === nothing || ncf_orphan_scatter!(M, plan)
+end
+
+const _SCATTER_GHOST_COLS = Ref(Matrix{Float64}(undef, 0, 0))
+
+"""
+    DSS_nc_scatter_rhs_cols!(M, SD::NSD_3D, QT, ...)
+
+DSS_nc_scatter_rhs! (3D) for all columns of `M` at once, with one ghost exchange instead of one
+per column; the per-column arithmetic and facet order are unchanged.
+"""
+function DSS_nc_scatter_rhs_cols!(M, SD::NSD_3D, QT::Inexact,
+                                  non_conforming_facets,
+                                  non_conforming_facets_children_ghost, cache_ghost_c,
+                                  M_scatter_tmp,
+                                  IPc_list, IPp_list, IPp_list_cg,
+                                  gip2ip, gip_local, N, interp)
+    t_start = time_ns()
+    ngl  = N+1
+    ngl2 = ngl * ngl
+    nc   = size(M, 2)
+    @inbounds for (idx, ncf) in enumerate(non_conforming_facets)
+        half_1, half_2 = ncf[4], ncf[5]
+        for ieq in 1:nc
+            fill!(M_scatter_tmp, zero(TFloat))
+            for j2 = 1:ngl, j1 = 1:ngl
+                j = j1 + (j2 - 1) * ngl
+                v = M[IPp_list[j,idx], ieq]
+                for i2 = 1:ngl, i1 = 1:ngl
+                    M_scatter_tmp[i1 + (i2 - 1) * ngl] += interp[i1,j1,half_1] * interp[i2,j2,half_2] * v
+                end
+            end
+            for i = 1:ngl2
+                M[IPc_list[i,idx], ieq] = M_scatter_tmp[i]
+            end
+        end
+    end
+    nghost = length(non_conforming_facets_children_ghost) * ngl2
+    G = _SCATTER_GHOST_COLS[]
+    if size(G) != (nghost, nc)
+        G = Matrix{Float64}(undef, nghost, nc)
+        _SCATTER_GHOST_COLS[] = G
+    end
+    @inbounds for (idx, ncf) in enumerate(non_conforming_facets_children_ghost)
+        half_1, half_2 = ncf[3], ncf[4]
+        for ieq in 1:nc
+            fill!(M_scatter_tmp, zero(TFloat))
+            for j2 = 1:ngl, j1 = 1:ngl
+                j = j1 + (j2 - 1) * ngl
+                v = M[IPp_list_cg[j,idx], ieq]
+                for i2 = 1:ngl, i1 = 1:ngl
+                    M_scatter_tmp[i1 + (i2 - 1) * ngl] += interp[i1,j1,half_1] * interp[i2,j2,half_2] * v
+                end
+            end
+            for i = 1:ngl2
+                G[(idx - 1) * ngl2 + i, ieq] = M_scatter_tmp[i]
+            end
+        end
+    end
+    C = send_and_receive_cols!(cache_ghost_c, G)
+    @inbounds for ieq in 1:nc, k in 1:min(length(gip_local), size(C, 1))
+        M[gip2ip[gip_local[k]], ieq] = C[k, ieq]
+    end
+    plan = ncf_plan_of(non_conforming_facets)       # hanging nodes no local facet reaches
+    plan === nothing || ncf_orphan_scatter!(M, plan)
+    NCF_TIMERS[4] += (time_ns() - t_start) * 1e-9
+    NCF_TIMERS[6] += 1
+    return nothing
 end
 
 function DSS_nc_scatter_rhs!(M, SD::NSD_3D, QT::Inexact,
@@ -2763,6 +3261,7 @@ function DSS_nc_scatter_rhs!(M, SD::NSD_3D, QT::Inexact,
                              Ms, M_scatter_tmp, M_scatter_ghost,
                              IPc_list, IPp_list, IPp_list_cg,
                              gip2ip, gip_local, N, interp)
+    t_start       = time_ns()
     ngl           = N+1
     ngl2          = ngl * ngl
     
@@ -2867,6 +3366,10 @@ function DSS_nc_scatter_rhs!(M, SD::NSD_3D, QT::Inexact,
     for (gip, m_value) in zip(gip_local, cache_ghost_c.combined_recv_data)
         M[gip2ip[gip]] = m_value
     end
+    plan = ncf_plan_of(non_conforming_facets)       # hanging nodes no local facet reaches
+    plan === nothing || ncf_orphan_scatter!(M, plan)
+    NCF_TIMERS[4] += (time_ns() - t_start) * 1e-9
+    NCF_TIMERS[6] += 1
 end
 
 """
@@ -2991,14 +3494,17 @@ function conformity4ncf_q!(q, q_el_tmp, q_tmp, vaux, g_dss_cache,
     DSS_global_RHS!(@view(q_tmp[:,:]), g_dss_cache, neqs)
     for ieq = 1:neqs
         divide_by_mass_matrix!(@view(q_tmp[:,ieq]), vaux, Minv, neqs, npoin, AD)
-        if (ladapt == true)
-            DSS_nc_scatter_rhs!(@view(q_tmp[:,ieq]), SD, QT,
-                                mesh.non_conforming_facets,
-                                mesh.non_conforming_facets_children_ghost, cache_ghost_c,
-                                q_el, q_el_pro, q_ghost_c,
-                                mesh.IPc_list, mesh.IPp_list, mesh.IPp_list_cg,
-                                mesh.gip2ip, mesh.cgip_local, ngl-1, interp)
-        end
+    end
+    if (ladapt == true)
+        # all equations in one ghost exchange
+        DSS_nc_scatter_rhs_cols!(@view(q_tmp[:,1:neqs]), SD, QT,
+                                 mesh.non_conforming_facets,
+                                 mesh.non_conforming_facets_children_ghost, cache_ghost_c,
+                                 q_el_pro,
+                                 mesh.IPc_list, mesh.IPp_list, mesh.IPp_list_cg,
+                                 mesh.gip2ip, mesh.cgip_local, ngl-1, interp)
+    end
+    for ieq = 1:neqs
         q[:,ieq] .= @view(q_tmp[:,ieq])
     end
 end
@@ -3130,18 +3636,112 @@ function do_preadapt!(adapt_flags, inputs, mesh)
     user_get_preadapt_flags!(adapt_flags, inputs, mesh, mesh.ad_lvl, mesh.connijk, mesh.nelem, mesh.ngl, inputs[:preadapt_max_level])
 end
 
+# JEXPRESSO_AMR_TIMING (default 0): per-phase wall time of each re-adaptation (amr_strategy!, inside
+# sem_setup and params_setup), max / avg over ranks, printed by rank 0. Each rank only records time
+# stamps (no barrier between the phases); one Allreduce at the end.  Off by default because a
+# production run re-adapts thousands of times and each report is ~25 lines.
+const AMR_TIMING = Ref(get(ENV, "JEXPRESSO_AMR_TIMING", "0") == "1")
+# each mark also records the process's cumulative GC time and full-sweep count, so the report can
+# say how much of each phase was collection rather than work
+# and the cumulative compile time (Base.cumulative_compile_timing is switched on at the first
+# re-adaptation): a new mesh size changes the types of the params arrays, so the methods
+# specialised on them are compiled again -- here, and in the first steps after.
+const _AMRT = Tuple{String, Float64, Float64, Int, Float64}[]
+const _AMRT_ON = Ref(false)                      # only inside amr_strategy!
+const _AMRT_CT_ON = Ref(false)
+const _AMRT_CT_LAST = Ref(NaN)                   # compile seconds at the end of the last report
+_amrt_ct() = Float64(Base.cumulative_compile_time_ns()[1]) * 1.0e-9
+_amrt!(name::String) = (_AMRT_ON[] && push!(_AMRT, (name, time(), Base.gc_time_ns() * 1.0e-9,
+                                                    Int(Base.gc_num().full_sweep), _amrt_ct())); nothing)
+function _amrt_report!(comm)
+    _AMRT_ON[] = false
+    n = length(_AMRT)
+    nmin = MPI.Allreduce(n, MPI.MIN, comm); nmax = MPI.Allreduce(n, MPI.MAX, comm)
+    if nmin != nmax                              # a rank-dependent branch: no common phase list
+        MPI.Comm_rank(comm) == 0 && println(" # [amr time] phase counts differ across ranks ($nmin..$nmax): not reported")
+        empty!(_AMRT)
+        return nothing
+    end
+    if n >= 2
+        dts = [_AMRT[k][2] - _AMRT[k - 1][2] for k = 2:n]
+        gcs = [_AMRT[k][3] - _AMRT[k - 1][3] for k = 2:n]
+        nfs = [_AMRT[k][4] - _AMRT[k - 1][4] for k = 2:n]
+        cts = [_AMRT[k][5] - _AMRT[k - 1][5] for k = 2:n]
+        # compile time between the end of the previous re-adaptation and the start of this
+        # one: the ODE window, i.e. what the new mesh's types cost in the first steps
+        cwin = isnan(_AMRT_CT_LAST[]) ? 0.0 : _AMRT[1][5] - _AMRT_CT_LAST[]
+        ctot = _AMRT[n][5] - _AMRT[1][5]
+        tot = _AMRT[n][2] - _AMRT[1][2]
+        gtot = _AMRT[n][3] - _AMRT[1][3]
+        mx = MPI.Allreduce(dts, MPI.MAX, comm)
+        av = MPI.Allreduce(dts, MPI.SUM, comm) ./ MPI.Comm_size(comm)
+        gmx = MPI.Allreduce(gcs, MPI.MAX, comm)
+        fmx = MPI.Allreduce(nfs, MPI.MAX, comm)
+        tmx = MPI.Allreduce(tot, MPI.MAX, comm)
+        gtmx = MPI.Allreduce(gtot, MPI.MAX, comm)
+        cmx = MPI.Allreduce(cts, MPI.MAX, comm)
+        ctmx = MPI.Allreduce(ctot, MPI.MAX, comm)
+        cwmx = MPI.Allreduce(cwin, MPI.MAX, comm)
+        if MPI.Comm_rank(comm) == 0
+            println(" # [amr time] re-adaptation phases (s, max / avg over ranks; GC s, full sweeps and compile s, max over ranks):")
+            for k = 1:n - 1
+                @printf(" # [amr time]   %-58s %7.2f %7.2f   gc %5.2f  jit %5.2f %s\n", _AMRT[k + 1][1], mx[k], av[k],
+                        gmx[k], cmx[k], fmx[k] > 0 ? string("(", fmx[k], " full)") : "")
+            end
+            @printf(" # [amr time]   %-58s %7.2f   gc %5.2f  jit %5.2f\n", "total (max over ranks)", tmx, gtmx, ctmx)
+            @printf(" # [amr time]   compile in the ODE window before this re-adaptation (max over ranks) %.2f s\n", cwmx)
+        end
+    end
+    empty!(_AMRT)
+    return nothing
+end
+
+# JEXPRESSO_AMR_PROFILE=n: CPU-sample the n-th re-adaptation on rank 0 (all ranks run it as
+# usual) and write a flat, per-line profile to amr_profile_rank0_<n>.txt in the working dir.
+# Finds the loops that are still dynamically dispatched over the untyped mesh fields.
+const _AMR_PROF_COUNT = Ref(0)
 function amr_strategy!(args...)
+    n = parse(Int, get(ENV, "JEXPRESSO_AMR_PROFILE", "0"))
+    _AMR_PROF_COUNT[] += 1
+    (n > 0 && _AMR_PROF_COUNT[] == n && MPI.Comm_rank(MPI.COMM_WORLD) == 0) ||
+        return _amr_strategy_impl!(args...)
+    Prof = Base.require(Base.PkgId(Base.UUID("9abbd945-dff8-562f-b5e8-e1ebf5ef1b79"), "Profile"))
+    Base.invokelatest(Prof.init; n = 20_000_000, delay = 0.001)
+    Base.invokelatest(Prof.clear)
+    Base.invokelatest(Prof.start_timer)
+    local res
+    try
+        res = _amr_strategy_impl!(args...)
+    finally
+        Base.invokelatest(Prof.stop_timer)
+    end
+    fn = "amr_profile_rank0_$(n).txt"
+    open(fn, "w") do io
+        ctx = IOContext(io, :displaysize => (100000, 400))
+        Base.invokelatest(Prof.print, ctx; format = :flat, sortedby = :count, mincount = 20)
+    end
+    println(" # [amr profile] re-adaptation $n sampled on rank 0 -> ", abspath(fn))
+    return res
+end
+
+function _amr_strategy_impl!(args...)
     inputs = args[1]
     params = args[2]
     u = args[3]
     t = args[4]
     partitioned_model = args[5]
+    if AMR_TIMING[]
+        empty!(_AMRT); _AMRT_ON[] = true
+        _AMRT_CT_ON[] || (Base.cumulative_compile_timing(true); _AMRT_CT_ON[] = true)
+    end
+    _amrt!("(start)")
     u2uaux!(@view(params.uaux[:,:]), u, params.neqs, params.mesh.npoin)
     ref_coarse_flags = KernelAbstractions.zeros(CPU(), TInt, Int64(params.mesh.nelem))
     do_adapt!(ref_coarse_flags, inputs, params.mesh, params.uaux, params.qp,
               params.mp.Tabs, params.mp.qn, params.mp.qc, params.mp.qi, params.mp.qr,
               params.mp.qs, params.mp.qg, params.mp.Pr, params.mp.Ps, params.mp.Pg,
               params.mp.S_micro, params.mp.qsatt)
+    _amrt!("do_adapt! (refinement flags)")
     # @info ref_coarse_flags
     # re - sem, init, and params_setup
 
@@ -3157,11 +3757,15 @@ function amr_strategy!(args...)
     sem, partitioned_model_new, uaux_new = sem_setup(inputs, params.nparts, params.distribute, ref_coarse_flags, partitioned_model, params.mesh, params.interp, params.project, params.uaux)
 
     
+    _amrt!("sem_setup: tail")
     qp = initialize(sem.mesh.SD, 0, sem.mesh, inputs, OUTPUT_DIR, TFloat)
+    _amrt!("initialize (qp, reference state)")
 
     amr_freq = inputs[:amr_freq]
     Δt_amr   = amr_freq * inputs[:Δt]
-    tspan    = [t, t + Δt_amr]
+    # clamp to tend: the AMR loop re-solves window by window and used to overshoot tend
+    # by up to one window (a tend 40 test with amr_freq 50 ran to t = 100+)
+    tspan    = [t, min(t + Δt_amr, Float64(inputs[:tend]))]
     nparams, nu =  params_setup(sem,
                               qp,
                               inputs,
@@ -3174,7 +3778,18 @@ function amr_strategy!(args...)
                     nu,
                     nparams.tspan,
                     nparams);
-    
+    _amrt!("params_setup: rest + ODEProblem")
+    AMR_TIMING[] && _amrt_report!(nparams.mesh.parts.comm)
+    AMR_TIMING[] && (_AMRT_CT_LAST[] = _amrt_ct())
+    # JEXPRESSO_AMR_TYPECHECK (default 1): which entries of params changed TYPE with the new mesh.
+    # Every method specialised on typeof(params) (rhs!, the integrator, build_imex3d, ...) is
+    # compiled again when any of them does -- seconds per re-adaptation.
+    if get(ENV, "JEXPRESSO_AMR_TYPECHECK", "1") == "1" && MPI.Comm_rank(nparams.mesh.parts.comm) == 0
+        same = typeof(params) == typeof(nparams)
+        diff = Symbol[k for k in keys(nparams) if haskey(params, k) && typeof(params[k]) != typeof(nparams[k])]
+        println(" # [amr types] params type ", same ? "UNCHANGED" : "CHANGED", " across the re-adaptation",
+                isempty(diff) ? "" : string("; entries with a new type: ", join(diff, ", ")))
+    end
     return prob, partitioned_model_new
 end
 

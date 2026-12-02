@@ -16,6 +16,17 @@ function params_setup(sem,
     end
 
     backend = inputs[:backend]
+    # JEXPRESSO_DEV_STORAGE=1 (:storage_backend => CUDABackend(), user_inputs.jl):
+    # the arrays the host only READS live on the GPU, everything the host mutates
+    # stays on `backend`.  Only allocate_SamMicrophysics is switched over: it is
+    # re-uploaded on every device rhs call (rhs_device.jl `_gpu_rhs_inviscid!`),
+    # while u/uaux/RHS/rhs_el/vaux/filter/nc arrays are written by host code every
+    # step (the per-step host filter owns uaux, the DSS the nc arrays).
+    sb = get(inputs, :storage_backend, backend)
+    if sb !== backend && rank == 0
+        println(" # storage_backend = ", sb, " (JEXPRESSO_DEV_STORAGE=1): microphysics on the device")
+    end
+    _amrt!("  params_setup: entry")
     
     uODE = allocate_uODE(sem.mesh.SD,
                          sem.mesh.npoin,
@@ -61,6 +72,7 @@ function params_setup(sem,
                              T, backend, inputs[:lmoist];
                              neqs=qp.neqs)
 
+    _amrt!("  params alloc: uODE, rhs, fluxes, fijk, gpu aux")
     ncf_arrays = allocate_ncfArrays(sem.mesh.SD,
                                     sem.mesh.num_ncf_pg,
                                     sem.mesh.num_ncf_cg,
@@ -68,6 +80,7 @@ function params_setup(sem,
                                     T, backend;
                                     neqs=qp.neqs)
 
+    _amrt!("  params alloc: nc arrays")
     if inputs[:lvisc] == true && inputs[:visc_model] != AV()
         viscsgs = allocate_visc(sem.mesh.SD, sem.mesh.nelem, sem.mesh.npoin, sem.mesh.ngl, T, backend; neqs=qp.neqs)
     else
@@ -104,8 +117,15 @@ function params_setup(sem,
     q_ghost_p = ncf_arrays.q_ghost_p 
     q_ghost_c = ncf_arrays.q_ghost_c 
     # mpi cache for ncf
+    # JEXPRESSO_CANON_GHOST=1: replace periodic-image parent ids by the parent ranks' own ids.
+    # OFF by default: on P60L3 (10-22) it made the periodic nc faces unstable (a 4 K, 10-18 m/s
+    # near-surface hot spot at the y-periodic corner from t = 2700 s); the mainline code is
+    # consistent with the image ids as they are.
+    get(ENV, "JEXPRESSO_CANON_GHOST", "0") == "1" && canonical_ghost_gids!(sem.mesh, comm)
+    _amrt!("  params alloc: visc arrays")
     cache_ghost_p = SendReceiveCache(comm, @view(q_ghost_p[:, 1]), sem.mesh.pgip_owner)
     cache_ghost_c = SendReceiveCache(comm, q_ghost_c, sem.mesh.cgip_owner)
+    _amrt!("  params alloc: ghost send/receive caches")
     #------------------------------------------------------------------------------------
     # boundary flux arrays
     #------------------------------------------------------------------------------------
@@ -233,11 +253,14 @@ function params_setup(sem,
     #------------------------------------------------------------------------------------
     # Allocate micophysics arrays
     #------------------------------------------------------------------------------------
-    mp = allocate_SamMicrophysics(sem.mesh.nelem, sem.mesh.npoin, sem.mesh.ngl, T, backend, sem.mesh.SD; lmoist=inputs[:lmoist])
+    _amrt!("  params alloc: Laguerre / misc")
+    mp = allocate_SamMicrophysics(sem.mesh.nelem, sem.mesh.npoin, sem.mesh.ngl, T, sb, sem.mesh.SD; lmoist=inputs[:lmoist])
+    _amrt!("  params alloc: microphysics arrays")
     #------------------------------------------------------------------------------------
     # Allocate large scale tendencies arrays
     #------------------------------------------------------------------------------------
     LST = allocate_LargeScaleTendencies(sem.mesh.npoin, sem.mesh, inputs, T, backend; lLST=inputs[:LST])
+    _amrt!("  params alloc: large-scale tendencies (files)")
     #------------------------------------------------------------------------------------
     # Allocate wall model arrays
     #------------------------------------------------------------------------------------
@@ -250,7 +273,18 @@ function params_setup(sem,
     #------------------------------------------------------------------------------------
     PhysConst = PhysicalConst{TFloat}()
     thermo_params = create_updated_TD_Parameters(PhysConst.potential_temperature_reference_pressure)
-    sgs        = allocate_SGS(sem.mesh.npoin, TFloat, backend, PhysConst, inputs[:visc_model])
+    # nelem/neqs/SD are read only by the DSGS allocator: DynSGS carries one
+    # coefficient per ELEMENT plus neqs-long reduction buffers, and it returns
+    # a closure struct only in 3D (in 1D/2D viscous_rhs_el! has its own DSGS
+    # branch that never looks at params.sgs -- see sgsStructs.jl).
+    _amrt!("params_setup: allocations (thermodynamic parameters)")
+    sgs        = allocate_SGS(sem.mesh.npoin, TFloat, backend, PhysConst, inputs[:visc_model];
+                              C_s   = inputs[:C_s],
+                              nelem = sem.mesh.nelem,
+                              neqs  = qp.neqs,
+                              SD    = sem.mesh.SD,
+                              C1    = get(inputs, :dsgs_C1, 1.0),
+                              C2    = get(inputs, :dsgs_C2, 0.5))
     if sgs isa AbstractSGSModel
         sgs.lrichardson = get(inputs, :lrichardson, true)  # default true for SMAG/VREM
         sgs.ltheta_eqn  = !(haskey(inputs, :energy_equation) && inputs[:energy_equation] == "energy")
@@ -269,7 +303,7 @@ function params_setup(sem,
             println(" # start conformity4ncf_q!")
         end
         g_dss_cache_qp = setup_assembler(sem.mesh.SD, qp.qn, sem.mesh.ip2gip, sem.mesh.gip2owner)
-        conformity4ncf_q!(qp.qn, rhs_el_tmp, @view(utmp[:,:]), vaux, 
+        conformity4ncf_q!(qp.qn, rhs_el_tmp, @view(utmp[:,:]), vaux,
                           g_dss_cache_qp,
                           sem.mesh.SD, 
                           sem.QT, sem.mesh.connijk,
@@ -321,6 +355,28 @@ function params_setup(sem,
         end
     end
     
+    # qe is final from here on, so this is where the SGS base-state θ gets
+    # filled (see the flag and the long note further up, and the field's
+    # comment in sgsStructs.jl). Computed once: qe is the static reference
+    # state.
+    if sgs isa AbstractSGSModel && sgs.lpert && inputs[:lrichardson] == true
+        qe_h = Array(qp.qe)
+        iθ   = sem.mesh.SD == NSD_3D() ? 5 : 4
+        if size(qe_h, 2) >= iθ
+            # A zero or absent reference ρ leaves the node at 0, which the
+            # SGS_THETA_FLOOR guard in SGS.jl then reads as "no usable θ" and
+            # answers with N² = 0 rather than with a division by it.
+            θb = [qe_h[ip, 1] > 0.0 ? qe_h[ip, iθ] / qe_h[ip, 1] : 0.0
+                  for ip = 1:sem.mesh.npoin]
+            KernelAbstractions.copyto!(backend, sgs.theta_base, TFloat.(θb))
+        elseif rank == 0
+            @warn("PERT() with :lrichardson => true, but qe has no θ column " *
+                  "($(size(qe_h,2)) < $iθ): N² would be built from the θ " *
+                  "perturbation. Leaving the base state at zero, which the SGS " *
+                  "θ floor turns into N² = 0 (no buoyancy correction).")
+        end
+    end
+
     for i=1:qp.neqs
 
         idx = (i-1)*sem.mesh.npoin
@@ -360,6 +416,14 @@ function params_setup(sem,
     #     [:,1] = ν_ρ (diagnostic, not applied)
     #     [:,2] = μ_ρu          [:,3] = μ_ρv
     #     [:,4] = κ_θ  (already scaled by Pr/(γ-1))
+    #
+    # In 3D the matrix is DIAGNOSTIC ONLY. What the RHS applies there comes
+    # from sgs.μ_el through SGS_diffusion (the same path Smagorinsky takes),
+    # and these columns just mirror that split so write_output.jl has a
+    # mu_dsgs_<var> field per equation:
+    #     [:,1]   = :μ[1]·μ/Sc_t          (0 with the usual :μ[1] = 0)
+    #     [:,2:4] = :μ[ieq]·μ             momentum
+    #     [:,5]   = :μ[5]·μ/Pr_t          θ
     ldsgs     = inputs[:lvisc] == true && inputs[:visc_model] == DSGS()
     ldsgs_mhd = inputs[:lvisc] == true && (inputs[:visc_model] == DSGS_MHD() || inputs[:visc_model] == DSGS_SW())
     if ldsgs || ldsgs_mhd
@@ -480,6 +544,7 @@ function params_setup(sem,
     # LES statistics z-level cache (computed once, shared across timesteps)
     nprofiles        = length(inputs[:lesprofile_vars])
     nstress          = length(inputs[:lesstress_vars])
+    _amrt!("params_setup: SGS, conformity, qe, visc, DynSGS")
     les_stat_cache    = build_les_stat_cache(sem.mesh, nprofiles, nstress, TFloat, backend)
     les_cross_section = build_les_cross_section(sem.mesh, nprofiles, nstress, TFloat)
     les_bottom_cache  = build_les_bottom_cache(sem.mesh, sem.metrics, inputs)
@@ -599,6 +664,65 @@ function params_setup(sem,
                   bc_cons = bc_cons,
                   lnc_facets,
                   coupling = coupling)
+    end
+
+    #------------------------------------------------------------------------------------
+    # HEVI: the vertical implicit operator reads the mesh, the metrics, the
+    # basis and the reference state off `params`, so it can only be built once
+    # `params` exists -- and it has to live ON `params`, because the integrator
+    # reaches it as `p.hevi`. NamedTuple merge makes a new object; that happens
+    # exactly once, here.
+    #
+    # Built eagerly rather than on first use: setup does global reductions and
+    # an all-to-all, and putting a collective behind a lazily-taken branch is
+    # how a run deadlocks on the rank that took the other one.
+    #------------------------------------------------------------------------------------
+    if hevi_enabled(inputs)
+        if sem.mesh.SD != NSD_3D()
+            error("HEVI is 3D only; this case is $(typeof(sem.mesh.SD)). ",
+                  "Use an explicit integrator, or drop :lhevi / :ode_solver => HEVI_ARK.")
+        elseif backend != CPU()
+            error("HEVI has no GPU path: the column solve is a LAPACK banded LU on the ",
+                  "host, and the gather/scatter moves host arrays. Run with CPU(), or ",
+                  "use an explicit integrator on the GPU.")
+        end
+        params = merge(params, (hevi = build_hevi(params, inputs),))
+    end
+
+    #------------------------------------------------------------------------------------
+    # IMEX3D: same story as HEVI, and for the same reasons -- the 3D acoustic
+    # operator, its column preconditioner and the Krylov workspace all read the
+    # mesh, the metrics, the basis and the reference state off `params`, and the
+    # integrator reaches them as `p.imex`.
+    #
+    # Eagerly, not lazily: setup does global reductions, an all-to-all and (with
+    # :imex_verify on) a full Krylov solve. Putting collectives behind a lazily
+    # taken branch is how a run deadlocks on the rank that took the other one.
+    #------------------------------------------------------------------------------------
+    if imex3d_enabled(inputs)
+        if sem.mesh.SD != NSD_3D()
+            error("IMEX3D is 3D only; this case is $(typeof(sem.mesh.SD)). ",
+                  "Use an explicit integrator, or drop :limex / :ode_solver => IMEX_ARK.")
+        elseif backend != CPU()
+            error("IMEX3D has no GPU path: the column preconditioner is a LAPACK banded ",
+                  "LU on the host and the gather/scatter moves host arrays. Run with ",
+                  "CPU(), or use an explicit integrator on the GPU.")
+        end
+        _amrt!("params_setup: les caches, assembler, params tuple")
+        params = merge(params, (imex = build_imex3d(params, inputs),))
+        _amrt!("params_setup: build_imex3d (columns, 3D operator, Schur)")
+    end
+
+    # SPLIT_EXPLICIT: same story as HEVI -- the fast operator reads the mesh,
+    # the metrics, the basis and the reference state off `params`, and the
+    # integrator reaches it as `p.substep`.
+    if inputs[:ode_solver] isa SPLIT_EXPLICIT
+        if sem.mesh.SD != NSD_3D()
+            error("SPLIT_EXPLICIT is 3D only; this case is $(typeof(sem.mesh.SD)).")
+        elseif backend != CPU()
+            error("SPLIT_EXPLICIT has no GPU path.")
+        end
+        params = merge(params, (substep = build_substep(params, inputs, inputs[:Δt]),))
     end
 
     println_rank(" # Build arrays and params ................................ DONE"; msg_rank = rank, suppress = sem.mesh.msg_suppress)

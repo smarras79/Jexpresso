@@ -244,7 +244,7 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     # standing in the `false` branch of mod_mesh_read_gmsh! proposes.
     # Once that is done this default should become false.
     if(!haskey(inputs, :lxy_partition))
-        inputs[:lxy_partition] = true
+        inputs[:lxy_partition] = hevi_enabled(inputs) || imex3d_enabled(inputs)
     end
 
     if(!haskey(inputs, :ifirst_wall_node_index))
@@ -495,6 +495,29 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
         inputs[:mu_z] = 0.0
     end
 
+    # Upper-layer horizontal filter (filter.jl, set_upper_filter!): damps the
+    # in-element modes of degree >= :filter_upper_deg along ξ and η, equations
+    # :filter_upper_eqs only, by :filter_upper_mu per application at full
+    # strength; strength ramps 0 -> 1 between element-mean z = z0 and z1.
+    if(!haskey(inputs,:lfilter_upper))
+        inputs[:lfilter_upper] = false
+    end
+    if(!haskey(inputs,:filter_upper_deg))
+        inputs[:filter_upper_deg] = 2
+    end
+    if(!haskey(inputs,:filter_upper_mu))
+        inputs[:filter_upper_mu] = 0.0
+    end
+    if(!haskey(inputs,:filter_upper_z0))
+        inputs[:filter_upper_z0] = 1.0e30
+    end
+    if(!haskey(inputs,:filter_upper_z1))
+        inputs[:filter_upper_z1] = 1.0e30
+    end
+    if(!haskey(inputs,:filter_upper_eqs))
+        inputs[:filter_upper_eqs] = 2:4
+    end
+
     if(!haskey(inputs,:lwarp))
         inputs[:lwarp] = false
     end
@@ -649,6 +672,9 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
         inputs[:radiation_time_step] = inputs[:Δt]*100
     end
 
+    # :restart_time is either a period (a Number; 0.0 = never) or a list of
+    # explicit times in the same form as :diagnostics_at_times. Both are
+    # handled by restart_times/restart_due in TimeIntegrators.jl.
     if(!haskey(inputs, :restart_time))
         inputs[:restart_time] = 0.0
     end
@@ -682,6 +708,49 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
 
     if(!haskey(inputs, :statistics_online_start))
         inputs[:statistics_online_start] = Inf
+    end
+
+    # qn profile time series (src/io/qn_profile.jl); 0 = off
+    if(!haskey(inputs, :qn_profile_interval))
+        inputs[:qn_profile_interval] = 0.0
+    end
+    if(!haskey(inputs, :qn_profile_dz))
+        inputs[:qn_profile_dz] = 100.0
+    end
+    # SAM-style GIGALES statistics (src/io/gigales_stats.jl), sampled from the qn-profile callback
+    if(!haskey(inputs, :gstat_start))
+        inputs[:gstat_start] = Inf
+    end
+    if(!haskey(inputs, :gstat_interval))
+        inputs[:gstat_interval] = 60.0
+    end
+    if(!haskey(inputs, :gstat_dz))
+        inputs[:gstat_dz] = 100.0
+    end
+    # uv nudging of the mean wind to the sounding (src/kernel/physics/uv_nudging.jl); 0 = off
+    if(!haskey(inputs, :uv_nudge_tau))
+        inputs[:uv_nudge_tau] = 0.0
+    end
+    if(!haskey(inputs, :uv_nudge_dz))
+        inputs[:uv_nudge_dz] = 100.0
+    end
+    if(!haskey(inputs, :uv_nudge_interval))
+        inputs[:uv_nudge_interval] = 2.0
+    end
+    # water-vapour (virtual temperature) buoyancy in the clear-air SGS N² (physics/SGS.jl)
+    if(!haskey(inputs, :sgs_n2_virtual))
+        inputs[:sgs_n2_virtual] = true
+    end
+    # surface flux of the moist MOST faces: :most (z0 MOST solve) or :ccm (SAM CCM ocean flux)
+    if(!haskey(inputs, :most_sfc_scheme))
+        inputs[:most_sfc_scheme] = :most
+    end
+    # crash guard (src/io/crash_guard.jl)
+    if(!haskey(inputs, :lcrash_guard))
+        inputs[:lcrash_guard] = false
+    end
+    if inputs[:qn_profile_interval] > 0 && !get(inputs, :lmoist, false)
+        error(" :qn_profile_interval > 0 needs :lmoist => true (qn comes from the microphysics)")
     end
 
     if(!haskey(inputs, :statistics_online_interval))
@@ -1362,8 +1431,32 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     end
 
     
+    #
+    # Dynamic SGS closures (SMAG/VREM). This block is the single source of
+    # truth for these keys: params_setup.jl reads them, it does not re-default
+    # them.
+    #
     if(!haskey(inputs, :lrichardson))
-        inputs[:lrichardson] = false #Default is artificial viscosity with constant coefficient
+        # Buoyancy (Richardson) correction on the eddy viscosity. Off by
+        # default to keep existing decks bit-identical; any stratified case —
+        # and every convective boundary layer — wants it ON, otherwise the full
+        # eddy diffusivity acts across a capping inversion and smears it.
+        inputs[:lrichardson] = false
+    end
+
+    if(!haskey(inputs, :C_s))
+        # Smagorinsky constant. 0.21 is the historical Jexpresso value; ABL LES
+        # normally runs 0.13-0.18 (Lilly 0.17, Deardorff/Moeng ~0.13 with
+        # shear). Since nu_t scales with C_s^2, the difference is a factor 1.4-2.6.
+        inputs[:C_s] = PhysicalConst{Float64}().C_s
+    end
+
+    if(!haskey(inputs, :lwall_damping))
+        # Near-wall limit l = min(C_s*Delta, kappa*z) on the SGS mixing length
+        # (SMAG only). Off by default: it needs the distance to the wall, which
+        # for a warped/terrain-following mesh is not the height above the
+        # domain floor.
+        inputs[:lwall_damping] = false
     end
 
     #
@@ -1518,9 +1611,6 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
         inputs[:δtotal_energy] = 0.0
     end
 
-    if(!haskey(inputs, :lrichardson))
-        inputs[:lrichardson] = false
-    end
     if(!haskey(inputs, :CL))
         # :CL stands for Conservation Law.
         # :CL => CL()  means that we solve dq/dt + \nabla.F(q) = S(q)
@@ -1743,7 +1833,8 @@ function build_tspan(inputs, TFloat)
     if get(inputs, :lamr, false) == true
         amr_freq = inputs[:amr_freq]
         Δt_amr   = amr_freq * inputs[:Δt]
-        [TFloat(inputs[:tinit]), TFloat(inputs[:tinit] + inputs[:amr_start_time] + Δt_amr)]
+        # clamped to tend (a short test otherwise runs a whole first AMR window)
+        [TFloat(inputs[:tinit]), TFloat(min(inputs[:tinit] + inputs[:amr_start_time] + Δt_amr, inputs[:tend]))]
     else
         [TFloat(inputs[:tinit]), TFloat(inputs[:tend])]
     end
@@ -1756,6 +1847,7 @@ function mod_inputs_print_welcome(rank = 0)
         print(BLUE_FG(" # Welcome to ", RED_FG("jexpresso\n")))
         print(BLUE_FG(" # A Julia code to solve conservation laws with continuous spectral elements\n"))
         print(BLUE_FG(" #--------------------------------------------------------------------------------\n"))
+        Base.flush(stdout)
     end
 
 end

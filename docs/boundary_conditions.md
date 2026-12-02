@@ -110,6 +110,54 @@ In 1D the "integral" is the flux at the two end nodes, tags `"left"` (normal −
 
 Not covered: the GPU RHS, DG (whose boundary term lives in `surface_rhs_el!`), and the linear-solve path (§2.3), which builds only Dirichlet rows. There, a boundary without a Dirichlet value has the natural zero-flux condition.
 
+Note that the volumetric SGS diffusion assembles its weak form **without** a
+boundary term, so the natural condition there is zero diffusive flux at every
+boundary and the wall flux is exactly what `CM_MOST!` supplies. The two do not
+double-count.
+
+#### 2.2.1 MOST guard rails
+
+Businger-Dyer MOST is singular in two limits an LES surface layer visits at some
+node on almost every step: `|u| -> 0` at a convergence line between thermals
+(which sends `L ~ u*^2 -> 0` and `zeta = z/L -> -inf`), and `Q_H -> 0` near
+neutral. Three deck keys bound them; all three have defaults, so no deck has to
+set them.
+
+| key | default | what it bounds |
+|---|---|---|
+| `:most_u_min` | `0.1` m/s | gustiness floor on the wind speed entering the **drag coefficient**. Not a floor on the stress: the stress direction is divided by the same floored speed, so `tau` stays linear in `u_i` and vanishes with it. `0` removes the floor and the guard with it. |
+| `:most_zeta_min` | `-5.0` | lower bound on `zeta = z/L`. Must be `< 0`. |
+| `:most_zeta_max` | `2.0` | upper bound on `zeta = z/L`. Must be `> 0`. |
+
+`zeta` is **not** a height and not a z coordinate — `z` is always `>= 0`, and the
+sign of `zeta` is the sign of the Obukhov length `L`, i.e. the stability:
+
+| | `L` | `zeta = z/L` | regime |
+|---|---|---|---|
+| surface heats the air from below | `< 0` | `< 0` | unstable / convective |
+| no surface flux | `+-inf` | `0` | neutral |
+| surface cools the air | `> 0` | `> 0` | stable |
+
+So `:most_zeta_min` bounds the **convective** side and `:most_zeta_max` the
+stable one; `[-5, 2]` is the range Businger-Dyer was fitted over, and past it the
+correction is evaluated *at* the bound rather than extrapolated. For a
+convective boundary layer the negative bound is the one that binds — at
+`z = 6.91 m`, `zeta = -5` is `L = -1.38 m`, i.e. free convection at a near-calm
+node.
+
+The iteration itself runs in `1/L` rather than `L`, so the neutral limit
+(`1/L = 0`) is approached continuously from both sides and needs no special
+case, and `zeta` and `zeta0` stay mutually consistent when a bound binds.
+
+When a deck sets `:user_heatflux`, `mod_inputs.jl` puts `δhf` at 1 and the θ
+surface term becomes `ρ·user_heatflux` — MOST's own `w'θ'` is discarded. In that
+case the **dry** branch now also hands the imposed flux to `CM_MOST!`, so
+`θ* = -w'θ'/u*` and the stability correction on the *drag* is built from the flux
+the model actually applies rather than from a free surface node that nothing
+pins. The moist branch builds its surface energy flux from MOST's own `w'θ'` and
+has never consulted `δhf`, so it keeps the classic air/surface-difference
+closure.
+
 ### 2.3 Linear-solve machinery
 
 The variant used by elliptic problems is `apply_boundary_conditions_lin_solve!`, which dispatches to either the dense or the sparse kernel:
