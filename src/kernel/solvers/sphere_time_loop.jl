@@ -171,7 +171,148 @@ end
 # Any. This is the same function-barrier trick the shell kernels use, moved up
 # to the integrator boundary.
 #---------------------------------------------------------------------------------
-struct St_sphere_ode_params{TMesh, TMetrics, TParams, TQe, TSVT, TForcing, TWalls}
+"State and accumulated diagnostics for the spherical shallow-water wet/dry limiter."
+mutable struct St_sphere_wetdry{T}
+    phimin::T
+    g::T
+    umax::T
+    conserve_volume::Bool
+    corrected_nodes::Int
+    capped_nodes::Int
+    min_h_before::T
+    volume_redistributed::T
+    max_u_before::T
+end
+
+function build_sphere_wetdry(inputs, ::Type{T}; verbose::Bool=true) where {T}
+    strategy = lowercase(string(get(inputs, :swe_limiter, "none")))
+    strategy == "none" && return nothing
+    strategy == "clip" || error("Spherical shallow water supports :swe_limiter = \"none\" or \"clip\".")
+    g = T(get(inputs, :sphere_gravity, get(inputs, :seasonal_wind_gprime, 9.80616)))
+    hmin = T(get(inputs, :swe_hmin, 0.0))
+    umax = T(get(inputs, :swe_umax, 0.0))
+    g > zero(T) || error(":sphere_gravity must be positive")
+    hmin >= zero(T) || error(":swe_hmin must be nonnegative")
+    umax >= zero(T) || error(":swe_umax must be nonnegative")
+    conserve = get(inputs, :swe_conserve_volume, false) == true
+    verbose && @printf(" #   wet/dry limiter: h >= %g m, |u| <= %g m/s, volume conservation %s\n",
+                       hmin, umax, conserve ? "ON" : "OFF")
+    return St_sphere_wetdry(T(g*hmin), g, umax, conserve, 0, 0,
+                            T(Inf), zero(T), zero(T))
+end
+
+@inline sphere_wetdry_limit!(u, ::Nothing, mesh, metrics, t) = nothing
+
+"""
+    sphere_wetdry_limit!(u, wetdry, mesh, metrics, t)
+
+Port of the `mk/playground` shallow-water stage limiter to the spherical state
+`[phi, phi*u_x, phi*u_y, phi*u_z]`. Nodes below the dry-film floor have their
+momentum removed. With `:swe_conserve_volume`, the added geopotential volume is
+removed by scaling the global excess above the floor, which preserves
+positivity and the MPI-global integral of `phi` simultaneously. Momentum at
+donor nodes is scaled by the same factor, preserving their velocity, and the
+optional velocity cap then changes momentum only.
+"""
+function sphere_wetdry_limit!(u::AbstractMatrix{T}, wetdry::St_sphere_wetdry{T},
+                              mesh, metrics, t) where {T}
+    npoin = Int(mesh.npoin)
+    phimin = wetdry.phimin
+    comm = get_mpi_comm()
+    rank = MPI.Comm_rank(comm)
+
+    local_min = minimum(@view u[1:npoin,1])
+    global_min = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(local_min, MPI.MIN, comm) : local_min
+    wetdry.min_h_before = min(wetdry.min_h_before, global_min/wetdry.g)
+
+    if global_min < phimin
+        deficit = zero(T)
+        excess = zero(T)
+        corrected = 0
+        @inbounds for ip in 1:npoin
+            mesh.gip2owner[ip] == rank || continue
+            phi = u[ip,1]
+            if phi < phimin
+                deficit += metrics.M[ip]*(phimin - phi)
+                corrected += 1
+            else
+                excess += metrics.M[ip]*(phi - phimin)
+            end
+        end
+        if MPI.Comm_size(comm) > 1
+            buf = T[deficit, excess]
+            MPI.Allreduce!(buf, MPI.SUM, comm)
+            deficit, excess = buf
+        end
+        scale = one(T)
+        if wetdry.conserve_volume
+            deficit <= excess || error("Wet/dry floor cannot conserve volume: dry deficit exceeds wet reserve")
+            scale = one(T) - deficit/excess
+        end
+        @inbounds for ip in 1:npoin
+            phi = u[ip,1]
+            if phi < phimin
+                u[ip,1] = phimin
+                u[ip,2] = zero(T)
+                u[ip,3] = zero(T)
+                u[ip,4] = zero(T)
+            elseif wetdry.conserve_volume
+                newphi = phimin + scale*(phi - phimin)
+                ratio = newphi/phi
+                u[ip,1] = newphi
+                u[ip,2] *= ratio
+                u[ip,3] *= ratio
+                u[ip,4] *= ratio
+            end
+        end
+        wetdry.corrected_nodes += corrected
+        wetdry.volume_redistributed += deficit/wetdry.g
+    end
+
+    if wetdry.umax > zero(T)
+        capped = 0
+        maxu = zero(T)
+        @inbounds for ip in 1:npoin
+            phi = u[ip,1]
+            momentum = sqrt(u[ip,2]^2 + u[ip,3]^2 + u[ip,4]^2)
+            speed = momentum/max(phi, floatmin(T))
+            if speed > wetdry.umax
+                ratio = wetdry.umax/speed
+                u[ip,2] *= ratio
+                u[ip,3] *= ratio
+                u[ip,4] *= ratio
+                if mesh.gip2owner[ip] == rank
+                    capped += 1
+                    maxu = max(maxu, speed)
+                end
+            end
+        end
+        wetdry.capped_nodes += capped
+        wetdry.max_u_before = max(wetdry.max_u_before, maxu)
+    end
+    return nothing
+end
+
+function report_sphere_wetdry!(wetdry::St_sphere_wetdry, verbose::Bool)
+    comm = get_mpi_comm()
+    corrected = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(wetdry.corrected_nodes, MPI.SUM, comm) : wetdry.corrected_nodes
+    capped = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(wetdry.capped_nodes, MPI.SUM, comm) : wetdry.capped_nodes
+    maxu = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(wetdry.max_u_before, MPI.MAX, comm) : wetdry.max_u_before
+    if verbose && (corrected > 0 || capped > 0)
+        @printf(" #   wet/dry actions: floor corrections=%d, velocity caps=%d, redistributed volume=%.6e m^3, max|u| before cap=%.6g m/s\n",
+                corrected, capped, wetdry.volume_redistributed, maxu)
+    end
+    wetdry.corrected_nodes = 0
+    wetdry.capped_nodes = 0
+    wetdry.min_h_before = typeof(wetdry.min_h_before)(Inf)
+    wetdry.volume_redistributed = zero(wetdry.volume_redistributed)
+    wetdry.max_u_before = zero(wetdry.max_u_before)
+    return nothing
+end
+
+@inline report_sphere_wetdry!(::Nothing, verbose::Bool) = nothing
+
+struct St_sphere_ode_params{TMesh, TMetrics, TParams, TQe, TSVT, TForcing, TWind, TWalls, TWetDry}
     mesh::TMesh
     metrics::TMetrics
     sp::TParams
@@ -184,13 +325,18 @@ struct St_sphere_ode_params{TMesh, TMetrics, TParams, TQe, TSVT, TForcing, TWall
     # case but that one has. Parameterised rather than Union{Nothing,...} so the
     # RHS and the step limiter specialise on it and a case without forcing pays
     # nothing: sphere_forcing_apply!(..., ::Nothing, ...) inlines to a no-op.
-    # LAST, so the existing positional constructor calls stay readable.
+    # Kept next to the other assembled forcings so the constructor stays clear.
     #
     forcing::TForcing
+    # A deterministic monthly wind-stress climatology, sampled onto this mesh,
+    # or `nothing`.  Parameterised for the same zero-cost disabled path.
+    seasonal_wind::TWind
     #
     # Coastline walls (sphere_walls.jl), or `nothing` on a closed shell.
     #
     walls::TWalls
+    # Positivity floor, velocity cap, and conservative volume redistribution.
+    wetdry::TWetDry
 end
 
 
@@ -206,6 +352,7 @@ function _sphere_ode_rhs!(du, u, p::St_sphere_ode_params, t)
     # A no-op when the case asked for no forcing.
     #
     sphere_forcing_apply!(du, u, p.qe, p.forcing, Int(p.mesh.npoin))
+    seasonal_wind_apply!(du, u, p.seasonal_wind, t, Int(p.mesh.npoin))
     return nothing
 end
 
@@ -217,6 +364,7 @@ end
 # discretization try to leave the shell" diagnostic reported at the end.
 #
 function _sphere_stage_limiter!(u, integrator, p::St_sphere_ode_params, t)
+    sphere_wetdry_limit!(u, p.wetdry, p.mesh, p.metrics, t)
     if p.lproject
         d = project_momentum_to_sphere!(u, p.mesh; ivar = 2)
         p.driftmax[] = max(p.driftmax[], d)
@@ -235,6 +383,8 @@ end
 #
 function _sphere_step_limiter!(u, integrator, p::St_sphere_ode_params, t)
     sphere_filter!(u, p.mesh, p.metrics, p.sp)
+    # The modal projection can undershoot even when every RK stage was positive.
+    sphere_wetdry_limit!(u, p.wetdry, p.mesh, p.metrics, t)
     p.lproject && project_momentum_to_sphere!(u, p.mesh; ivar = 2)
     apply_sphere_walls!(u, p.walls; ivar = 2)
     #
@@ -280,7 +430,7 @@ end
 # body is entered only on the ~35 print steps and 24 output steps instead of all
 # 6913 — the conditions themselves are the old hand-written loop's, unchanged.
 #---------------------------------------------------------------------------------
-mutable struct St_sphere_monitor{TQ, TMesh, TMetrics, TParams, TIn, TSVT, TPod, TForcing}
+mutable struct St_sphere_monitor{TQ, TMesh, TMetrics, TParams, TIn, TSVT, TPod, TForcing, TWetDry}
     q::TQ
     mesh::TMesh
     metrics::TMetrics
@@ -315,6 +465,7 @@ mutable struct St_sphere_monitor{TQ, TMesh, TMetrics, TParams, TIn, TSVT, TPod, 
     # pod, so the positional constructor calls read in wiring order.
     #
     forcing::TForcing
+    wetdry::TWetDry
 end
 
 #
@@ -385,6 +536,7 @@ function (mon::St_sphere_monitor)(integrator)
                     drift, ζmax, dζ, sphere_forcing_report(mon.forcing))
             flush(stdout)
         end
+        report_sphere_wetdry!(mon.wetdry, mon.verbose)
         # mass is a reduced quantity, so this fires on every rank at once.
         isfinite(mass) || error(" # ERROR sphere_time_loop.jl: the solution has gone non-finite. Reduce :cfl, or switch on :lfilter and/or :lvisc (with :μ > 0).")
     end
@@ -546,6 +698,8 @@ function _sphere_march!(mesh::St_mesh,
     # instability is actually doing and grows by orders of magnitude.
     ζ0 = zeros(Float64, npoin)
 
+    wetdry = build_sphere_wetdry(inputs, eltype(q.qn); verbose = verbose)
+    sphere_wetdry_limit!(q.qn, wetdry, mesh, metrics, t)
     mass0, ener0, _ = sphere_diagnostics(q.qn, mesh, metrics)
 
     #
@@ -576,6 +730,7 @@ function _sphere_march!(mesh::St_mesh,
     # only known once the CFL step above has been taken. `nothing` otherwise.
     #
     forcing = build_sphere_forcing(mesh, metrics, sp, inputs; Δt = Δt, verbose = verbose)
+    seasonal_wind = build_seasonal_wind(mesh, inputs; verbose = verbose)
 
     #
     # Coastline walls, if the deck asked for them and the grid has a boundary.
@@ -585,7 +740,8 @@ function _sphere_march!(mesh::St_mesh,
     walls = build_sphere_walls(mesh, inputs; verbose = verbose, metrics = metrics)
     apply_sphere_walls!(q.qn, walls; ivar = 2)
 
-    params = St_sphere_ode_params(mesh, metrics, sp, q.qe, SVT, lproject, Ref(0.0), forcing, walls)
+    params = St_sphere_ode_params(mesh, metrics, sp, q.qe, SVT, lproject, Ref(0.0),
+                                  forcing, seasonal_wind, walls, wetdry)
 
     #
     # Build the FIRST forcing field here. The step limiter prepares the field for
@@ -597,7 +753,8 @@ function _sphere_march!(mesh::St_mesh,
 
     monitor = St_sphere_monitor(q, mesh, metrics, sp, inputs, SVT, OUTPUT_DIR,
                                 ζ, ζ0, mass0, ener0, npoin, nsteps, nprint,
-                                nout, outdt, t + outdt, 0, verbose, pod, forcing)
+                                nout, outdt, t + outdt, 0, verbose, pod, forcing,
+                                wetdry)
 
     # save_positions = (false,false): the monitor only reads the state, so there
     # is no need to snapshot it around the callback.
@@ -701,7 +858,8 @@ function _sphere_write!(q, mesh::St_mesh, inputs, OUTPUT_DIR::String,
     end
 
     fname = iout == 0 ? "sphere_grid_ho" : @sprintf("sphere_%04d", iout)
-    write_vtk_sphere_grid(mesh, fname, OUTPUT_DIR; q = q, extra = extra, verbose = false)
+    write_vtk_sphere_grid(mesh, fname, OUTPUT_DIR; q = q, extra = extra,
+                          time = t, verbose = false)
 
     # Print the FULL path, as the flat cases do in write_output (" # writing
     # <OUTPUT_DIR>/iter_N.pvtu ... DONE"). `abspath` because :output_dir is

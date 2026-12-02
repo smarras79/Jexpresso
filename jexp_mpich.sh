@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # USER: change to your julia path: ---------------------------------------
-JULIA=/Users/MICHALKOPERA/.juliaup/bin/julia
+JULIA=/home/michalkopera/.juliaup/bin/julia
 # END USER ---------------------------------------------------------------
 
 jexp_mpich() {

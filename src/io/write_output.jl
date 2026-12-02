@@ -939,6 +939,7 @@ function write_vtk_sphere_grid(mesh::St_mesh,
                                OUTPUT_DIR::String;
                                q       = nothing,
                                extra   = nothing,
+                               time    = nothing,
                                verbose = true)
 
     if !isdir(OUTPUT_DIR)
@@ -1002,6 +1003,13 @@ function write_vtk_sphere_grid(mesh::St_mesh,
                  mesh.coords[2, 1:mesh.npoin],
                  mesh.coords[3, 1:mesh.npoin],
                  cells, compress = false)
+    end
+
+    # Make every spherical snapshot self-describing and restartable. Older
+    # files remain readable when the caller supplies their known output time.
+    if time !== nothing
+        vtkf["TimeValue", VTKFieldData()] = Float64(time)
+        vtkf["restart_nparts", VTKFieldData()] = Float64(nparts)
     end
 
     # The GLOBAL node number, not the local one: across a panel seam — or a

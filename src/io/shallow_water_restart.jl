@@ -64,3 +64,59 @@ function read_shallow_water_vtk_restart!(q, mesh, inputs; output_dir="")
     rank == 0 && @printf(" # Shallow-water VTK restart: iter_%d at t=%.6g s (%.2f %s) (DynSGS history reinitialized)\n", iout, time, time_unit(time)...)
     return nothing
 end
+
+"""
+    read_sphere_shallow_water_vtk_restart!(q, mesh, inputs; output_dir="")
+
+Restore a spherical shallow-water state `[phi, phiu, phiv, phiw]` from a
+`sphere_NNNN.pvtu` snapshot. New snapshots carry `TimeValue`; for snapshots
+written before that metadata was added, the deck must provide the known
+`:restart_sphere_time`. The same MPI partition count is required so every rank
+can read its own piece without gathering the global high-order field.
+"""
+function read_sphere_shallow_water_vtk_restart!(q, mesh, inputs; output_dir="")
+    comm = get_mpi_comm()
+    rank = MPI.Comm_rank(comm)
+    nparts = MPI.Comm_size(comm)
+    directory = String(get(inputs, :restart_sphere_input_dir, output_dir))
+    iout = Int(get(inputs, :restart_sphere_iout, -1))
+    iout >= 0 || error(":restart_sphere_iout must select a nonnegative sphere output number")
+    stem = @sprintf("sphere_%04d", iout)
+    pvtu = joinpath(directory, stem * ".pvtu")
+    isfile(pvtu) || error("Spherical shallow-water restart manifest not found: $pvtu")
+
+    manifest = read(pvtu, String)
+    sources = [m.captures[1] for m in
+               eachmatch(r"<Piece\s+Source=\"([^\"]+)\"", manifest)]
+    length(sources) == nparts ||
+        error("Spherical VTK restart requires the same MPI rank count (saved $(length(sources)), current $nparts).")
+    piece = joinpath(directory, sources[rank + 1])
+    names = ["phi", "phiu", "phiv", "phiw", "__coords__"]
+    data, npoin = read_vtu_point_data(piece, names)
+    npoin == mesh.npoin ||
+        error("Spherical VTK restart requires the same local mesh (saved $npoin points, current $(mesh.npoin)).")
+    all(haskey(data, name) for name in names) ||
+        error("Spherical VTK restart is missing one of phi/phiu/phiv/phiw/coordinates")
+    ipmap = vtk_to_mesh_ipmap(data["__coords__"], view(mesh.coords, 1, :),
+                             view(mesh.coords, 2, :), view(mesh.coords, 3, :))
+    for (ivar, name) in enumerate(("phi", "phiu", "phiv", "phiw"))
+        values = data[name]
+        all(isfinite, values) || error("Spherical VTK restart field $name is non-finite")
+        copyto!(view(q.qn, :, ivar), values[ipmap])
+    end
+
+    metadata, _ = read_vtu_point_data(piece, ["TimeValue", "restart_nparts"];
+                                      field_data=true)
+    if haskey(metadata, "restart_nparts")
+        only(metadata["restart_nparts"]) == nparts ||
+            error("Spherical VTK restart rank-count metadata differs")
+    end
+    time = haskey(metadata, "TimeValue") ? only(metadata["TimeValue"]) :
+           Float64(get(inputs, :restart_sphere_time, NaN))
+    isfinite(time) ||
+        error("Spherical snapshot has no TimeValue; provide :restart_sphere_time for this older output")
+    inputs[:tinit] = time
+    rank == 0 && @printf(" # Spherical shallow-water VTK restart: %s at t=%.6g s (%.2f %s)\n",
+                         basename(pvtu), time, time_unit(time)...)
+    return nothing
+end

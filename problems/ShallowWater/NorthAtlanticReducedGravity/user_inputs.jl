@@ -1,23 +1,125 @@
-include(joinpath(@__DIR__, "..", "NorthAtlanticTsunami", "basin_inputs.jl"))
-
 function user_inputs()
-    # The standard deck remains the daily-output 30-day spin-up.
-    days = parse(Int, get(ENV, "NORTH_ATLANTIC_DAYS", "30"))
-    output_days = parse(Int, get(ENV, "NORTH_ATLANTIC_OUTPUT_DAYS", "1"))
-    days > 0 && output_days > 0 && rem(days, output_days) == 0 ||
-        error("Output interval must divide the positive run length in model days")
-    dt = parse(Float64, get(ENV, "NORTH_ATLANTIC_DT", "600"))
-    isfinite(dt) && dt > 0 || error("Timestep must be finite and positive")
-    h0 = parse(Float64, get(ENV, "NORTH_ATLANTIC_H0", "150"))
-    isfinite(h0) && h0 > 0 || error("Initial active-layer thickness must be finite and positive")
-    inputs = north_atlantic_inputs()
-    merge!(inputs, Dict(
-        :case => "north_atlantic_reduced_gravity",
-        :initial_layer_depth => h0,
-        :nop => 4, :tend => days*86400.0, :ndiagnostics_outputs => days ÷ output_days,
-        :max_steps => max(500_000, ceil(Int, days*86400/dt)),
-        :lmin_h_diagnostic => true, :sphere_gravity => ATLANTIC_GPRIME,
-        :lcfl_dt => false, :Δt => dt, :μ => 300.0,
-    ))
+
+    day = 86400.0 # seconds in a day
+    year = 360.0 * day # seconds in a 360-day model year
+
+    inputs = Dict(
+        #-----------------------------------------------------------------------
+        # NorthAtlanticReducedGravity: one-active-layer, nonlinear shallow-water
+        # equations on a spherical North Atlantic basin.
+        #
+        # The active layer has an initially uniform thickness of 400 m and rests
+        # above a deep, motionless layer. It is forced by the monthly
+        # Hellerman--Rosenstein wind-stress climatology.
+        #
+        # Conservative variables:
+        #   q = [phi, phi*u_x, phi*u_y, phi*u_z],  phi = g' * H
+        #-----------------------------------------------------------------------
+        :case                 => "north_atlantic_reduced_gravity",
+        :SOL_VARS_TYPE        => TOTAL(),
+        :lsource              => true,
+        :initial_layer_depth  => 400.0,
+
+        #-----------------------------------------------------------------------
+        # Time integration: 40-year spin-up with monthly output.
+        #-----------------------------------------------------------------------
+        :ode_solver           => SSPRK33(),
+        :lcfl_dt              => false,
+        :cfl                  => 0.5,
+        :Δt                   => 600.0,
+        :tinit                => 0.0,
+        :tend                 => 40.0 * year,
+        :max_steps            => 2_073_600,
+        :ndiagnostics_outputs => 480,
+        :ndiagnostics_prints  => 200,
+        :lmin_h_diagnostic    => true,
+
+        #-----------------------------------------------------------------------
+        # Monthly wind stress. Monthly means are centred 30 days apart and
+        # repeat every 360 days. Stress is interpolated once onto all SEM nodes;
+        # the source then interpolates between adjacent months in time.
+        #-----------------------------------------------------------------------
+        :lseasonal_wind               => true,
+        :seasonal_wind_file           => joinpath(@__DIR__, "data", "raw", "m01.12"),
+        :seasonal_wind_gprime         => 0.015,
+        :seasonal_wind_density        => 1000.0,
+        :seasonal_wind_month_days     => 30.0,
+        :seasonal_wind_time_origin    => 0.0,
+        :seasonal_wind_wet_depth      => 50.0,
+        :seasonal_wind_dry_relaxation => 0.25 / 1200.0,
+
+        #-----------------------------------------------------------------------
+        # Wet/dry stabilization. The floor is applied after every SSPRK stage;
+        # any added volume is removed globally from water above the floor.
+        #-----------------------------------------------------------------------
+        :swe_limiter          => "clip",
+        :swe_hmin             => 1.0e-3,
+        :swe_umax             => 2.0,
+        :swe_conserve_volume  => true,
+        :sphere_gravity       => 0.015,
+
+        #-----------------------------------------------------------------------
+        # Spherical-shell geometry and solid basin walls.
+        #-----------------------------------------------------------------------
+        :lspherical_shell      => true,
+        :sphere_radius         => 6.37122e6,
+        :lproject_to_sphere    => true,
+        :cubed_sphere_map      => :none,
+        :sphere_metrics        => :curl_invariant,
+        :llagrange_projection  => true,
+        :lcheck_grid           => true,
+        :lstop_on_bad_grid     => false, # M4 assumes a full sphere, not this basin
+        :lsphere_walls         => true,
+        :sphere_wall_normals   => :consistent,
+	:lxy_partition         => false,
+
+        #-----------------------------------------------------------------------
+        # Integration and quadrature properties.
+        #-----------------------------------------------------------------------
+        :interpolation_nodes  => "lgl",
+        :nop                  => 4,
+
+        #-----------------------------------------------------------------------
+        # North Atlantic 100 km mesh.
+        #-----------------------------------------------------------------------
+        :lread_gmsh           => true,
+        :gmsh_filename        => joinpath(@__DIR__, "..", "NorthAtlanticTsunami",
+                                          "north_atlantic_100km.msh"),
+
+        #-----------------------------------------------------------------------
+        # Momentum viscosity and modal filtering.
+        #-----------------------------------------------------------------------
+        :lvisc                => true,
+        :μ                    => 300.0,
+        :ivisc_equations      => [2, 3, 4],
+        :lfilter              => true,
+        :filter_alpha         => 0.05,
+        :filter_order         => 8,
+        :filter_kcut          => 2 / 3,
+
+        #-----------------------------------------------------------------------
+        # Fresh start. Set lrestart_sphere_vtk to true and supply the three
+        # restart_sphere_* values below only when intentionally restarting.
+        #-----------------------------------------------------------------------
+        :lrestart_sphere_vtk      => false,
+        :restart_sphere_input_dir => "",
+        :restart_sphere_iout      => 0,
+        :restart_sphere_time      => 0.0,
+
+        #-----------------------------------------------------------------------
+        # Output.
+        #-----------------------------------------------------------------------
+        :lpod                 => false,
+        :outformat            => "vtk",
+        :lwrite_initial       => true,
+        :lgrid_only           => false,
+        :linit_only           => false,
+        :loverwrite_output    => false,
+        :output_dir           => "./output",
+        :loutput_pert         => false,
+        #-----------------------------------------------------------------------
+    ) # Dict
+
     return inputs
+
 end

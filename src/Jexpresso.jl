@@ -246,6 +246,10 @@ include(joinpath( "kernel", "operators", "rhs.jl"))
 # SEM right-hand side on the spherical shell (+ the modal filter).
 include(joinpath( "kernel", "operators", "sphere_rhs.jl"))
 
+# Gridded monthly wind-stress climatologies.  The reader/interpolator is mesh
+# independent; the spherical builder samples the data once at SEM nodes.
+include(joinpath( "kernel", "operators", "seasonal_wind_stress.jl"))
+
 # Stochastic small-scale forcing and large-scale dissipation on the shell
 # (Scott & Polvani 2007). Needs St_sphere_params and the DSS helper from
 # sphere_rhs.jl, so it is included straight after it.
