@@ -323,7 +323,7 @@ function build_custom_bcs_neumann!(::NSD_1D, t,
                                    connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                    τ_f, wθ, wqv,
                                    Tabs, qn,
-                                   neqs, dirichlet!, neumann, inputs)
+                                   neqs, dirichlet!, neumann, inputs; to_el::Bool = false)
 
     # In 1D the boundary integral ∮ ψ F dS is the flux at the two end nodes, "left" (x = xmin,
     # outward normal -1) and "right" (x = xmax, normal +1), the same tags user_bc_dirichlet! sees.
@@ -438,7 +438,7 @@ function build_custom_bcs_neumann!(::NSD_2D, t,
                                    connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                    τ_f, wθ, wqv,
                                    Tabs, qn,
-                                   neqs, dirichlet!, neumann, inputs)
+                                   neqs, dirichlet!, neumann, inputs; to_el::Bool = false)
 
     # WARNING: Notice that the b.c. are applied to uaux[:,:] and NOT u[:]!
     #          That
