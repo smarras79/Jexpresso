@@ -1099,7 +1099,6 @@ function _build_rhs!(RHS, u, params, time)
         _DSGS_FROZEN[] = get(params.inputs, :dsgs_freeze_stage, false) &&
                          params.dsgs_nhist[] >= 3 && τ > 1.0e-8*h
     end
-    params.dsgs_hist[]  = time >= params.tspan[1] + 1.999*params.Δt
     # Spin-up ramp, off unless the deck asks (:dsgs_ramp_steps). See
     # DSGS_RAMP_STEPS in SGS.jl for why an ABL wants it and a shock does not.
     DSGS_RAMP[] = dsgs_ramp_factor(time, params.tspan[1], params.Δt,
