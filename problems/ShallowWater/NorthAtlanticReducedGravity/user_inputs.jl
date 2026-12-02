@@ -71,7 +71,7 @@ function user_inputs()
         :lstop_on_bad_grid     => false, # M4 assumes a full sphere, not this basin
         :lsphere_walls         => true,
         :sphere_wall_normals   => :consistent,
-	:lxy_partition         => false,
+	:lxy_partition         => true,
 
         #-----------------------------------------------------------------------
         # Integration and quadrature properties.
