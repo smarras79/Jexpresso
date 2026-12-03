@@ -333,7 +333,7 @@ end
 
 @inline report_sphere_wetdry!(::Nothing, verbose::Bool) = nothing
 
-struct St_sphere_ode_params{TMesh, TMetrics, TParams, TQe, TSVT, TForcing, TWind, TWalls, TWetDry}
+struct St_sphere_ode_params{TMesh, TMetrics, TParams, TQe, TSVT, TForcing, TWind, TWalls, TWetDry, TDsgs}
     mesh::TMesh
     metrics::TMetrics
     sp::TParams
@@ -358,6 +358,8 @@ struct St_sphere_ode_params{TMesh, TMetrics, TParams, TQe, TSVT, TForcing, TWind
     walls::TWalls
     # Positivity floor, velocity cap, and conservative volume redistribution.
     wetdry::TWetDry
+    # The shell DynSGS (sphere_dsgs.jl), or `nothing` (constant ν, the default).
+    dsgs::TDsgs
 end
 
 
@@ -365,7 +367,17 @@ end
 # R(q). OrdinaryDiffEq calls this once per stage.
 #
 function _sphere_ode_rhs!(du, u, p::St_sphere_ode_params, t)
-    sphere_rhs!(du, u, p.qe, p.mesh, p.metrics, p.sp, p.SVT)
+    #
+    # Shell DynSGS: the first call of a step (the step limiter marked it due) is
+    # the one on the step's own state, and sets ν_e for the whole step — from
+    # the forcing below as well, which is evaluated once more for it here.
+    #
+    ds = p.dsgs
+    ds === nothing ||
+        sphere_dsgs_prepare!(ds, u, p.qe, p.forcing, p.seasonal_wind, t,
+                             p.metrics.M, p.mesh.gip2owner, Int(p.mesh.npoin))
+    sphere_rhs!(du, u, p.qe, p.mesh, p.metrics, p.sp, p.SVT, ds)
+    ds === nothing || (ds.due = false)
     #
     # The forcing and the large-scale dissipation are added to the ASSEMBLED
     # tendency, after the DSS and the M⁻¹ scaling that sphere_rhs! ends with —
@@ -415,6 +427,12 @@ function _sphere_step_limiter!(u, integrator, p::St_sphere_ode_params, t)
     # step, deliberately: the RK stages must all see the same random field.
     #
     sphere_forcing_step!(p.forcing, u, p.mesh, p.metrics, p.sp)
+    #
+    # The DynSGS stores the state this step ends with — after every limiter, so
+    # that its BDF2 sees what the next step really starts from — and marks the
+    # next RHS call as the one that sets ν_e.
+    #
+    sphere_dsgs_step!(p.dsgs, u)
     return nothing
 end
 
@@ -451,7 +469,7 @@ end
 # body is entered only on the ~35 print steps and 24 output steps instead of all
 # 6913 — the conditions themselves are the old hand-written loop's, unchanged.
 #---------------------------------------------------------------------------------
-mutable struct St_sphere_monitor{TQ, TMesh, TMetrics, TParams, TIn, TSVT, TPod, TForcing, TWetDry}
+mutable struct St_sphere_monitor{TQ, TMesh, TMetrics, TParams, TIn, TSVT, TPod, TForcing, TWetDry, TDsgs}
     q::TQ
     mesh::TMesh
     metrics::TMetrics
@@ -487,6 +505,8 @@ mutable struct St_sphere_monitor{TQ, TMesh, TMetrics, TParams, TIn, TSVT, TPod, 
     #
     forcing::TForcing
     wetdry::TWetDry
+    # the shell DynSGS or `nothing`: a report line, and mu_dsgs in the output
+    dsgs::TDsgs
 end
 
 #
@@ -561,6 +581,7 @@ function (mon::St_sphere_monitor)(integrator)
             flush(stdout)
         end
         report_sphere_wetdry!(mon.wetdry, mon.verbose)
+        sphere_dsgs_report!(mon.dsgs, mon.verbose)
         # mass is a reduced quantity, so this fires on every rank at once.
         isfinite(mass) || error(" # ERROR sphere_time_loop.jl: the solution has gone non-finite. Reduce :cfl, or switch on :lfilter and/or :lvisc (with :μ > 0).")
     end
@@ -572,8 +593,12 @@ function (mon::St_sphere_monitor)(integrator)
         # works on its own copy of the state, so refresh it first.
         copyto!(mon.q.qn, u)
         sphere_relative_vorticity!(mon.ζ, u, mon.mesh, mon.metrics, mon.sp)
+        extra = mon.dsgs === nothing ? ("vorticity" => mon.ζ,) :
+                ("vorticity" => mon.ζ,
+                 "mu_dsgs" => sphere_dsgs_nodal!(mon.dsgs, mon.mesh.connijk,
+                                                 Int(mon.mesh.nelem), Int(mon.mesh.ngl)))
         _sphere_write!(mon.q, mon.mesh, mon.inputs, mon.OUTPUT_DIR, mon.iout, t, mon.SVT;
-                       verbose = mon.verbose, extra = ("vorticity" => mon.ζ,))
+                       verbose = mon.verbose, extra = extra)
         mon.tnext += mon.outdt
     end
 
@@ -651,8 +676,13 @@ function _sphere_march!(mesh::St_mesh,
     lcfl         = get(inputs, :lcfl_dt, true) == true
 
     # the largest artificial viscosity in play, for the diffusive branch of the
-    # CFL condition (0 when :lvisc is off, and then that branch is skipped)
-    μmax::Float64 = Float64(maximum(sp.μ))
+    # CFL condition (0 when :lvisc is off, and then that branch is skipped).
+    # With the shell DynSGS :μ holds multipliers, not m²/s, and the coefficient
+    # is held below the explicit limit element by element instead, by
+    # :dsgs_stab_cap (on by default on the shell; sphere_dsgs.jl), so that
+    # branch is skipped too.
+    ldsgs = sp.lvisc && get(inputs, :visc_model, nothing) isa DSGS_SW
+    μmax::Float64 = ldsgs ? 0.0 : Float64(maximum(sp.μ))
 
     local Δt::Float64
     if lcfl
@@ -707,7 +737,10 @@ function _sphere_march!(mesh::St_mesh,
                 Δt, lcfl ? "" : " (fixed, :lcfl_dt => false)", nsteps, tend, tend/86400, cfl0,
                 lcfl ? "" : @sprintf(" at the start (Δt max(|u| + √φ)/Δmin, Δmin = %.4g m)", metrics.Δmin))
         println(" #   filter: ", sp.lfilter ? "ON" : "OFF")
-        if sp.lvisc
+        if ldsgs
+            @printf(" #   artificial viscosity: ON, shell DynSGS (DSGS_SW): ν_e per element times [%s] per equation\n",
+                    join((@sprintf("%.3g", ν) for ν in sp.μ), ", "))
+        elseif sp.lvisc
             @printf(" #   artificial viscosity: ON, ν = [%s] m²/s per equation\n",
                     join((@sprintf("%.3g", ν) for ν in sp.μ), ", "))
         else
@@ -769,8 +802,17 @@ function _sphere_march!(mesh::St_mesh,
     walls = build_sphere_walls(mesh, inputs; verbose = verbose, metrics = metrics)
     apply_sphere_walls!(q.qn, walls; ivar = 2)
 
+    #
+    # The shell DynSGS (sphere_dsgs.jl), or `nothing`. After the walls: its
+    # residual leaves out the wall reaction, and its history starts from the
+    # state the first step starts from.
+    #
+    dsgs = build_sphere_dsgs(mesh, metrics, inputs, q.qn, Δt, walls;
+                             TF = eltype(q.qn), neqs = neqs, verbose = verbose)
+    dsgs === nothing || dsgs_run_stats_reset!()
+
     params = St_sphere_ode_params(mesh, metrics, sp, q.qe, SVT, lproject, Ref(0.0),
-                                  forcing, seasonal_wind, walls, wetdry)
+                                  forcing, seasonal_wind, walls, wetdry, dsgs)
 
     #
     # Build the FIRST forcing field here. The step limiter prepares the field for
@@ -783,7 +825,7 @@ function _sphere_march!(mesh::St_mesh,
     monitor = St_sphere_monitor(q, mesh, metrics, sp, inputs, SVT, OUTPUT_DIR,
                                 ζ, ζ0, mass0, ener0, npoin, nsteps, nprint,
                                 nout, outdt, t + outdt, 0, verbose, pod, forcing,
-                                wetdry)
+                                wetdry, dsgs)
 
     # save_positions = (false,false): the monitor only reads the state, so there
     # is no need to snapshot it around the callback.
@@ -803,6 +845,12 @@ function _sphere_march!(mesh::St_mesh,
 
     walls === nothing || !verbose ||
         @printf(" #   coast walls: largest wall-normal momentum removed in one stage = %.3e\n", walls.removed[])
+    if dsgs !== nothing
+        # collective: the running maxima of SGS.jl, reduced over the ranks
+        st = dsgs_run_stats(get_mpi_comm())
+        verbose && @printf(" #   shell DynSGS over the run: max normalized residual r = %.3g 1/s, max ν_e = %.4g m²/s\n",
+                           st[1], st[2])
+    end
 
     copyto!(q.qn, solution.u[end])
     tfinal = Float64(solution.t[end])

@@ -199,6 +199,13 @@ end
 #                               shell's height gradients for no physical reason.
 #                               Hence the default, which is deliberately NOT
 #                               "all equations".
+#
+# With :visc_model => DSGS_SW() the same entries are dimensionless MULTIPLIERS
+# of the element coefficient ν_e of the shell DynSGS (sphere_dsgs.jl): the
+# viscous term then takes μ[ieq]·ν_e. A case that diffuses the outcrops of a
+# thin layer can list the continuity equation too (:ivisc_equations =>
+# [1,2,3,4]): mass diffused with the momentum refills a film node, on a time
+# scale Δx²/ν, which its neighbours' pressure otherwise keeps accelerating.
 #---------------------------------------------------------------------------------
 function build_sphere_viscosity(inputs, neqs::Int, TF = TFloat)
 
@@ -224,11 +231,15 @@ end
 
 
 #---------------------------------------------------------------------------------
-# sphere_rhs!(RHS, q, qe, mesh, metrics, sp, SVT)
+# sphere_rhs!(RHS, q, qe, mesh, metrics, sp, SVT[, ds])
 #
 # RHS  npoin × neqs, overwritten with ∂q/∂t.
 # q    npoin × (neqs+1) conservative state (only the first neqs columns are read)
 # qe   npoin × (neqs+1) reference state handed to the user callbacks
+# ds   the shell DynSGS (sphere_dsgs.jl), or `nothing` (the default): the
+#      viscous term then takes sp.μ[ieq] itself, as it always did. With a
+#      St_sphere_dsgs it takes sp.μ[ieq]·ν_e, and on the first call of a step
+#      (ds.due) the kernel also sets ν_e from each element's own residual.
 #---------------------------------------------------------------------------------
 #
 # TYPED FUNCTION BARRIER — the same pattern as _viscous_rhs_el_2d! in
@@ -248,7 +259,8 @@ function sphere_rhs!(RHS, q, qe,
                      mesh::St_mesh,
                      metrics::St_sphere_metrics,
                      sp::St_sphere_params,
-                     SVT)
+                     SVT,
+                     ds = nothing)
 
     _sphere_rhs_kernel!(RHS, q, qe,
                         mesh.connijk, mesh.coords,
@@ -259,7 +271,7 @@ function sphere_rhs!(RHS, q, qe,
                         metrics.dηdx, metrics.dηdy, metrics.dηdz,
                         metrics.dψ, metrics.ω,
                         sp.F, sp.G, sp.H, sp.S, Int(sp.neqs), SVT,
-                        sp.lvisc, sp.μ, sp.gξ, sp.gη)
+                        sp.lvisc, sp.μ, sp.gξ, sp.gη, ds)
 
     # cross-rank DSS (a no-op on one rank), then M⁻¹
     _sphere_dss_scale!(RHS, metrics.Minv, Int(mesh.npoin), Int(sp.neqs), sp.dss)
@@ -276,9 +288,14 @@ function _sphere_rhs_kernel!(RHS::AbstractMatrix{TF}, q, qe,
                              dηdx, dηdy, dηdz,
                              dψ, ω,
                              F, G, H, S, neqs::Int, SVT,
-                             lvisc::Bool, μ::AbstractVector{TF}, gξ, gη) where {TF}
+                             lvisc::Bool, μ::AbstractVector{TF}, gξ, gη,
+                             ds = nothing) where {TF}
 
     fill!(RHS, zero(TF))
+
+    # Shell DynSGS (sphere_dsgs.jl): on the first call of a step every element
+    # keeps its own ∇ₛ·F − S and sets its ν_e before its viscous term.
+    due = ds !== nothing && ds.due
 
     @inbounds for iel = 1:nelem
 
@@ -320,15 +337,21 @@ function _sphere_rhs_kernel!(RHS::AbstractMatrix{TF}, q, qe,
                     dGdy = dGdξ*dξdy[iel,i,j] + dGdη*dηdy[iel,i,j]
                     dHdz = dHdξ*dξdz[iel,i,j] + dHdη*dηdz[iel,i,j]
 
-                    RHS[connijk[iel,i,j], ieq] -= ωJac*((dFdx + dGdy + dHdz) - S[i,j,ieq])
+                    divS = (dFdx + dGdy + dHdz) - S[i,j,ieq]
+                    due && (ds.del[i,j,ieq] = divS)
+                    RHS[connijk[iel,i,j], ieq] -= ωJac*divS
                 end
             end
         end
 
+        #--- the element's DynSGS coefficient, once per step
+        due && _sphere_dsgs_element!(ds, iel, q, qe, connijk, ngl)
+
         #--- artificial diffusion, δν∇ₛ²q, in weak form
         lvisc && _sphere_visc_el!(RHS, q, connijk, iel, ngl,
                                   Je, dξdx, dξdy, dξdz, dηdx, dηdy, dηdz,
-                                  dψ, ω, μ, gξ, gη, neqs)
+                                  dψ, ω, μ, gξ, gη, neqs,
+                                  ds === nothing ? one(TF) : ds.ν[iel])
     end
 
     #
@@ -401,11 +424,15 @@ end
 #---------------------------------------------------------------------------------
 function _sphere_visc_el!(RHS::AbstractMatrix{TF}, q, connijk, iel::Int, ngl::Int,
                           Je, dξdx, dξdy, dξdz, dηdx, dηdy, dηdz,
-                          dψ, ω, μ::AbstractVector{TF}, gξ, gη, neqs::Int) where {TF}
+                          dψ, ω, μ::AbstractVector{TF}, gξ, gη, neqs::Int,
+                          scale = one(TF)) where {TF}
 
     @inbounds for ieq = 1:neqs
 
-        ν = μ[ieq]
+        # scale is the element's DynSGS ν_e (sphere_dsgs.jl), and μ then the
+        # per-equation multipliers; 1 on the constant-ν path, where μ·1 is μ
+        # to the bit
+        ν = μ[ieq]*TF(scale)
         ν > zero(TF) || continue
 
         #--- ν ∇ₛq at every node of the element, in the contravariant basis

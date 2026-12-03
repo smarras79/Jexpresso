@@ -1350,6 +1350,9 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     #                      also holds after the :μ multipliers, so that one above 1 cannot pass it (in 3D,
     #                      where only the conserved form exists, always; the explicit ν, η of
     #                      :mhd_dissipation are added after it in both).
+    #                      DSGS_SW on the spherical shell (sphere_dsgs.jl): Δx is the element's viscous
+    #                      length instead, read off its own viscous operator (the smallest gap on a
+    #                      square element, shorter on a sheared one), and the default is 0.15.
     #   :dsgs_eta_flow_cap  DSGS_MHD 2D, element form: the coefficient of the B slots capped at
     #                      C_max Δ ‖v‖∞,e (the flow speed: the first-order diffusivity of a field carried
     #                      by v) instead of C_max Δ (‖v‖ + c_f)∞,e, which at a coronal current sheet is a
