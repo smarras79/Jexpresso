@@ -216,8 +216,9 @@ function build_sphere_wetdry(inputs, ::Type{T}; verbose::Bool=true) where {T}
     hmin >= zero(T) || error(":swe_hmin must be nonnegative")
     umax >= zero(T) || error(":swe_umax must be nonnegative")
     conserve = get(inputs, :swe_conserve_volume, false) == true
-    verbose && @printf(" #   wet/dry limiter: h >= %g m, |u| <= %g m/s, volume conservation %s\n",
-                       hmin, umax, conserve ? "ON" : "OFF")
+    verbose && @printf(" #   wet/dry limiter: h >= %g m, %s, volume conservation %s\n",
+                       hmin, umax > zero(T) ? @sprintf("|u| <= %g m/s", umax) : "no velocity cap",
+                       conserve ? "ON" : "OFF")
     return St_sphere_wetdry(T(g*hmin), g, umax, conserve, 0, 0,
                             T(Inf), zero(T), zero(T))
 end
