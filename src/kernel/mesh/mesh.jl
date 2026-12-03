@@ -3834,7 +3834,10 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     # and blend the correction into the element interiors. This is the 2D
     # counterpart of project_nodes_to_shell! above; it needs the boundary-edge
     # tables and connijk, which is why it runs here and not up with the
-    # add_high_order_nodes_* calls. No-op unless :exact_geometry is set.
+    # add_high_order_nodes_* calls. On the spherical shell it runs after that
+    # projection and snaps a boundary along a parallel of latitude (a great
+    # circle is exact by then), putting the nodes it moves back on the sphere.
+    # No-op unless :exact_geometry is set.
     snap_nodes_to_exact_geometry!(mesh, lgl, inputs, mesh.SD)
 
     if (inputs[:extra_dimensions] > 0)

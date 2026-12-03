@@ -35,7 +35,9 @@
 #      FLOWING state, and the filtered state.
 #
 # The fixture is the North Atlantic 100 km grid that the NorthAtlanticTsunami
-# and NorthAtlanticReducedGravity cases read: a curved shell with coastlines.
+# and NorthAtlanticReducedGravity cases read: a curved shell with coastlines,
+# with its 65N wall snapped onto the parallel as the NorthAtlanticReducedGravity
+# deck does (:exact_geometry), so the snap's exchange between ranks is covered.
 #---------------------------------------------------------------------------------
 
 using Test
@@ -81,6 +83,7 @@ function basin_inputs(lxy::Bool)
         :sphere_metrics       => :curl_invariant,
         :lsphere_walls        => true,
         :sphere_wall_normals  => :consistent,
+        :exact_geometry       => Dict("north" => (:latitude, 65.0)),   # as the deck
         :lvisc                => true,
         :μ                    => 300.0,
         :ivisc_equations      => [2, 3, 4],

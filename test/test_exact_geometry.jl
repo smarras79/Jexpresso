@@ -59,6 +59,14 @@
 #   6. The circle fit accepts a circle and REFUSES a straight boundary. The fit
 #      is what runs when a deck writes `:circle` without coordinates, and a
 #      silent bad fit would deform the grid onto a shape nobody asked for.
+#
+#   7. THE SPHERICAL SHELL, on a latitude-longitude patch built the way
+#      project_nodes_to_shell! leaves a shell grid: a side along a parallel of
+#      latitude lands on it to round-off, every node stays on the sphere, the
+#      boundary nodes keep their meridians, (lon, lat) follow the nodes, the
+#      rest of the grid is bit-for-bit unmoved, and the side converges at the
+#      isoparametric rate instead of the O(h²) of the great-circle arcs that
+#      the radial projection alone leaves. The same refusals and fold check.
 #---------------------------------------------------------------------------------
 
 using Test
@@ -75,6 +83,7 @@ module MPI                                  # serial stand-in: Allreduce is iden
     struct Op; f::Function; end
     const SUM = Op(+); const MIN = Op(min); const MAX = Op(max)
     Comm_rank(c) = 0
+    Comm_size(c) = 1
     Allreduce(x, ::Op, c) = x
 end
 get_mpi_comm() = nothing
@@ -95,6 +104,13 @@ mutable struct St_mesh
     SD::Any
     msg_suppress::Bool
     xmin::Float64; xmax::Float64; ymin::Float64; ymax::Float64
+    # the spherical shell: a 2D grid (nsd = 2, NSD_2D) on a surface in 3D, with
+    # its nodes already on the sphere and (lon, lat) filled, as
+    # project_nodes_to_shell! leaves them; flat grids keep the defaults
+    z::Vector{Float64}
+    lmanifold::Bool
+    radius::Float64
+    lon::Vector{Float64}; lat::Vector{Float64}
 end
 
 include(joinpath(@__DIR__, "..", "src", "kernel", "mesh", "exact_geometry.jl"))
@@ -179,7 +195,8 @@ function build_annulus(N, nr, nt; Rout = 0.6)
                    collect(reshape(bdy_p, ngl, nbdy)'),
                    Union{Nothing,String}["circle" for _ = 1:nbdy], bdy_e,
                    NSD_2D(), true,
-                   minimum(xs), maximum(xs), minimum(ys), maximum(ys))
+                   minimum(xs), maximum(xs), minimum(ys), maximum(ys),
+                   zeros(length(xs)), false, 0.0, Float64[], Float64[])
     return mesh, LGL(ξ)
 end
 
@@ -253,6 +270,119 @@ function boundary_error(N, nt; curved, nr = 2)
         end
     end
     return worst
+end
+
+
+#---------------------------------------------------------------------------------
+# THE SPHERICAL SHELL. A longitude-latitude patch of nλ x nφ quads on the sphere
+# of radius RS, λ1 <= λ <= λ2 and φ1 <= φ <= φ2 (degrees), built the way
+# mod_mesh_read_gmsh! builds a shell grid: linear vertices ON the sphere, LGL
+# nodes interpolated on the straight (chordal) quad in 3D, and every node then
+# pushed radially back onto the sphere, which is what project_nodes_to_shell!
+# does. Index i runs east, j north. Its four sides are tagged "south" (φ1),
+# "north" (φ2), "west" (λ1) and "east" (λ2).
+#
+# After that radial snap a side along a GREAT circle — a meridian, or the
+# equator — is already exact: the chord between two of its vertices lies in the
+# plane of the great circle, and so does every radial projection of it. A
+# parallel other than the equator is a SMALL circle; its chords project onto
+# great-circle arcs that bow poleward of it, which is the defect the "north"
+# side carries and :exact_geometry => (:latitude, φ2) removes.
+#
+# Nodes are numbered on the global (nλ N + 1) x (nφ N + 1) lattice, so shared
+# nodes are shared by construction, not by a floating-point de-duplication.
+#---------------------------------------------------------------------------------
+const RS, PHI1, PHI2 = 6.37122e6, 20.0, 65.0        # the sphere and the patch every test below uses
+
+function build_shell_patch(N, nλ, nφ; λ1 = -80.0, λ2 = -10.0, φ1 = PHI1, φ2 = PHI2)
+    ngl = N + 1
+    ξ   = lgl_nodes(N)
+    nI  = nλ*N + 1; nJ = nφ*N + 1
+    npoin = nI*nJ
+    node(I, J) = J*nI + I + 1                        # 0-based lattice -> node number
+    xs = zeros(npoin); ys = zeros(npoin); zs = zeros(npoin)
+    vert(λ, φ) = (RS*cosd(φ)*cosd(λ), RS*cosd(φ)*sind(λ), RS*sind(φ))
+    λv(a) = λ1 + (λ2 - λ1)*a/nλ
+    φv(b) = φ1 + (φ2 - φ1)*b/nφ
+
+    connijk = zeros(Int, nλ*nφ, ngl, ngl)
+    bdy_p = Vector{Int}[]; bdy_t = Union{Nothing,String}[]; bdy_e = Int[]
+    iel = 0
+    for b = 0:nφ-1, a = 0:nλ-1
+        iel += 1
+        V = (vert(λv(a), φv(b)),   vert(λv(a+1), φv(b)),
+             vert(λv(a+1), φv(b+1)), vert(λv(a), φv(b+1)))
+        for j = 1:ngl, i = 1:ngl
+            p = node(a*N + i - 1, b*N + j - 1)
+            connijk[iel, i, j] = p
+            u = (ξ[i] + 1)/2; v = (ξ[j] + 1)/2
+            P = ntuple(c -> (1-u)*(1-v)*V[1][c] + u*(1-v)*V[2][c] +
+                            u*v*V[3][c] + (1-u)*v*V[4][c], 3)        # on the chord
+            s = RS/sqrt(P[1]^2 + P[2]^2 + P[3]^2)                    # radial snap
+            xs[p] = s*P[1]; ys[p] = s*P[2]; zs[p] = s*P[3]
+        end
+        for (onside, tag, f) in ((b == 0,      "south", k -> connijk[iel, k, 1]),
+                                 (b == nφ - 1, "north", k -> connijk[iel, k, ngl]),
+                                 (a == 0,      "west",  k -> connijk[iel, 1, k]),
+                                 (a == nλ - 1, "east",  k -> connijk[iel, ngl, k]))
+            onside || continue
+            push!(bdy_p, [f(k) for k = 1:ngl]); push!(bdy_t, tag); push!(bdy_e, iel)
+        end
+    end
+
+    nbdy = length(bdy_e)
+    mesh = St_mesh(2, N, ngl, npoin, nλ*nφ, nbdy, xs, ys, connijk,
+                   collect(permutedims(reduce(hcat, bdy_p))), bdy_t, bdy_e,
+                   NSD_2D(), true,
+                   minimum(xs), maximum(xs), minimum(ys), maximum(ys),
+                   zs, true, RS, atan.(ys, xs), asin.(clamp.(zs ./ RS, -1.0, 1.0)))
+    return mesh, LGL(ξ)
+end
+
+snap_shell!(mesh, lgl, spec; extra = Dict{Symbol,Any}()) =
+    snap_nodes_to_exact_geometry!(mesh, lgl,
+        merge(Dict{Symbol,Any}(:exact_geometry => spec), extra), mesh.SD)
+
+latitude(m, p) = atand(m.z[p], hypot(m.x[p], m.y[p]))
+tagged(m, tag) = [ie for ie = 1:m.nedges_bdy if m.bdy_edge_type[ie] == tag]
+edge_nodes(m, tag) = unique(vec(m.poin_in_bdy_edge[tagged(m, tag), :]))
+
+# The surface Jacobian J = r̂·(x_ξ × x_η) at every node of one element: the
+# signed area element of the degree-N interpolant, which is what
+# build_sphere_metrics computes (v̂·(a_ξ × a_η) with v̂ = x̂) and what folds
+# when it changes sign.
+function shell_jacobian(m, iel, D)
+    ngl = m.ngl; J = zeros(ngl, ngl)
+    for j = 1:ngl, i = 1:ngl
+        a = zeros(3); b = zeros(3)
+        for k = 1:ngl
+            p = m.connijk[iel, k, j]; a .+= D[i,k] .* [m.x[p], m.y[p], m.z[p]]
+            q = m.connijk[iel, i, k]; b .+= D[j,k] .* [m.x[q], m.y[q], m.z[q]]
+        end
+        p = m.connijk[iel, i, j]; r = [m.x[p], m.y[p], m.z[p]]
+        J[i,j] = dot(r, cross(a, b))/norm(r)
+    end
+    return J
+end
+
+# Sup distance, relative to RS, between the "north" side as the solver sees it
+# (the degree-N interpolant through its nodes, sampled densely) and the
+# parallel φ = PHI2.
+function shell_boundary_error(N, nλ; curved)
+    m, l = build_shell_patch(N, nλ, 2)
+    curved && snap_shell!(m, l, Dict("north" => (:latitude, PHI2)))
+    ρ0 = RS*cosd(PHI2); z0 = RS*sind(PHI2)
+    worst = 0.0
+    for ie in tagged(m, "north")
+        ps = m.poin_in_bdy_edge[ie, :]
+        px = m.x[ps]; py = m.y[ps]; pz = m.z[ps]
+        for s in range(-1, 1; length = 201)
+            X, Y = eval_edge(l.ξ, px, py, s)
+            Z, _ = eval_edge(l.ξ, pz, pz, s)
+            worst = max(worst, hypot(hypot(X, Y) - ρ0, Z - z0))
+        end
+    end
+    return worst/RS
 end
 
 
@@ -540,5 +670,171 @@ end
         @test worst_exact < 1.0e-4          # tangent of the isoparametric edge
         @test worst_2pt   > 1.0e-2          # the two-point normal it replaces
         @test worst_2pt   > 50*worst_exact
+    end
+
+    #-----------------------------------------------------------------------------
+    # THE SPHERICAL SHELL. Same construction, on x, y, z, with every node the
+    # blend moved put back on the sphere and (lon, lat) refreshed.
+    #-----------------------------------------------------------------------------
+    @testset "spherical shell: parallels of latitude" begin
+        N = 4
+        D = lagrange_nodal_derivative_matrix(lgl_nodes(N))
+        vertices(m, tag) = begin
+            xs = Float64[]; ys = Float64[]; zs = Float64[]
+            for ie in tagged(m, tag), k in (1, m.ngl)
+                p = m.poin_in_bdy_edge[ie, k]; push!(xs, m.x[p]); push!(ys, m.y[p]); push!(zs, m.z[p])
+            end
+            (xs, ys, zs)
+        end
+        on_sphere(m) = maximum(abs(hypot(m.x[p], m.y[p], m.z[p]) - RS) for p = 1:m.npoin)/RS
+
+        @testset "great circles are exact already, the parallel is not" begin
+            # The radial snap of project_nodes_to_shell! leaves nothing to do on
+            # a meridian or on the equator ...
+            m, _ = build_shell_patch(N, 6, 2; φ1 = 0.0)
+            @test maximum(abs(m.z[p]) for p in edge_nodes(m, "south"))/RS < 1.0e-15
+            @test maximum(abs(atand(m.y[p], m.x[p]) + 80.0) for p in edge_nodes(m, "west")) < 1.0e-12
+            # ... and puts the sides of a small circle on great-circle arcs that
+            # bow poleward of it.
+            @test maximum(latitude(m, p) for p in edge_nodes(m, "north")) - PHI2 > 0.05
+        end
+
+        @testset "latitude fit" begin
+            m, _ = build_shell_patch(N, 6, 3)
+            xs, ys, zs = vertices(m, "north")
+            fit = _fit_latitude_mpi(xs, ys, zs, nothing)
+            @test fit !== nothing
+            @test fit[1] ≈ PHI2 atol = 1.0e-12
+            @test fit[2] < 1.0e-14
+            sh = _resolve_shell_shape("north", :latitude, xs, ys, zs, RS, nothing, 0, true)
+            @test sh isa ExactLatitude
+            @test sh.lat ≈ PHI2 atol = 1.0e-12
+            # A meridian is not a parallel: the fit must refuse it rather than
+            # pull the side onto the mean latitude of its vertices.
+            xw, yw, zw = vertices(m, "west")
+            @test _resolve_shell_shape("west", :latitude, xw, yw, zw, RS, nothing, 0, true) === nothing
+            @test _fit_latitude_mpi(Float64[], Float64[], Float64[], nothing) === nothing
+            # the stated form is taken as given
+            st = _resolve_shell_shape("west", (:latitude, 30.0), xw, yw, zw, RS, nothing, 0, true)
+            @test st isa ExactLatitude && st.lat == 30.0 && st.R == RS
+        end
+
+        @testset "snapped onto the parallel, still on the sphere" begin
+            m, l = build_shell_patch(N, 6, 3)
+            x0, y0, z0 = copy(m.x), copy(m.y), copy(m.z)
+            north = edge_nodes(m, "north")
+            off_before = maximum(abs(latitude(m, p) - PHI2) for p in north)
+            snap_shell!(m, l, Dict("north" => (:latitude, PHI2)))
+            off_after  = maximum(abs(latitude(m, p) - PHI2) for p in north)
+
+            @test off_before > 0.05                     # the chord defect is real
+            @test deg2rad(off_after) < 1.0e-14          # gone: < 0.1 µm on the Earth
+            @test on_sphere(m) < 1.0e-15                # the blend moved nothing off it
+            # each boundary node slid along its own meridian
+            @test maximum(abs(atan(m.y[p], m.x[p]) - atan(y0[p], x0[p])) for p in north) < 1.0e-14
+            # (lon, lat) follow the nodes that moved
+            @test maximum(abs(m.lat[p] - asin(m.z[p]/RS)) for p = 1:m.npoin) < 1.0e-14
+            @test maximum(abs(m.lon[p] - atan(m.y[p], m.x[p])) for p = 1:m.npoin) < 1.0e-14
+
+            @testset "grid stays conforming" begin
+                # The vertices were on the parallel, so only the interior nodes
+                # of the boundary row move: everything else, the vertices and
+                # the sides the boundary elements share, is bit-for-bit unmoved.
+                touched = Set(m.bdy_edge_in_elem[ie] for ie in tagged(m, "north"))
+                for iel = 1:m.nelem, j = 1:m.ngl, i = 1:m.ngl
+                    p = m.connijk[iel, i, j]
+                    unmoved = (m.x[p], m.y[p], m.z[p]) == (x0[p], y0[p], z0[p])
+                    if !(iel in touched) || i in (1, m.ngl) || j == 1
+                        @test unmoved
+                    end
+                end
+                @test any(p -> m.z[p] != z0[p], north)
+            end
+
+            @testset "no element folds" begin
+                for iel = 1:m.nelem
+                    @test minimum(shell_jacobian(m, iel, D)) > 0.0
+                end
+            end
+        end
+
+        @testset "refined boundary: vertices off the parallel" begin
+            # h-refinement puts every other boundary vertex at the radial
+            # projection of a chord midpoint: on the great circle through its
+            # neighbours, poleward of the parallel. Reproduced by sliding
+            # alternate northern vertices up their meridians.
+            m, l = build_shell_patch(N, 6, 3)
+            moved = Int[]
+            for (n, ie) in enumerate(tagged(m, "north"))
+                isodd(n) || continue
+                p = m.poin_in_bdy_edge[ie, 1]
+                push!(moved, p)
+                λ = atan(m.y[p], m.x[p]); φ = PHI2 + 0.05
+                m.x[p] = RS*cosd(φ)*cos(λ); m.y[p] = RS*cosd(φ)*sin(λ); m.z[p] = RS*sind(φ)
+            end
+            @test length(moved) == 3
+
+            # (a) the fit refuses the corrupted cloud ...
+            xs, ys, zs = vertices(m, "north")
+            @test _resolve_shell_shape("north", :latitude, xs, ys, zs, RS, nothing, 0, true) === nothing
+            # (b) ... the stated parallel fixes the side, vertices included ...
+            snap_shell!(m, l, Dict("north" => (:latitude, PHI2)))
+            @test maximum(abs(latitude(m, p) - PHI2) for p in edge_nodes(m, "north")) < 1.0e-12
+            @test all(p -> abs(latitude(m, p) - PHI2) < 1.0e-12, moved)
+            @test on_sphere(m) < 1.0e-15
+            @test maximum(abs(m.lat[p] - asin(m.z[p]/RS)) for p in moved) < 1.0e-14
+            # (c) ... and the grid is valid (conformity is asserted inside).
+            for iel = 1:m.nelem
+                @test minimum(shell_jacobian(m, iel, D)) > 0.0
+            end
+        end
+
+        @testset "boundary geometry converges at the isoparametric rate" begin
+            # The great-circle arcs miss the parallel by O(h²) whatever N is;
+            # snapped, the degree-N side is at least O(h^{N+1}).
+            for n in (3, 4)
+                es = [shell_boundary_error(n, nλ; curved = false) for nλ in (8, 16)]
+                ec = [shell_boundary_error(n, nλ; curved = true)  for nλ in (8, 16)]
+                @test log2(es[1]/es[2]) ≈ 2.0 atol = 0.1
+                @test log2(ec[1]/ec[2]) >= n + 0.8
+                @test ec[2] < es[2]/1.0e2
+            end
+        end
+
+        @testset "no-op when the tag is absent" begin
+            m, l = build_shell_patch(N, 4, 2)
+            x0, y0, z0 = copy(m.x), copy(m.y), copy(m.z)
+            snap_shell!(m, l, Dict("typo" => :latitude))
+            snap_shell!(m, l, Dict("typo" => (:latitude, PHI2)))
+            @test m.x == x0 && m.y == y0 && m.z == z0
+        end
+
+        @testset "misuse is an error, not a deformed grid" begin
+            m, l = build_shell_patch(N, 4, 2)
+            # flat shapes on the sphere, and a parallel that is not one
+            @test_throws ErrorException snap_shell!(m, l, Dict("north" => :circle))
+            @test_throws ErrorException snap_shell!(m, l, Dict("north" => (:circle, 0.0, 0.0, 1.0)))
+            @test_throws ErrorException snap_shell!(m, l, Dict("north" => (:latitude, 95.0)))
+            # nodes left on the chords
+            @test_throws ErrorException snap_shell!(m, l, Dict("north" => (:latitude, PHI2));
+                                  extra = Dict{Symbol,Any}(:lproject_to_sphere => false))
+            # a surface project_nodes_to_shell! did not recognise as a sphere
+            m2, l2 = build_shell_patch(N, 4, 2); m2.radius = 0.0; m2.lat = Float64[]
+            @test_throws ErrorException snap_shell!(m2, l2, Dict("north" => (:latitude, PHI2)))
+            # a parallel on a flat grid
+            mf, lf = build_annulus(4, 2, 16)
+            @test_throws ErrorException curve!(mf, lf; shape = :latitude)
+            @test_throws ErrorException curve!(mf, lf; shape = (:latitude, 10.0))
+        end
+
+        @testset "a fold is caught, not shipped" begin
+            # One element 120° wide and 0.1° tall: its northern side bows 12°
+            # poleward of the parallel, past its own southern side, so pulling
+            # it back turns the element inside out.
+            @test_throws ErrorException begin
+                m, l = build_shell_patch(4, 1, 1; λ1 = -60.0, λ2 = 60.0, φ1 = 64.9, φ2 = 65.0)
+                snap_shell!(m, l, Dict("north" => (:latitude, 65.0)))
+            end
+        end
     end
 end

@@ -1016,11 +1016,12 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
                          " is not recognised. Use :none or one of ", CUBED_SPHERE_MAPS, "."))
     end
     #
-    #   :exact_geometry    2D ONLY. Curve the high-order nodes of the named
-    #                      boundaries onto the exact shape the .geo defined,
-    #                      instead of leaving them on the straight-sided chords
-    #                      gmsh wrote. See src/kernel/mesh/exact_geometry.jl for
-    #                      the construction (isoparametric boundary + Gordon-Hall
+    #   :exact_geometry    2D ONLY (flat, or the spherical shell). Curve the
+    #                      high-order nodes of the named boundaries onto the
+    #                      exact shape the .geo defined, instead of leaving them
+    #                      on the straight-sided chords gmsh wrote. See
+    #                      src/kernel/mesh/exact_geometry.jl for the
+    #                      construction (isoparametric boundary + Gordon-Hall
     #                      blend) and why it is the one Kopriva (2006) sanctions.
     #
     #                      Absent (the default) nothing is curved and every case
@@ -1035,6 +1036,18 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     #                        Dict("circle_boundary" => (:circle, 1.0, 0.0, 0.2))
     #                                centre and radius stated outright.
     #
+    #                      On a spherical-shell grid the shape is a parallel of
+    #                      latitude instead. (A great circle — a meridian, the
+    #                      equator — needs no entry: the radial projection onto
+    #                      the sphere already makes it exact.)
+    #
+    #                        Dict("north" => :latitude)
+    #                                latitude FITTED from the boundary vertices,
+    #                                and refused if they are not on one parallel.
+    #
+    #                        Dict("north" => (:latitude, 65.0))
+    #                                latitude (degrees north) stated outright.
+    #
     #                      The grid must still resolve the curvature: an element
     #                      thinner than the sagitta of its own boundary arc folds,
     #                      and exact_geometry.jl stops the run rather than hand a
@@ -1046,12 +1059,16 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
             error(string(" # ERROR mod_inputs.jl: :exact_geometry must be a Dict of ",
                          "\"boundary tag\" => shape, got ", typeof(_eg), "."))
         for (_tag, _sh) in _eg
-            _ok = _sh === :circle ||
+            _ok = _sh === :circle || _sh === :latitude ||
                   (_sh isa Tuple && length(_sh) == 4 && _sh[1] === :circle &&
-                   all(v -> v isa Real, _sh[2:4]) && _sh[4] > 0)
+                   all(v -> v isa Real, _sh[2:4]) && _sh[4] > 0) ||
+                  (_sh isa Tuple && length(_sh) == 2 && _sh[1] === :latitude &&
+                   _sh[2] isa Real && abs(_sh[2]) < 90)
             _ok || error(string(" # ERROR mod_inputs.jl: :exact_geometry[\"", _tag,
-                                "\"] => ", _sh, " is not a shape I know. Use :circle ",
-                                "(fitted) or (:circle, xc, yc, r) with r > 0."))
+                                "\"] => ", _sh, " is not a shape I know. On a flat grid ",
+                                "use :circle (fitted) or (:circle, xc, yc, r) with r > 0; ",
+                                "on a spherical shell :latitude (fitted) or (:latitude, φ0) ",
+                                "with -90 < φ0 < 90."))
         end
     end
     #

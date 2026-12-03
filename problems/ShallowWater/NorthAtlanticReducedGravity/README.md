@@ -12,6 +12,16 @@ and southern basin edges are solid walls. Positivity, velocity limiting, and
 global volume redistribution are enabled so that the thin active layer can be
 followed through the full spin-up without silently crossing zero depth.
 
+The northern edge is the parallel 65N, a small circle. The radial projection
+that puts the high-order nodes on the sphere leaves those of a straight-sided
+edge on the great-circle arc between its two vertices: exact for the southern
+edge, which is the equator, but up to 454 m poleward of 65N for the northern
+one, which then meets the parallel at up to 1 degree at every vertex. The deck
+therefore snaps the northern wall onto the parallel
+(`:exact_geometry => Dict("north" => (:latitude, 65.0))`, see
+`src/kernel/mesh/exact_geometry.jl`). The coastlines are polylines through
+data points and are left as they are.
+
 ## Wind data and provenance
 
 The case reads `data/raw/m01.12`, the original ASCII wind-stress archive from

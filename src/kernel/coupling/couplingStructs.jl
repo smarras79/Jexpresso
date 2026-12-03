@@ -228,7 +228,12 @@ const _CACHE_FINGERPRINT_KEYS = (
 # owned-cells-only models as :lxy_partition => true, on a p4est (Morton-curve)
 # cell partition. Caches written before carry the duplicated elements and must
 # be rebuilt.
-const _CACHE_SCHEMA_VERSION = 5
+# v6: :exact_geometry exchanges the displacement of a snapped boundary vertex
+# between ranks, so that an element touching the curved boundary only at that
+# vertex, on another rank, is blended with it. A parallel cache of a grid whose
+# snap moved vertices (an h-refined grid, or a wall the grid file states only
+# to about a metre) can carry the torn version and must be rebuilt.
+const _CACHE_SCHEMA_VERSION = 6
 
 # Signature of the field sets of the structs that get serialized into the
 # caches (St_mesh in the mesh cache, St_metrics in the SEM cache).

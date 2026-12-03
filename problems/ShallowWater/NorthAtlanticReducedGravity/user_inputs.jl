@@ -71,6 +71,11 @@ function user_inputs()
         :lstop_on_bad_grid     => false, # M4 assumes a full sphere, not this basin
         :lsphere_walls         => true,
         :sphere_wall_normals   => :consistent,
+        # The 65N wall is a parallel, a small circle: projected radially, its
+        # high-order nodes sit on great-circle arcs that bow up to 454 m
+        # poleward of it. Snap them onto the parallel. The equator ("south") is
+        # a great circle and the coast a data polyline: neither needs an entry.
+        :exact_geometry        => Dict("north" => (:latitude, 65.0)),
         # false: p4est partition (Morton curve, equal blocks): balanced on this
         # basin. true: x-y columns, 2x the ideal load on one rank at 8 ranks.
         :lxy_partition         => false,
