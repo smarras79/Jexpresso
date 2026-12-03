@@ -7,7 +7,7 @@
 #SBATCH --account=smarras
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=64
-#SBATCH --time=71:59:00
+#SBATCH --time=10:59:00
 #SBATCH --mem-per-cpu=4000M
 
 module load Julia/1.11.9
@@ -34,4 +34,4 @@ export JULIA_PKG_PRECOMPILE_AUTO=0  # ranks must never attempt to precompile
 #mpirun -np 64 julia --project=. src/Jexpresso.jl CompEuler ffs_step
 #mpirun -np 512 julia --project=. src/Jexpresso.jl MHD orszagTangBormanis2024
 #mpirun -np 64 julia --project=. src/Jexpresso.jl MHD fluxEmergenceSon2025DSG
-mpirun -np 64 julia --project=. src/Jexpresso.jl ShallowWater ReducedGravity_entrain
+mpirun -np 64 julia --project=. src/Jexpresso.jl ShallowWater NorthAtlanticReducedGravity

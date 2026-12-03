@@ -1,7 +1,7 @@
 function user_inputs()
 
     day = 86400.0 # seconds in a day
-    year = 36.0*day #360.0 * day # seconds in a 360-day model year
+    year = 360.0 * day # seconds in a 360-day model year
 
     inputs = Dict(
         #-----------------------------------------------------------------------
