@@ -110,6 +110,27 @@ function sphere_cfl_dt(q::AbstractMatrix{TF}, mesh::St_mesh,
     return Δt
 end
 
+#
+# The advective Courant number Δt max(|u| + √φ)/Δmin of a state: what the step
+# is actually running at, by the definition sphere_cfl_dt chooses Δt with. For
+# the diagnostics, so unlike sphere_cfl_dt it never stops the run: a node with
+# φ ≤ 0 makes it Inf (and a non-finite state NaN). Collective.
+#
+function sphere_cfl_number(q::AbstractMatrix{TF}, mesh::St_mesh,
+                           metrics::St_sphere_metrics{TF}, Δt::Real) where {TF}
+    npoin::Int = Int(mesh.npoin)
+    cmax = zero(TF)
+    @inbounds for ip = 1:npoin
+        φ = q[ip,1]
+        c = φ > 0 ? sqrt(q[ip,2]^2 + q[ip,3]^2 + q[ip,4]^2)/φ + sqrt(φ) :
+                    (isnan(φ) ? φ : TF(Inf))
+        cmax = max(cmax, c)
+    end
+    comm = get_mpi_comm()
+    MPI.Comm_size(comm) > 1 && (cmax = MPI.Allreduce(cmax, MPI.MAX, comm))
+    return Float64(Δt*cmax/metrics.Δmin)
+end
+
 
 #---------------------------------------------------------------------------------
 # Conserved quantities and the constraint drift.
@@ -528,7 +549,10 @@ function (mon::St_sphere_monitor)(integrator)
                 hmin = MPI.Allreduce(hmin, min, comm)
                 umax = MPI.Allreduce(umax, max, comm)
             end
-            mon.verbose && @printf(" #   t = %.1f s: min(h) = %.8g m, max|u| = %.8g m/s\n", t, hmin, umax)
+            # the Courant number the step is running at now (collective)
+            cflnow = sphere_cfl_number(u, mon.mesh, mon.metrics, integrator.dt)
+            mon.verbose && @printf(" #   t = %.1f s (%.3f d): min(h) = %.8g m, max|u| = %.8g m/s, CFL = %.3f\n",
+                                   t, t/86400, hmin, umax, cflnow)
         end
         if mon.verbose
             @printf(" #   step %6d  t = %10.1f s (%6.3f d)  δmass/mass = %9.2e  δE/E = %9.2e  |(φu)·x̂| = %9.2e  max|ζ| = %9.3e  max|ζ-ζ₀| = %9.3e%s\n",
@@ -672,11 +696,16 @@ function _sphere_march!(mesh::St_mesh,
     outdt  = nout > 0 ? (tend - t)/nout : Inf
     nprint = Int(get(inputs, :ndiagnostics_prints, max(1, nsteps ÷ 20)))
 
+    # With a fixed Δt (:lcfl_dt => false) :cfl plays no part: report the Courant
+    # number that Δt gives on the starting state instead (collective).
+    cfl0 = lcfl ? cfl : sphere_cfl_number(q.qn, mesh, metrics, Δt)
+
     if verbose
         println(" # ")
         println(" # TIME INTEGRATION (", nameof(typeof(alg)), ", projection every stage) ..........")
-        @printf(" #   Δt = %.4f s ; %d steps to t = %.1f s (%.3f days) ; CFL = %.2f\n",
-                Δt, nsteps, tend, tend/86400, cfl)
+        @printf(" #   Δt = %.4f s%s ; %d steps to t = %.1f s (%.3f days) ; CFL = %.3f%s\n",
+                Δt, lcfl ? "" : " (fixed, :lcfl_dt => false)", nsteps, tend, tend/86400, cfl0,
+                lcfl ? "" : @sprintf(" at the start (Δt max(|u| + √φ)/Δmin, Δmin = %.4g m)", metrics.Δmin))
         println(" #   filter: ", sp.lfilter ? "ON" : "OFF")
         if sp.lvisc
             @printf(" #   artificial viscosity: ON, ν = [%s] m²/s per equation\n",
