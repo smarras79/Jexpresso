@@ -969,14 +969,18 @@ function init_filter(nop,xgl,mu_x,mesh,inputs, rank; basis = nothing)
     #                  values, keep all degree < N polynomials, and be non-increasing at once.
     if nop+1 == mesh.ngl
         basis = lowercase(string(get(inputs, :filter_basis, "legendre")))
-        if basis == "legendre"
+        if basis == "legendre" || basis == "orthogonal"
             leg2 .= leg
+        elseif basis == "orthogonal_xy"
+            # hierarchical matrices here; set_filter_xy! builds the per-element
+            # orthogonal-horizontal / hierarchical-vertical pair on top of them
+            rank == 0 && println(" # filter basis: orthogonal_xy (orthogonal Legendre horizontally, hierarchical vertically, per element)")
         elseif basis == "hierarchical"
             rank == 0 && @warn "filter_basis = \"hierarchical\": this filter is not energy-non-increasing and can destabilise forced flows; \"legendre\" is recommended."
         else
-            error("Unknown :filter_basis = \"$basis\" (use \"legendre\" or \"hierarchical\")")
+            error("Unknown :filter_basis = \"$basis\" (use \"legendre\", \"hierarchical\", \"orthogonal\" or \"orthogonal_xy\")")
         end
-        rank == 0 && println(" # filter basis: ", basis)
+        basis == "orthogonal_xy" || rank == 0 && println(" # filter basis: ", basis)
     end
     #### Compute Inverse Matrix
     leg_inv = zeros(Float128,nop+1,nop+1)
