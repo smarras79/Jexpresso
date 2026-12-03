@@ -185,30 +185,35 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
        inputs[:lwall_model] = false
     end
 
-    # Default to the rank-0-read + MPI.bcast mesh path on every platform.
-    # The alternative — `GmshDiscreteModel(parts, file)` in the
-    # `lxy_partition=false` branch of `mod_mesh_read_gmsh!` — goes
-    # through GridapGmsh's "distributed" constructor, which (depending
-    # on the release) parses the .msh file on every rank: nparts × file
-    # I/O, nparts × gmsh parses, nparts × peak GMSH memory. On a laptop
-    # with a non-trivial mesh that adds minutes to pre-processing
-    # before the time-loop even starts.
+    # :lxy_partition chooses how the cells of a gmsh grid are divided
+    # among the MPI ranks; nothing else. Both values read the .msh once
+    # on rank 0, broadcast it, and give every rank its OWNED cells only
+    # (je_DiscreteModel, Geom.jl):
     #
-    # Originally this was macOS-only because the parallel constructor
-    # SIGBUSes on Apple Silicon + Open MPI. The serial-read + bcast
-    # path has since been the macOS default with no issues, so make it
-    # the default on Linux too. Users who need a different partition
-    # strategy can still opt out by setting `:lxy_partition => false`
-    # in their user_inputs.jl.
+    #   true   x-y COLUMNS. _compute_xy_partition (mesh.jl) bins cells
+    #          into a uniform nx × ny grid by centroid so each rank owns
+    #          a rectangular block of the bounding box. That partition is
+    #          what a 1D-implicit scheme (IMEX, HEVI) needs, since a
+    #          vertical column has to live on one rank, and it is the only
+    #          thing it is for.
     #
-    # WHAT THIS FLAG ALSO DOES, AND WHY THE DEFAULT IS STILL `true`.
-    # The `true` branch does not only choose the READ strategy above; it
-    # also imposes a COLUMNAR x-y CELL PARTITION, because
-    # _compute_xy_partition (mesh.jl) bins cells into a uniform nx × ny
-    # grid by centroid so each rank owns a rectangular block of the
-    # bounding box. That partition is what a 1D-implicit scheme (IMEX,
-    # HEVI) needs, since a vertical column has to live on one rank, and
-    # it is the only thing it is for.
+    #   false  p4est. _compute_p4est_partition (mesh.jl) orders the cells
+    #          along a Morton curve through their centroids and cuts the
+    #          sequence into equal contiguous blocks, as p4est partitions
+    #          a forest: every rank owns floor(N/P) or ceil(N/P) cells on
+    #          any grid, flat, 3D or a curved shell.
+    #
+    # `false` used to call GridapGmsh's distributed constructor
+    # `GmshDiscreteModel(parts, file)` instead. Besides parsing the file
+    # on every rank (and SIGBUSing on Apple Silicon + Open MPI), it gave
+    # each rank a layer of GHOST cells on top of the ones it owns, and
+    # mod_mesh_read_gmsh! integrated them as ordinary elements: every
+    # element near a partition cut was counted on two or three ranks.
+    # The run started cleanly (a state at rest has a zero RHS whatever the
+    # weights) and blew up once the flow developed. Fixed; mesh caches
+    # written before the fix are invalidated (_CACHE_SCHEMA_VERSION 5).
+    #
+    # WHY THE DEFAULT IS STILL `true`.
     #
     # A uniform geometric bin only balances a UNIFORM mesh. Running the
     # same algorithm over three meshes in this repo, max load / ideal:
@@ -226,20 +231,14 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     # such a mesh should set `:lxy_partition => false`; CompEuler/
     # shock_circle_M7 and CompEuler/rampCaoEtAl2021 do.
     #
-    # It ought to be false by DEFAULT — a column partition is a
-    # column-solver choice, not a global one — and it is not, only
-    # because the flag currently carries the read strategy with it.
-    # Flipping it today would move all 123 gmsh-reading decks onto the
-    # distributed constructor, i.e. onto the nparts × parse cost and the
-    # Apple Silicon SIGBUS, and would change the answers of the decks
-    # whose DynSGS norms are partition-dependent (`:dsgs_norms =>
-    # "rank"`: MHD/smoothVortex, ShallowWater/SoliWaveIslandDSGS).
-    #
-    # The fix is to split the two concerns: keep the rank-0 read + bcast
-    # on BOTH branches and let :lxy_partition decide only the
-    # cell_to_part map — which is exactly what the CAVEAT already
-    # standing in the `false` branch of mod_mesh_read_gmsh! proposes.
-    # Once that is done this default should become false.
+    # A column partition is a column-solver choice, not a global one, and
+    # since the flag no longer carries the read strategy with it, `false`
+    # could now be the default. It is left `true` because flipping it
+    # moves every gmsh-reading deck onto a different partition: answers
+    # change at round-off everywhere, and outright in the decks whose
+    # DynSGS norms are partition-dependent (`:dsgs_norms => "rank"`:
+    # MHD/smoothVortex, ShallowWater/SoliWaveIslandDSGS), while column
+    # solvers would have to opt back in. That is a separate decision.
     if(!haskey(inputs, :lxy_partition))
         inputs[:lxy_partition] = true
     end

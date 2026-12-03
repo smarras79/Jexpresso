@@ -222,7 +222,13 @@ const _CACHE_FINGERPRINT_KEYS = (
 # rebuilt.
 # v4: cache identity reworked — per-case paths, adaptive runs never read a
 # cache, struct-shape signature added to the fingerprint.
-const _CACHE_SCHEMA_VERSION = 4
+# v5: :lxy_partition => false no longer goes through GridapGmsh's distributed
+# constructor, whose local models carried a layer of ghost cells that were
+# cached as active elements (duplicated across ranks). It now builds the same
+# owned-cells-only models as :lxy_partition => true, on a p4est (Morton-curve)
+# cell partition. Caches written before carry the duplicated elements and must
+# be rebuilt.
+const _CACHE_SCHEMA_VERSION = 5
 
 # Signature of the field sets of the structs that get serialized into the
 # caches (St_mesh in the mesh cache, St_metrics in the SEM cache).

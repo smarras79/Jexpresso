@@ -113,8 +113,13 @@ An eight-rank 360-day validation at 600 s completed in 538 s. The active layer
 remained positive: the lowest observed diagnostic was about 244 m, and the
 final minimum was 264.9 m. Final maximum speed was 1.03 m/s and relative mass
 drift was 4.29e-12. A 20-rank and a 12-rank launch were also tested, but the
-current mesh partitioner assigned zero elements to at least one rank; eight is
-therefore the practical maximum for this mesh without repartitioning.
+x-y column partition (`:lxy_partition => true`) then assigned zero elements to
+at least one rank (1 of 12, 5 of 20) and already put 2.1 times the ideal load
+on one rank at 8. The deck now uses the p4est partition
+(`:lxy_partition => false`: equal contiguous blocks of a Morton curve through
+the cells), which gives every rank 574-575 of the 4593 elements at 8 ranks,
+382-383 at 12 and 229-230 at 20, so that limit no longer applies. Runs above 8
+ranks have not been repeated since the change.
 
 ## Runs
 

@@ -306,9 +306,10 @@ function user_inputs()
         # 223 and every other rank waits for it. (The same measurement on the
         # uniform ffs_step_M7 mesh gives 1.19-1.27x, and the unstructured
         # ffs_step_M7_round one 1.27-1.36x, which is why it never showed up
-        # there.) The GLOBAL DEFAULT IS STILL true, because the same flag also
-        # selects the mesh-READ strategy — see the note on :lxy_partition in
-        # mod_inputs.jl — so a deck on a graded mesh has to say so itself, as
+        # there.) false is the p4est partition — equal contiguous blocks of a
+        # Morton curve through the cells — balanced on any mesh. The GLOBAL
+        # DEFAULT IS STILL true (the note on :lxy_partition in mod_inputs.jl
+        # says why), so a deck on a graded mesh has to say so itself, as
         # rampCaoEtAl2021 does.
         :lxy_partition        => false,
         #---------------------------------------------------------------------------

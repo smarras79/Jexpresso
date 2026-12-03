@@ -71,7 +71,9 @@ function user_inputs()
         :lstop_on_bad_grid     => false, # M4 assumes a full sphere, not this basin
         :lsphere_walls         => true,
         :sphere_wall_normals   => :consistent,
-	:lxy_partition         => true,
+        # false: p4est partition (Morton curve, equal blocks): balanced on this
+        # basin. true: x-y columns, 2x the ideal load on one rank at 8 ranks.
+        :lxy_partition         => false,
 
         #-----------------------------------------------------------------------
         # Integration and quadrature properties.

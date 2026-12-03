@@ -38,6 +38,13 @@
 #   4. The seven metric checks of check_sphere_metrics, which must return the
 #      same verdict on every rank (they reduce before they judge).
 #
+# All of it runs under BOTH cell partitions of the gmsh grid, :lxy_partition =>
+# true (x-y columns) and false (p4est, Morton curve), and each also checks that
+# every element is an element of exactly one rank — the invariant the false
+# path used to break by integrating Gridap's ghost cells as elements (the area
+# then fails high). test/test_mesh_partition.jl compares the two partitions
+# node by node on the North Atlantic basin.
+#
 # The fixture is the .msh that ships with the SWsphere case, so the test needs
 # no gmsh binary.
 #---------------------------------------------------------------------------------
@@ -70,7 +77,7 @@ for _f in ("user_flux.jl", "user_source.jl", "user_bc.jl",
     Base.include(Jexpresso, joinpath(CASE_DIR, _f))
 end
 
-function shell_inputs(nop)
+function shell_inputs(nop; lxy_partition = true)
     inputs = Dict{Symbol,Any}(
         :lread_gmsh           => true,
         :gmsh_filename        => CASE_MSH,
@@ -82,11 +89,15 @@ function shell_inputs(nop)
         :lproject_to_sphere   => true,
         :lgrid_only           => true,
         :sphere_metrics       => :radial,
+        :lxy_partition        => lxy_partition,
+        :luse_mesh_cache      => false,   # always build: a cache would hide the partitioner
     )
     Jexpresso.mod_inputs_user_inputs!(inputs, 1)   # rank 1 => no banner spam
-    inputs[:gmsh_filename]  = CASE_MSH
-    inputs[:nop]            = nop
-    inputs[:sphere_metrics] = :radial
+    inputs[:gmsh_filename]   = CASE_MSH
+    inputs[:nop]             = nop
+    inputs[:sphere_metrics]  = :radial
+    inputs[:lxy_partition]   = lxy_partition
+    inputs[:luse_mesh_cache] = false
     return inputs
 end
 
@@ -142,12 +153,17 @@ with_mpi() do distribute
 
     rank == 0 && @info "spherical shell on $nparts MPI rank(s)"
 
-    @testset "spherical shell on $nparts rank(s)" begin
+    # Both cell partitions of the gmsh grid: x-y columns and p4est (Morton curve).
+    for lxy in (true, false)
+    @testset "spherical shell on $nparts rank(s), :lxy_partition => $lxy" begin
 
         nop     = 4
-        inputs  = shell_inputs(nop)
+        inputs  = shell_inputs(nop; lxy_partition = lxy)
         mesh, _ = mod_mesh_mesh_driver(inputs, nparts, distribute)
         @test mesh.lmanifold
+
+        # Every element of the grid is an element of exactly one rank.
+        @test MPI.Allreduce(Int(mesh.nelem), MPI.SUM, comm) == mesh.gnelem
 
         metrics = build_sphere_metrics(mesh, inputs; verbose = false)
 
@@ -220,4 +236,5 @@ with_mpi() do distribute
             @test dF < 1.0e-13
         end
     end
+end   # for lxy
 end

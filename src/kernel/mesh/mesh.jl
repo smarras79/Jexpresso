@@ -1741,6 +1741,99 @@ function _compute_xy_partition(model, nparts)
 end
 
 
+#---------------------------------------------------------------------------------
+# p4est partition of the cells of an unrefined grid (:lxy_partition => false).
+#
+# p4est partitions a forest by laying its leaves out along a space-filling
+# curve -- the Morton (z-order) curve, x fastest, trees in tree order -- and
+# cutting that sequence into nparts contiguous pieces of (almost) equal length:
+# rank r (0-based) owns leaves  floor(N r / P) + 1 : floor(N (r+1) / P)
+# (p4est_partition_cut_uint64). A gmsh grid read at level 0 is a forest of N
+# one-leaf trees, and the rule then cuts the TREE order, i.e. the order in
+# which gmsh happened to write the cells. That order carries no locality: on
+# the North Atlantic 100 km grid at 8 ranks it makes every rank a scatter of up
+# to 180 disconnected pieces and cuts 3365 of the 8979 interior edges.
+#
+# So the trees are put on p4est's own curve first: every cell is keyed by the
+# Morton index of its centroid (21 bits per axis in the bounding cube of the
+# centroids, x fastest, as p4est numbers children), the cells are sorted by that
+# key, and the sorted sequence is cut exactly as p4est cuts it. What comes out
+# is the partition p4est computes for a level-0 forest whose trees are numbered
+# along that curve:
+#
+#   * every rank owns floor(N/P) or ceil(N/P) cells, however graded the grid,
+#     which the uniform x-y bins of _compute_xy_partition do not guarantee
+#     (2.1x the ideal load at 8 ranks on the same grid, empty ranks at 16);
+#   * neighbours on the curve are neighbours in space, so each rank's cells
+#     form a few compact patches: 514 cut edges at 8 ranks on that grid;
+#   * it needs nothing but cell centroids, so the same code serves a flat 2D
+#     grid (a constant z drops out of the key), a 3D grid, and a curved 2D shell
+#     -- where GridapP4est's own models cannot be used, because they rebuild
+#     the local grids with Point{Dc} coordinates and would flatten the shell.
+#
+# Ties (two centroids in one Morton cell) keep the cell order: the sort is
+# stable, so the result is deterministic. Returns a 1-indexed Int32 cell_to_part
+# of length num_cells(model), the same convention as _compute_xy_partition.
+#---------------------------------------------------------------------------------
+@inline function _morton_spread3(x::UInt64)
+    # Move bit k of the low 21 bits of x to bit 3k.
+    x &= 0x00000000001fffff
+    x = (x | (x << 32)) & 0x001f00000000ffff
+    x = (x | (x << 16)) & 0x001f0000ff0000ff
+    x = (x | (x <<  8)) & 0x100f00f00f00f00f
+    x = (x | (x <<  4)) & 0x10c30c30c30c30c3
+    x = (x | (x <<  2)) & 0x1249249249249249
+    return x
+end
+
+@inline _morton_key3(ix::UInt64, iy::UInt64, iz::UInt64) =
+    _morton_spread3(ix) | (_morton_spread3(iy) << 1) | (_morton_spread3(iz) << 2)
+
+function _compute_p4est_partition(model, nparts::Integer)
+    coords = get_cell_coordinates(Triangulation(model))
+    ncells = length(coords)
+    ncells >= nparts ||
+        error(" # ERROR mesh.jl: the grid has " * string(ncells) * " cells, fewer than the " *
+              string(nparts) * " MPI ranks it is being partitioned for.")
+
+    # Cell centroids, padded with zeros up to three components.
+    cen = zeros(Float64, 3, ncells)
+    for (c, cc) in enumerate(coords)
+        for p in cc, d in 1:length(p)
+            cen[d, c] += p[d]
+        end
+        @views cen[:, c] ./= length(cc)
+    end
+
+    # Bounding cube of the centroids: one length for all axes, so the curve
+    # keeps the aspect ratio of the domain.
+    lo  = ntuple(d -> minimum(@view cen[d, :]), 3)
+    ext = maximum(ntuple(d -> maximum(@view cen[d, :]) - lo[d], 3))
+    ext > 0.0 || (ext = 1.0)                # a single cell, or all centroids at one point
+    nmax  = (UInt64(1) << 21) - 1
+    scale = Float64(nmax) / ext
+    quant(v, l) = UInt64(clamp(floor(Int64, (v - l)*scale), 0, Int64(nmax)))
+
+    keys = Vector{UInt64}(undef, ncells)
+    @inbounds for c in 1:ncells
+        keys[c] = _morton_key3(quant(cen[1, c], lo[1]),
+                               quant(cen[2, c], lo[2]),
+                               quant(cen[3, c], lo[3]))
+    end
+    order = sortperm(keys; alg = Base.Sort.MergeSort)   # stable: ties keep cell order
+
+    # p4est's cut: rank r gets the sorted cells floor(N r/P)+1 : floor(N (r+1)/P).
+    cell_to_part = Vector{Int32}(undef, ncells)
+    N = Int64(ncells); P = Int64(nparts)
+    for r in 0:P-1
+        for k in div(N*r, P)+1:div(N*(r + 1), P)
+            cell_to_part[order[k]] = Int32(r + 1)
+        end
+    end
+    return cell_to_part
+end
+
+
 function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::Int64, @nospecialize(distribute), args...)
     # determine backend
     backend = CPU()
@@ -1816,60 +1909,90 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
             # serialized payload is small enough that the bcast is far cheaper
             # than three extra GMSH parses.
             #
-            # The lxy_partition=false branch is left alone: that path already
-            # uses the distributed-Gridap constructor GmshDiscreteModel(parts,
-            # ...), which is collective and reads through its own MPI-aware
-            # path.
-            partitioned_model = if inputs[:lxy_partition]
-                # Visible marker for the Gridap mesh-read window (the
-                # silent-wall first-call-JIT phase that previously looked
-                # like a hang). YELLOW_FG is from Crayons.Box, already in
-                # scope via mod_inputs.jl. rank 0 only — the other ranks
-                # are waiting on MPI.bcast and don't need to narrate it.
-                if rank == 0
-                    print(YELLOW_FG(" #   ↳ Gridap GmshDiscreteModel (rank-0-only read + MPI.bcast) ......... "))
-                    flush(stdout)
-                end
-                _t_gmsh = time_ns()
-
-                smodel_root = rank == 0 ?
-                    GmshDiscreteModel(inputs[:gmsh_filename], renumber=true) :
-                    nothing
-                smodel = MPI.bcast(smodel_root, 0, comm)
-
-                if rank == 0
-                    print(YELLOW_FG(@sprintf("DONE (%.2f s)\n", (time_ns() - _t_gmsh) / 1e9)))
-                    flush(stdout)
-                end
-
-                cell_to_part = _compute_xy_partition(smodel, nparts)
-                # Renamed from `DiscreteModel(parts, smodel,
-                # cell_to_part)` to `je_DiscreteModel(...)` — see
-                # Geom.jl for why we no longer pirate
-                # `Gridap.Geometry.DiscreteModel`.
-                je_DiscreteModel(parts, smodel, cell_to_part)
-            else
-                # CAVEAT: GmshDiscreteModel(parts, …) is the
-                # distributed-Gridap constructor; whether it actually
-                # reads on rank 0 only or on every rank depends on the
-                # GridapGmsh release. To guarantee a single-rank read on
-                # this branch too, swap it for the same rank-0 +
-                # MPI.bcast pattern above, with a non-xy default cell
-                # partition. Left as a follow-up because city2d on macOS
-                # always takes the lxy_partition=true branch.
-                if rank == 0
-                    print(YELLOW_FG(" #   ↳ Gridap GmshDiscreteModel(parts, …) — distributed constructor ......... "))
-                    flush(stdout)
-                end
-                _t_gmsh = time_ns()
-                pm = @outputrootonly GmshDiscreteModel(parts, inputs[:gmsh_filename], renumber=true)
-                if rank == 0
-                    print(YELLOW_FG(@sprintf("DONE (%.2f s)\n", (time_ns() - _t_gmsh) / 1e9)))
-                    flush(stdout)
-                end
-                pm
+            # BOTH values of :lxy_partition take this path; the flag only
+            # chooses the cell -> rank map below. :lxy_partition => false used
+            # to call GridapGmsh's distributed constructor
+            # GmshDiscreteModel(parts, file) instead, which parses the file on
+            # every rank, partitions with METIS and then hands each rank its
+            # owned cells PLUS a layer of ghost cells (every cell sharing a
+            # vertex with an owned one; GridapDistributed's
+            # DiscreteModel(parts, model, cell_to_part)). Jexpresso took
+            # that whole local model as its element list, so every cell near
+            # a partition cut was integrated on two or three ranks and
+            # assemble_mpi! summed all the copies: the mass matrix, the RHS,
+            # the wall normals and every global integral came out weighted by
+            # the number of copies of each element. A state at rest still has
+            # a zero RHS, so the run started cleanly and went wrong once the
+            # flow developed. je_DiscreteModel (Geom.jl) builds owned cells
+            # only, which is what the rest of mod_mesh_read_gmsh! expects.
+            #
+            # Visible marker for the Gridap mesh-read window (the
+            # silent-wall first-call-JIT phase that previously looked
+            # like a hang). YELLOW_FG is from Crayons.Box, already in
+            # scope via mod_inputs.jl. rank 0 only — the other ranks
+            # are waiting on MPI.bcast and don't need to narrate it.
+            if rank == 0
+                print(YELLOW_FG(" #   ↳ Gridap GmshDiscreteModel (rank-0-only read + MPI.bcast) ......... "))
+                flush(stdout)
             end
+            _t_gmsh = time_ns()
+
+            smodel_root = rank == 0 ?
+                GmshDiscreteModel(inputs[:gmsh_filename], renumber=true) :
+                nothing
+            smodel = MPI.bcast(smodel_root, 0, comm)
+
+            if rank == 0
+                print(YELLOW_FG(@sprintf("DONE (%.2f s)\n", (time_ns() - _t_gmsh) / 1e9)))
+                flush(stdout)
+            end
+
+            ncells_serial = num_cells(smodel)
+            ncells_serial >= nparts ||
+                error(" # ERROR mesh.jl: the grid has " * string(ncells_serial) * " cells, fewer than the " *
+                      string(nparts) * " MPI ranks it is being partitioned for.")
+
+            cell_to_part = if inputs[:lxy_partition]
+                # Vertical columns: a uniform nx × ny grid of centroid bins.
+                # What a 1D-implicit (IMEX, HEVI) column solver needs.
+                _compute_xy_partition(smodel, nparts)
+            else
+                # p4est partition: Morton curve through the cell centroids,
+                # cut into contiguous blocks of equal length. Computed on rank
+                # 0 and broadcast, so every rank holds the same map whatever
+                # floating-point code its CPU was compiled for.
+                c2p = Vector{Int32}(undef, ncells_serial)
+                rank == 0 && (c2p .= _compute_p4est_partition(smodel, nparts))
+                MPI.Bcast!(c2p, 0, comm)
+                c2p
+            end
+            if rank == 0
+                nper = zeros(Int, nparts)
+                for p in cell_to_part
+                    nper[p] += 1
+                end
+                println(" #   ↳ cell partition: ",
+                        inputs[:lxy_partition] ? "x-y columns (:lxy_partition => true)" :
+                                                 "p4est, Morton curve (:lxy_partition => false)",
+                        " ; ", ncells_serial, " cells on ", nparts, " rank(s), ",
+                        minimum(nper), " to ", maximum(nper), " per rank")
+                flush(stdout)
+            end
+            # Renamed from `DiscreteModel(parts, smodel,
+            # cell_to_part)` to `je_DiscreteModel(...)` — see
+            # Geom.jl for why we no longer pirate
+            # `Gridap.Geometry.DiscreteModel`.
+            partitioned_model = je_DiscreteModel(parts, smodel, cell_to_part)
             model = local_views(partitioned_model).item_ref[]
+
+            # Every cell of the grid must be an element of exactly one rank.
+            # A local model that carries ghost cells breaks this, and with it
+            # every assembled quantity, without failing anywhere else.
+            ncells_active = MPI.Allreduce(num_cells(model), MPI.SUM, comm)
+            ncells_active == ncells_serial ||
+                error(" # ERROR mesh.jl: the ranks hold " * string(ncells_active) *
+                      " elements between them, but the grid has " * string(ncells_serial) *
+                      ". Elements are duplicated (ghost cells) or missing across the partition.")
         elseif linitial_refine == true
             # PERF: GridapP4est is `using`-d lazily; load it before the
             # first call to UniformlyRefinedForestOfOctreesDiscreteModel.
