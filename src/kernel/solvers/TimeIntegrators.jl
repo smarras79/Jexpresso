@@ -161,6 +161,7 @@ function precompile_warmup_run!(inputs, params, u,
     dsgs_qn_snapshot   = copy(params.dsgs_qn)
     dsgs_qnm1_snapshot = copy(params.dsgs_qnm1)
     dsgs_qnm2_snapshot = copy(params.dsgs_qnm2)
+    dsgs_qhist_snapshot = [copy(a) for a in params.dsgs_qhist]   # qⁿ⁻³ … for :dsgs_bdf_order > 2
     dsgs_thist_snapshot = params.dsgs_thist[]
     # nhist counts the step-cadenced rotations and gates the startup hold
     # (rhs.jl, _dsgs_hold_steps). It was NOT restored, so the warm-up silently
@@ -217,6 +218,7 @@ function precompile_warmup_run!(inputs, params, u,
     params.dsgs_qn   .= dsgs_qn_snapshot
     params.dsgs_qnm1 .= dsgs_qnm1_snapshot
     params.dsgs_qnm2 .= dsgs_qnm2_snapshot
+    foreach((a, b) -> (a .= b), params.dsgs_qhist, dsgs_qhist_snapshot)
     params.dsgs_thist[] = dsgs_thist_snapshot
     reset_shallow_water_limiter_diagnostics!(params.swe_limiter_diag;
                                               reset_step_counter=true)
@@ -270,6 +272,41 @@ function apply_modal_filter!(u, params, time)
                 ladapt = params.inputs[:ladapt])
     end
     return nothing
+end
+
+# Discrete totals Σ_K Σ_ijk ω_i ω_j ω_k J q of the :conservation_slots over all elements and ranks.
+function conservation_totals!(tot::Vector{Float64}, u, params)
+    _conservation_sum!(tot, u, params.inputs[:conservation_slots], params.mesh.connijk, params.ω, params.metrics.Je,
+                       Int(params.mesh.npoin), Int(params.mesh.nelem), Int(params.mesh.ngl))
+    MPI.Allreduce!(tot, MPI.SUM, get_mpi_comm())
+    return tot
+end
+
+function _conservation_sum!(tot::Vector{Float64}, u::AbstractVector{T}, slots::Vector{Int},
+                            connijk::AbstractArray{<:Integer,4}, ω::AbstractVector{T}, Je::AbstractArray{T},
+                            np::Int, nelem::Int, ngl::Int) where {T<:AbstractFloat}
+    nj = min(size(connijk, 3), ngl); nk = min(size(connijk, 4), ngl)
+    @inbounds for n in eachindex(slots)
+        off = (slots[n] - 1)*np
+        s = 0.0; c = 0.0                     # Neumaier-compensated sum: round-off of the sum stays O(eps)
+        for ie = 1:nelem, k = 1:nk, j = 1:nj, i = 1:ngl
+            x = Float64(ω[i]*(nj > 1 ? ω[j] : one(T))*(nk > 1 ? ω[k] : one(T))*Je[ie,i,j,k]*u[off + connijk[ie,i,j,k]])
+            t = s + x
+            c += abs(s) >= abs(x) ? (s - t) + x : (x - t) + s
+            s = t
+        end
+        tot[n] = s + c
+    end
+    return tot
+end
+
+function _conservation_write(io::IOStream, t::Real, n::Integer, tot::Vector{Float64})
+    @printf(io, "%.17e %d", t, n)
+    for x in tot
+        @printf(io, " %.17e", x)
+    end
+    println(io)
+    flush(io)
 end
 
 function time_loop!(inputs, params, u, args...)
@@ -513,7 +550,8 @@ function time_loop!(inputs, params, u, args...)
             # if inputs[:ladapt] == false
 
                 ad_lvl_max = MPI.Allreduce(maximum(prob.p.mesh.ad_lvl; init=0), MPI.MAX, comm)
-                dt         = Float32(inputs[:Δt]/(2.0^(ad_lvl_max)))
+                dt         = Float32(_DT_NOW[] > 0.0 ? _DT_NOW[] : inputs[:Δt]/(2.0^(ad_lvl_max)))
+                _DT_NOW[] > 0.0 && println_rank(@sprintf(" #  Δt (following CFL %.3g): %.6e", Float64(inputs[:cfl_dt]), _DT_NOW[]); msg_rank = rank)
                 computeCFL(integrator.p.mesh.npoin, integrator.p.qp.neqs,
                         integrator.p.mp, integrator.p.uaux[:,end], Float32(dt),
                         integrator.p.mesh.Δeffective_s,
@@ -691,6 +729,83 @@ function time_loop!(inputs, params, u, args...)
         cb_heartbeat = get(inputs, :lstep_heartbeat, false) == true ?
             DiscreteCallback(step_heartbeat_condition, step_heartbeat_affect!; save_positions = (false, false)) :
             nothing
+        # :conservation_every => n > 0: totals every n steps to <output_dir>/<:conservation_file>
+        # (rank 0; conservation.dat unless the case names it).
+        # The file is opened only after the warm-up step below, which calls this callback too.
+        ncons    = Int(inputs[:conservation_every])
+        cons_tot = zeros(Float64, length(inputs[:conservation_slots]))
+        cons_io  = Ref{Union{IOStream,Nothing}}(nothing)
+        function cons_affect!(integrator)
+            conservation_totals!(cons_tot, integrator.u, params)
+            (rank == 0 && cons_io[] !== nothing) && _conservation_write(cons_io[], integrator.t, integrator.iter, cons_tot)
+        end
+        cb_cons = ncons > 0 ?
+            DiscreteCallback((u, t, integrator) -> integrator.iter % ncons == 0, cons_affect!; save_positions = (false, false)) :
+            nothing
+
+        # :cfl_dt => CFL > 0: a step that follows the fastest wave. Every :cfl_dt_every steps (10), and once
+        # when the integration starts, Δt = CFL/r with r the largest (|u| + c_f)/Δx_i over all ranks and c_h/Δx_min
+        # (cfl_rate, soundSpeed.jl), set with set_proposed_dt! on the fixed-step integrator (as Trixi.jl's
+        # StepsizeCallback does): it shrinks at once and grows by at most :cfl_dt_growth (1.1) per update. The
+        # DynSGS reads that step (rhs.jl, _dt_now: its history gate, stencil and stability cap). Off by default.
+        cfl_target = Float64(get(inputs, :cfl_dt, 0.0))
+        _DT_NOW[]  = 0.0
+        cb_cfl     = nothing
+        if cfl_target > 0.0
+            get(inputs, :ode_adaptive_solver, false) == true &&
+                error(" :cfl_dt sets the step of a fixed-step integration (:ode_adaptive_solver => false).")
+            ad_lvl_cfl = MPI.Allreduce(maximum(prob.p.mesh.ad_lvl; init=0), MPI.MAX, comm)
+            ad_lvl_cfl == 0 || error(" :cfl_dt is not implemented with AMR levels.")
+            ncfl    = max(Int(get(inputs, :cfl_dt_every, 10)), 1)
+            gcfl    = Float64(get(inputs, :cfl_dt_growth, 1.1))
+            # :cfl_dt_min: a step below it means a wave no plasma of the model has (a near vacuum under a
+            # strong field, or a blow-up the shrinking step only slows down): the run stops there, saying
+            # where, instead of crawling on (0: never)
+            dtmin   = Float64(get(inputs, :cfl_dt_min, 0.0))
+            Δnode_c = Ref{Any}(nothing)
+            function cfl_dt_affect!(integrator)
+                Δnode_c[] === nothing && (Δnode_c[] = nodal_length_scale(integrator.p.mesh, integrator.p.SD))
+                r = cfl_rate(integrator.p.mesh.npoin, integrator.p.qp.neqs, integrator.p.mp,
+                             integrator.p.uaux[:,end], integrator, integrator.p.SD, Δnode_c[])
+                dtn = (isfinite(r) && r > 0.0) ? cfl_target/r : Float64(inputs[:Δt])
+                dto = _DT_NOW[]
+                dto > 0.0 && (dtn = min(dtn, gcfl*dto))
+                if dtmin > 0.0 && !(dtn >= dtmin)
+                    msg = @sprintf(" # STOP at t = %.6g: the step that follows the CFL number %g is %.3e, below :cfl_dt_min = %.3e.",
+                                   integrator.t, cfl_target, dtn, dtmin)
+                    if positivity_is_mhd(integrator.p, Int(integrator.p.qp.neqs))
+                        fn  = fastest_node_mhd(integrator.p.mesh.npoin, integrator, Δnode_c[])
+                        msg *= @sprintf("\n #   The fastest wave is at (x, y) = (%.4g, %.4g), rank %d: |u| = %.4e, c_f = %.4e, ρ = %.4e, |B| = %.4e.",
+                                        fn[6], fn[7], Int(fn[9]), fn[2], fn[3], fn[4], fn[5])
+                    end
+                    msg *= "\n #   The snapshots written so far are kept; a restart from one of them can lower :cfl_dt_min (0: no limit)."
+                    println_rank(msg; msg_rank = MPI.Comm_rank(get_mpi_comm()))
+                    terminate!(integrator)
+                    return nothing
+                end
+                _DT_NOW[] = dtn
+                set_proposed_dt!(integrator, dtn)
+                u_modified!(integrator, false)
+            end
+            cb_cfl = DiscreteCallback((u, t, integrator) -> integrator.iter % ncfl == 0, cfl_dt_affect!;
+                                      initialize = (c, u, t, integrator) -> cfl_dt_affect!(integrator),
+                                      save_positions = (false, false))
+        end
+
+        # :dsgs_stages — the right-hand side is told where every step starts (rhs.jl,
+        # _visc_lag_step!): the stage times alone do not say, since a step is shortened to land on
+        # an output time. Nothing is added to the callback set unless the option is on.
+        cb_visclag = nothing
+        if get(inputs, :dsgs_stages, nothing) !== nothing && get(inputs, :lvisc, false) == true
+            OrdinaryDiffEq.isfsal(inputs[:ode_solver]) &&
+                error(" :dsgs_stages needs a Runge-Kutta scheme that evaluates the right-hand side at the start of every step (", nameof(typeof(inputs[:ode_solver])), " reuses the last stage of the step before).")
+            get(inputs, :ode_adaptive_solver, false) == true &&
+                error(" :dsgs_stages needs a fixed time step (:ode_adaptive_solver => false).")
+            cb_visclag = DiscreteCallback((u, t, integrator) -> true,
+                                          integrator -> (_visc_lag_step!(integrator.p, integrator.t); u_modified!(integrator, false));
+                                          initialize = (c, u, t, integrator) -> _visc_lag_step!(integrator.p, t),
+                                          save_positions = (false, false))
+        end
 
         # DEBUG: report the MPI-global minimum of the first prognostic
         # variable after accepted timesteps.  For shallow-water cases the
@@ -741,12 +856,16 @@ function time_loop!(inputs, params, u, args...)
         cb_swe_limiter_diagnostic !== nothing &&
             push!(_cbs, cb_swe_limiter_diagnostic)
         append!(_cbs, (cb, cb_restart, cb_les_stat, cb_les_online))
+        cb_visclag !== nothing                 && pushfirst!(_cbs, cb_visclag)
+        # (first: the step that the next one takes is set before :dsgs_stages stamps its start)
+        cb_cfl !== nothing                     && pushfirst!(_cbs, cb_cfl)
         cb_pod !== nothing                     && push!(_cbs, cb_pod)
         lrad                                  && push!(_cbs, cb_rad)
         is_coupled && cb_coupling !== nothing  && push!(_cbs, cb_coupling)
         cb_heartbeat !== nothing               && push!(_cbs, cb_heartbeat)
         cb_min_h !== nothing                   && push!(_cbs, cb_min_h)
         cb_mass !== nothing                    && push!(_cbs, cb_mass)
+        cb_cons !== nothing                    && push!(_cbs, cb_cons)
         callbacks_main = CallbackSet(_cbs...)
 
         # PERF: SciML integrator warmup with the REAL callback set.
@@ -834,6 +953,7 @@ function time_loop!(inputs, params, u, args...)
             dsgs_qn_snap   = copy(params.dsgs_qn)
             dsgs_qnm1_snap = copy(params.dsgs_qnm1)
             dsgs_qnm2_snap = copy(params.dsgs_qnm2)
+            dsgs_qhist_snap = [copy(a) for a in params.dsgs_qhist]
             dsgs_thist_snap = params.dsgs_thist[]
             dsgs_nhist_snap = params.dsgs_nhist[]
             # If a callback ends up actually writing during the warmup
@@ -896,6 +1016,7 @@ function time_loop!(inputs, params, u, args...)
             params.dsgs_qn   .= dsgs_qn_snap
             params.dsgs_qnm1 .= dsgs_qnm1_snap
             params.dsgs_qnm2 .= dsgs_qnm2_snap
+            foreach((a, b) -> (a .= b), params.dsgs_qhist, dsgs_qhist_snap)
             params.dsgs_thist[] = dsgs_thist_snap
             params.dsgs_nhist[] = dsgs_nhist_snap
             inputs isa Dict && saved_outdir !== nothing && (inputs[:output_dir] = saved_outdir)
@@ -917,8 +1038,16 @@ function time_loop!(inputs, params, u, args...)
             # perfectly healthy solve look hung.
             if rank == 0
                 print(YELLOW_FG(@sprintf("DONE (%.2f s)\n", (time_ns() - _t_wm) / 1e9)))
-                @printf(" # Time loop running: next output at t = %.6g s (%.2f %s) (%d steps of Δt = %g). Per-step progress: :lstep_heartbeat => true\n",
-                        _next_out_t, time_unit(_next_out_t)..., max(1, ceil(Int, (_next_out_t - params.tspan[1])/Float64(inputs[:Δt]))), Float64(inputs[:Δt]))
+                # State the heartbeat as it IS: the old fixed text ":lstep_heartbeat => true"
+                # was read as "the heartbeat is on" by decks that had it off.
+                # (:cfl_dt: the step that the warm-up's first update chose, which the run starts from)
+                _dt_msg = _DT_NOW[] > 0.0 ? _DT_NOW[] : Float64(inputs[:Δt])
+                @printf(" # Time loop running: next output at t = %.6g s (%.2f %s) (%d steps of Δt = %g%s). %s\n",
+                        _next_out_t, time_unit(_next_out_t)..., max(1, ceil(Int, (_next_out_t - params.tspan[1])/_dt_msg)), _dt_msg,
+                        _DT_NOW[] > 0.0 ? @sprintf(", following the CFL number %g", cfl_target) : "",
+                        cb_heartbeat === nothing ?
+                            "Step heartbeat OFF: nothing is printed until then (set :lstep_heartbeat => true for a line every 100 steps)" :
+                            "Step heartbeat ON: a line at steps 1-5, then every 100 steps")
                 flush(stdout)
             end
         end
@@ -941,6 +1070,18 @@ function time_loop!(inputs, params, u, args...)
                 pod_record_flat!(pod_rec, u, inputs[:tinit], params)
         end
 
+        if ncons > 0
+            conservation_totals!(cons_tot, u, params)
+            if rank == 0
+                cname = inputs[:conservation_file] isa Function ? string(inputs[:conservation_file](inputs)) :
+                                                                   string(inputs[:conservation_file])
+                cons_io[] = open(joinpath(inputs[:output_dir], cname), "w")
+                println(cons_io[], "# t step ", join(string.(params.qp.qvars[inputs[:conservation_slots]]), " "))
+                println(cons_io[], "# totals sum_K sum_ij w_i w_j J_ij q_ij over all elements and ranks (= sum_I M_I q_I)")
+                _conservation_write(cons_io[], params.tspan[1], 0, cons_tot)
+            end
+        end
+
         if alloc_summary_enabled(inputs)
             rank == 0 && println(" # Simulation timing and allocations (steady state; compile warm-up excluded):")
         end
@@ -955,6 +1096,9 @@ function time_loop!(inputs, params, u, args...)
         # after the warm-up: u is the initial (or restart) state again
         mass_diag !== nothing && open_mass_diagnostic!(mass_diag, u, params, inputs, params.tspan[1])
 
+        # The DSGS running maxima (SGS.jl, _DSGS_RUN_STATS) cover this solve
+        # only: not the warm-up step, nor an earlier run of the same session.
+        dsgs_run_stats_reset!()
 
         solution = with_logger(solve_logger) do
             solve(prob,
@@ -967,6 +1111,18 @@ function time_loop!(inputs, params, u, args...)
                   saveat = range(inputs[:tinit],
                                  inputs[:tend],
                                  length=inputs[:ndiagnostics_outputs]))
+        end
+        cons_io[] === nothing || close(cons_io[])
+        _DT_NOW[] = 0.0     # (:cfl_dt: a later run of the same session starts from its own Δt)
+
+        # What DSGS did over the whole run (recorded by the DSGS_MHD kernels):
+        # the largest normalized residual before the cutoff, and the largest
+        # coefficient. μ = 0 with r below :dsgs_cutoff means the cutoff, not
+        # the residual, kept the model off.
+        if get(inputs, :lvisc, false) == true && params.VT == DSGS_MHD()
+            st = dsgs_run_stats(comm)
+            rank == 0 && @printf(" # DSGS over the run: max normalized residual r = %.3e (cutoff %.1e), max μ = %.3e\n",
+                                 st[1], Float64(get(inputs, :dsgs_cutoff, 0.0)), st[2])
         end
 
         !inputs[:lamr] && mass_diag !== nothing && close_mass_diagnostic!(mass_diag)

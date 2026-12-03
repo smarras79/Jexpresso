@@ -422,7 +422,7 @@ end
 # artificial viscosity, parameter free.
 #
 # Per-element coefficient:
-#     μ_res = CR · Δ² · max_i ‖R_i‖∞,Ω / ‖q_i − ⟨q_i⟩‖∞,Ω
+#     μ_res = C1 · Δ² · max_i ‖R_i‖∞,Ω / ‖q_i − ⟨q_i⟩‖∞,Ω
 #     μ_max = Cmax · Δ · max(|u| + c)
 #     μ_dsgs[iel] = max(0, min(μ_res, μ_max))
 # where R_i is the element-wise strong residual of conservation law i,
@@ -543,6 +543,34 @@ const dsgs_ref_weight = Ref{Bool}(false)
 # the floor cut 19× too, a node-to-node temperature mode grew across the
 # corona within 10 τ₀).
 const dsgs_split_energy = Ref{Bool}(false)
+
+# Energy-consistent conserved-form DynSGS-MHD (:dsgs_thermal_energy, 2D element form;
+# set by rhs.jl from the inputs). The case's user_primitives! then hands the E slot the
+# THERMAL departure δ(p/(γ−1)) (relative to ρ_e where :dsgs_ref_weight), diffused with
+# the E-slot coefficient, and rhs.jl adds to the E slot the energy that the DynSGS terms
+# of the other slots move into or out of the kinetic, magnetic and ψ energies, with the
+# heat they dissipate (_dsgs_energy_consistent_2d!): the DynSGS changes p only by
+# diffusing the internal energy and by heating. With E diffused as a whole the pressure
+# change has the term ∇B_e : ∇δB, first order in the departure from a strong reference
+# field and larger than p where β ≲ 10⁻² (problems/MHD/fluxEmergenceLeake2010, README,
+# "Positivity"; the split energy flux above keeps it).
+const dsgs_thermal_energy = Ref{Bool}(false)
+# :dsgs_heating — what _dsgs_energy_consistent_2d! does with the heat Q that the DynSGS terms
+# dissipate. A number is the fraction of Q put into the internal energy: 1 (the default)
+# conserves the total energy, 0 loses what the DynSGS dissipates. "shock" (dsgs_heat_shock):
+# the explicit viscosity and resistivity of the case (:mhd_dissipation, :mhd_anomalous_eta)
+# heat in full, the DynSGS viscosity only where the flow is compressed, ρ μ (∇·v)₋² (no more
+# than it dissipates there), and the DynSGS resistivity and ψ diffusion not at all: a scalar
+# (Wilkins q_mono) shock viscosity. "viscous" (dsgs_heat_viscous): everything the DynSGS
+# viscosity and the explicit ν dissipate heats, in compression and in shear, and so does the
+# explicit η; the DynSGS resistivity and ψ diffusion do not. That is the heat of Lare's default
+# build (LareXd 2.6–2.9, Arber et al. 2001; Makefile with Q_MONO off): its tensor shock
+# viscosity σ = (ν₁ρc_f L + ν₂ρL²|s|)(ε − ⅓δ∇·v) acts in every cell, expanding ones too, and
+# heats by σ:ε ≥ 0, while its remap loses the kinetic and magnetic energy it diffuses
+# (`rke = .FALSE.`). problems/MHD/fluxEmergenceLeake2010 (README, "The heat of the DynSGS").
+const dsgs_heat_factor  = Ref{Float64}(1.0)
+const dsgs_heat_shock   = Ref{Bool}(false)
+const dsgs_heat_viscous = Ref{Bool}(false)
 
 @inline function SGS_diffusion(visc_coeffieq, ieq,
                                ρ,
@@ -703,16 +731,47 @@ const _DSGS_RELMUL = Ref(1000.0)
 @inline _dsgs_cut(ratio::TT, cut::TT) where {TT<:AbstractFloat} =
     cut > zero(TT) ? max(ratio - cut, zero(TT)) : ratio
 
+# RUNNING MAXIMA OVER A RUN, for reporting what the model did: the normalized
+# residual r BEFORE the cutoff (the ratio above) and the kinematic coefficient
+# μ that the element (or node) then gets, the μ_e of the paper's Eqs. (14)-(17).
+# The DSGS_MHD kernels update them where they set μ, so with :dsgs_freeze_stage
+# they see the one coefficient of each step. time_loop! zeroes them before the
+# solve (not the warm-up step), and dsgs_run_stats(comm) returns them reduced
+# over the ranks: [max r, max μ]. Collective.
+const _DSGS_RUN_STATS = zeros(Float64, 2)
+@inline function _dsgs_record!(ratio, μ)
+    @inbounds _DSGS_RUN_STATS[1] = max(_DSGS_RUN_STATS[1], Float64(ratio))
+    @inbounds _DSGS_RUN_STATS[2] = max(_DSGS_RUN_STATS[2], Float64(μ))
+    return nothing
+end
+dsgs_run_stats_reset!() = (fill!(_DSGS_RUN_STATS, 0.0); nothing)
+
+# :dsgs_stab_cap — the first time a rank holds a coefficient at the stability cap it says so
+# (the cap changes nothing until then), and again each time the excess passes a new power of two.
+const _DSGS_STAB_SEEN = Ref{Float64}(0.0)
+function _dsgs_stab_report(μ, μ_stab, μ_max)
+    x = Float64(μ)/Float64(μ_stab)
+    if x > 2.0*max(_DSGS_STAB_SEEN[], 0.5)
+        _DSGS_STAB_SEEN[] = x
+        println(" # DynSGS coefficient held at the stability cap on rank ", MPI.Comm_rank(MPI.COMM_WORLD),
+                ": ", round(Float64(μ_stab), sigdigits = 4), " instead of ", round(Float64(μ), sigdigits = 4),
+                " (first-order cap there ", round(Float64(μ_max), sigdigits = 4), "; :dsgs_stab_cap)")
+        flush(stdout)
+    end
+    return nothing
+end
+dsgs_run_stats(comm) = MPI.Allreduce(copy(_DSGS_RUN_STATS), MPI.MAX, comm)
+
 # :dsgs_freeze_stage — the coefficient is computed ONCE PER TIME STEP, at the
 # stage that sits on tⁿ, and held for the rest of the step.
 #
-# Why it matters for accuracy. ν = C_R h² R̃, and R̃ is measured with a
+# Why it matters for accuracy. ν = C_1 h² R̃, and R̃ is measured with a
 # three-point time difference across the RK stages (rhs.jl, _dsgs_stencil).
 # Those weights are second-order in the values they are GIVEN, but at an
 # intermediate stage one of those values is an RK internal stage, whose own
 # error is O(Δt) — explicit RK schemes have low stage order. So R̃ never
 # falls below O(Δt), no matter how smooth and how well resolved the solution
-# is, and ν stalls at C_R h²·O(Δt): on a smooth problem the RV solution then
+# is, and ν stalls at C_1 h²·O(Δt): on a smooth problem the RV solution then
 # departs from the Galerkin one by O(h²), which caps the measured order at 2
 # as soon as the spatial error drops under it (measured: P6 and P7 of the
 # smooth vortex bend to p = 2.4 and 2.1 exactly there).
@@ -723,27 +782,10 @@ const _DSGS_RELMUL = Ref(1000.0)
 # Set from rhs.jl once per RHS call; when it is true the kernels below return
 # at once and leave μ_dsgs as the step's stage-zero value.
 const _DSGS_FROZEN = Ref(false)
-
-# JEXPRESSO_DSGS_RSPLIT=1 — record, per element, HOW the residual that sets ν
-# was made: the time term ∂ₜq of the three-level stencil, the space term
-# rhs_el/m_K, and the normalized ratio itself, all at the node where the ratio
-# is largest. R = |time − space|, and the two can be large and nearly
-# cancelling, or one can be zero. A ν that is large where the solution is flat
-# says one of those two is reading something the other is not, and the split
-# is what tells them apart. Written out beside the ν dump by write_output.
-const _DSGS_RSPLIT = Ref(false)
-const _DSGS_RT     = Float64[]     # |time term|  at the element's argmax node
-const _DSGS_RS     = Float64[]     # |space term| there
-const _DSGS_RR     = Float64[]     # the normalized ratio there
-
-@inline function _dsgs_rsplit_size!(nelem::Int)
-    _DSGS_RSPLIT[] || return nothing
-    if length(_DSGS_RT) != nelem
-        resize!(_DSGS_RT, nelem); resize!(_DSGS_RS, nelem); resize!(_DSGS_RR, nelem)
-        fill!(_DSGS_RT, 0.0); fill!(_DSGS_RS, 0.0); fill!(_DSGS_RR, 0.0)
-    end
-    return nothing
-end
+# :dsgs_stages (rhs.jl, _visc_lag): true at a listed stage after the first of the step, where the
+# operators are applied again with the coefficient of the step. _DSGS_FROZEN is then true as well;
+# this one tells the 2D DSGS_MHD assembly not to evaluate the sensor it would not use.
+const _DSGS_HELD   = Ref(false)
 
 function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                                  ::DSGS, ::NSD_1D,
@@ -759,7 +801,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                                  connijk::AbstractArray{TI,4},
                                  Δx::AbstractVector{TT},
                                  nelem::Int, ngl::Int;
-                                 CR::TT=TT(1.0), Cmax::TT=TT(0.5), Cmin::TT=zero(TT),
+                                 C1::TT=TT(1.0), Cmax::TT=TT(0.5), Cmin::TT=zero(TT),
                                  cutoff::TT=zero(TT),
                                  lglobal_norms::Bool=false) where {TT<:AbstractFloat, TI<:Integer}
     _DSGS_FROZEN[] && return nothing   # :dsgs_freeze_stage: keep this step's value
@@ -847,7 +889,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
             uTmx = max(uTmx, abs(ul) + sqrt(γ*(γ - one(TT))*eint))
         end
 
-        μ_res = CR*Δ*Δ*_dsgs_cut(max(n1/denom1, n2/denom2, n3/denom3), cutoff)
+        μ_res = C1*Δ*Δ*_dsgs_cut(max(n1/denom1, n2/denom2, n3/denom3), cutoff)
         μ_max = Cmax*Δ*uTmx
         μ_fl  = Cmin > zero(TT) ? Cmin*Δ*uTmx : zero(TT)   # background floor, as ::DSGS_MHD
         μ     = max(μ_fl, min(μ_max, μ_res))
@@ -901,7 +943,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                                  PhysConst::PhysicalConst{TT},
                                  Pr::TT,
                                  nelem::Int, ngl::Int;
-                                 CR::TT=TT(1.0), Cmax::TT=TT(0.5), Cmin::TT=zero(TT),
+                                 C1::TT=TT(1.0), Cmax::TT=TT(0.5), Cmin::TT=zero(TT),
                                  cutoff::TT=zero(TT),
                                  ltheta::Bool=true,
                                  lglobal_norms::Bool=false) where {TT<:AbstractFloat, TI<:Integer}
@@ -910,7 +952,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
     if !ltheta
         _dsgs_2d_energy!(μ_dsgs, q, q1, q2, rhs_el, ω, Je, visc_coeff,
                          wt, connijk, Δelem, PhysConst, Pr, nelem, ngl,
-                         lglobal_norms; CR = CR, Cmax = Cmax, Cmin = Cmin, cutoff = cutoff)
+                         lglobal_norms; C1 = C1, Cmax = Cmax, Cmin = Cmin, cutoff = cutoff)
         return nothing
     end
 
@@ -922,7 +964,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
     # error, not a residual — and used the un-divided weak RHS instead;
     # the element residual has the units and the meaning both lacked.
     #
-    #     μ_res|e = CR · Δ² · max_i ‖R_i‖∞,e / ‖q_i − ⟨q_i⟩‖∞,Ω
+    #     μ_res|e = C1 · Δ² · max_i ‖R_i‖∞,e / ‖q_i − ⟨q_i⟩‖∞,Ω
     #     μ_max|e = Cmax · Δ · (|u| + c)_∞,e
     #     μ|e     = max(0, min(μ_max, μ_res))
     #
@@ -1053,7 +1095,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
         end
         ρ_el /= TT(ngl*ngl)
 
-        μ_res = CR*Δ*Δ*_dsgs_cut(max(n1/denom1, n2/denom2, n3/denom3, n4/denom4), cutoff)
+        μ_res = C1*Δ*Δ*_dsgs_cut(max(n1/denom1, n2/denom2, n3/denom3, n4/denom4), cutoff)
         μ_max = Cmax*Δ*uTmx
         μ_fl  = Cmin > zero(TT) ? Cmin*Δ*uTmx : zero(TT)   # background floor, as ::DSGS_MHD
         μ     = max(μ_fl, min(μ_max, μ_res))   # kinematic, m²/s
@@ -1098,7 +1140,7 @@ end
 #
 # Same structure as the 2D θ kernel:
 #
-#     ν_K = max(0, min(C_max Δ λ_K, C_R Δ² R_K)),  Δ = Δ_K/(k+1)
+#     ν_K = max(0, min(C_max Δ λ_K, C_1 Δ² R_K)),  Δ = Δ_K/(k+1)
 #
 # with the element residual of DSGS.md §1.2 and the slot split of Marras
 # et al. eq. (10). The primitives handed to the viscous operator are
@@ -1124,7 +1166,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                                  PhysConst::PhysicalConst{TT},
                                  Pr::TT,
                                  nelem::Int, ngl::Int;
-                                 CR::TT=TT(1.0), Cmax::TT=TT(0.5), Cmin::TT=zero(TT),
+                                 C1::TT=TT(1.0), Cmax::TT=TT(0.5), Cmin::TT=zero(TT),
                                  cutoff::TT=zero(TT),
                                  ltheta::Bool=true,
                                  lglobal_norms::Bool=false) where {TT<:AbstractFloat, TI<:Integer}
@@ -1237,7 +1279,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
         end
         ρ_el /= TT(ngl*ngl*ngl)
 
-        μ_res = CR*Δ*Δ*_dsgs_cut(max(n1/denom1, n2/denom2, n3/denom3, n4/denom4, n5/denom5), cutoff)
+        μ_res = C1*Δ*Δ*_dsgs_cut(max(n1/denom1, n2/denom2, n3/denom3, n4/denom4, n5/denom5), cutoff)
         μ_max = Cmax*Δ*uTmx
         μ_fl  = Cmin > zero(TT) ? Cmin*Δ*uTmx : zero(TT)   # background floor, as ::DSGS_MHD
         μ     = max(μ_fl, min(μ_max, μ_res))   # kinematic, m²/s
@@ -1284,7 +1326,7 @@ end
 #
 # Then eq. (3.5)-(3.7):
 #
-#     μ₁|K   = CR·h_K²·‖ρ−ρ̄‖_{∞,Ω}·max( ‖R_ρ‖_{∞,K}/‖ρ−ρ̄‖_{∞,Ω},
+#     μ₁|K   = C1·h_K²·‖ρ−ρ̄‖_{∞,Ω}·max( ‖R_ρ‖_{∞,K}/‖ρ−ρ̄‖_{∞,Ω},
 #                                        ‖R_m‖_{∞,K}/‖m−m̄‖_{∞,Ω},
 #                                        ‖R_E‖_{∞,K}/‖E−Ē‖_{∞,Ω} )
 #     μ_max|K = Cmax·h_K·‖ρ‖_{∞,K}·‖ |u| + √(γT) ‖_{∞,K}
@@ -1292,7 +1334,7 @@ end
 #     κ|K     = P/(γ−1)·μ|K            (heat conduction, on ∇T)
 #     β|K     = μ|K/‖ρ‖_{∞,K}          (density diffusion, on ∇ρ)
 #
-# with CR = 1, Cmax = 0.5 and P ≈ 0.1 the artificial Prandtl number
+# with C1 = 1, Cmax = 0.5 and P ≈ 0.1 the artificial Prandtl number
 # (inputs[:Pr]). NOTE that the leading ‖ρ−ρ̄‖_{∞,Ω} factor in μ₁ and the
 # ‖ρ‖_{∞,K} factor in μ_max make μ a DYNAMIC viscosity, which is what
 # _expansion_visc! wants for the momentum slots — so, unlike the θ path
@@ -1331,14 +1373,13 @@ function _dsgs_2d_energy!(μ_dsgs::AbstractMatrix{TT},
                           Pr::TT,
                           nelem::Int, ngl::Int,
                           lglobal_norms::Bool;
-                          CR::TT=TT(1.0), Cmax::TT=TT(0.5), Cmin::TT=zero(TT),
+                          C1::TT=TT(1.0), Cmax::TT=TT(0.5), Cmin::TT=zero(TT),
                           cutoff::TT=zero(TT)) where {TT<:AbstractFloat, TI<:Integer}
 
     γ    = PhysConst.γ
     γm1  = γ - one(TT)
     neqs = size(μ_dsgs, 2)
     eps  = TT(1.0e-16)
-    _dsgs_rsplit_size!(nelem)
 
     # --- Pass 1: rank-local means ⟨ρ⟩, ⟨ρu⟩, ⟨ρv⟩, ⟨ρE⟩ ----------------
     ρ_avg = zero(TT); ρu_avg = zero(TT)
@@ -1416,8 +1457,6 @@ function _dsgs_2d_energy!(μ_dsgs::AbstractMatrix{TT},
         wmax  = zero(TT)   # ‖ |u| + √(γT) ‖_{∞,K}
         ρmax  = zero(TT)   # ‖ρ‖_{∞,K}
 
-        rbest = zero(TT); tbest = zero(TT); sbest = zero(TT)   # the split, at the argmax
-
         for j = 1:ngl
             for i = 1:ngl
                 ip = connijk[ie,i,j,1]
@@ -1442,18 +1481,6 @@ function _dsgs_2d_energy!(μ_dsgs::AbstractMatrix{TT},
 
                 r1 = Rρ/dρ; r2 = Rm/dm; r3 = RE/dE
                 ratio = max(ratio, r1, r2, r3)
-                if _DSGS_RSPLIT[]
-                    if r1 >= rbest
-                        rbest = r1; tbest = abs(Tρ); sbest = abs(Sρ)
-                    end
-                    if r2 >= rbest
-                        rbest = r2
-                        tbest = sqrt(Tmu*Tmu + Tmv*Tmv); sbest = sqrt(Smu*Smu + Smv*Smv)
-                    end
-                    if r3 >= rbest
-                        rbest = r3; tbest = abs(TE); sbest = abs(SE)
-                    end
-                end
 
                 ρl = max(q[ip,1], eps)
                 ul = q[ip,2]/ρl
@@ -1467,12 +1494,8 @@ function _dsgs_2d_energy!(μ_dsgs::AbstractMatrix{TT},
             end
         end
 
-        if _DSGS_RSPLIT[]
-            _DSGS_RT[ie] = Float64(tbest); _DSGS_RS[ie] = Float64(sbest); _DSGS_RR[ie] = Float64(rbest)
-        end
-
         # eq. (3.5)-(3.7). Both branches carry a density, so μ is DYNAMIC.
-        μ_res = CR*h*h*dρ*_dsgs_cut(ratio, cutoff)
+        μ_res = C1*h*h*dρ*_dsgs_cut(ratio, cutoff)
         μ_cap = Cmax*h*ρmax*wmax
         μ_fl  = Cmin > zero(TT) ? Cmin*h*ρmax*wmax : zero(TT)   # background floor
         μ     = max(μ_fl, min(μ_cap, μ_res))
@@ -1487,6 +1510,46 @@ function _dsgs_2d_energy!(μ_dsgs::AbstractMatrix{TT},
     end
 
     return nothing
+end
+
+# :dsgs_rho_sensor — the node-to-node part of the density of an element (compute_dsgs_viscosity!,
+# DSGS_MHD 2D). On the LGL nodes of degree N the coefficient of P_N of a nodal line f is
+# (N/2) Σ_j ω_j P_N(ξ_j) f_j with P_N(ξ_j) = (−1)^(N−j) √(2/(N(N+1)ω_j)) (the LGL weights are
+# 2/(N(N+1)P_N(ξ_j)²) and the nodes the extrema of P_N), so the quadrature weights are all it needs.
+# _dsgs_pn_weights returns those weights over ln 10 (the mode of log₁₀ f from Σ w_j ln f_j);
+# _dsgs_logrho_mode the largest |mode| of log₁₀(ρ/ρ_ref) over the 2·ngl lines of element ie [dex].
+const _DSGS_NO_PNW = Float64[]
+const _DSGS_PNW    = Ref{Any}(nothing)
+function _dsgs_pn_weights(ω::AbstractVector{TT}, ngl::Int) where {TT<:AbstractFloat}
+    c = _DSGS_PNW[]
+    (c !== nothing && length(c) == ngl && eltype(c) == TT) && return c::Vector{TT}
+    N = ngl - 1
+    w = Vector{TT}(undef, ngl)
+    for j = 1:ngl
+        sgn = iseven(N - (j - 1)) ? one(TT) : -one(TT)
+        w[j] = TT(N)/2*ω[j]*sgn*sqrt(TT(2)/(TT(N*(N + 1))*ω[j]))/log(TT(10))
+    end
+    _DSGS_PNW[] = w
+    return w
+end
+@inline function _dsgs_logrho_mode(q::AbstractMatrix{TT}, qref::Union{Nothing,AbstractMatrix},
+                                   connijk::AbstractArray{TI,4}, pnw::AbstractVector,
+                                   ie::Int, ngl::Int) where {TT<:AbstractFloat, TI<:Integer}
+    a = zero(TT)
+    tiny = floatmin(TT)
+    @inbounds for l = 1:ngl
+        cξ = zero(TT); cη = zero(TT)
+        for m = 1:ngl
+            iξ = connijk[ie,m,l,1]; iη = connijk[ie,l,m,1]
+            rξ = max(q[iξ,1], tiny); rη = max(q[iη,1], tiny)
+            if qref !== nothing
+                rξ /= TT(qref[iξ,1]); rη /= TT(qref[iη,1])
+            end
+            cξ += TT(pnw[m])*log(rξ); cη += TT(pnw[m])*log(rη)
+        end
+        a = max(a, abs(cξ), abs(cη))
+    end
+    return a
 end
 
 # ================================================================================
@@ -1509,7 +1572,7 @@ end
 # globally (8x on this grid) to survive the shocks — which then over-damps
 # the smooth 90% of the domain.
 #
-#     μ_res|e = CR · Δ² · max_i ( ‖R_i‖_{∞,e} / ‖q_i − ⟨q_i⟩‖_{∞,Ω} )
+#     μ_res|e = C1 · Δ² · max_i ( ‖R_i‖_{∞,e} / ‖q_i − ⟨q_i⟩‖_{∞,Ω} )
 #     μ_max|e = Cmax · Δ  · (‖v‖ + c_f)_{∞,e}
 #     μ|e     = max(0, min(μ_max, μ_res))
 #
@@ -1594,9 +1657,25 @@ end
 #     O(q_i) (ρ changes by e⁻¹ across a 1 H₀ element), so the ratio stays
 #     the relative under-resolution rate the model intends.
 #
+#  *  lfast_floors (:dsgs_fast_floors). c in the floors (domain and element) is the fast-speed
+#     bound √((γp + |B|²)/ρ) of the mean state, so the floors stay O(1) for a fast wave at any β.
+#
 #  *  Cmin (:dsgs_Cmin). Background floor Cmin·Δ·(‖v‖+c_f) on μ, a fraction of the
 #     Cmax cap, for the node-to-node modes the residual cannot sense (see the
 #     kernel). 0 by default.
+#
+#  *  linduction (:dsgs_induction_sensor). The coefficient of the B slots (the
+#     resistivity) comes from the residuals of the induction equation alone,
+#     η = max(0, min(C_max Δ λ, C_1 Δ² max_{i∈B} ‖R_i‖/den_i)), with the same cap and
+#     floor; ρ, ρv, E and ψ keep the max over all equations. With ONE coefficient
+#     (Dao & Nazarov) an acoustic or slow-mode front in a low-β plasma, whose ρ and
+#     thermal residuals are O(c_s/Δ) while B hardly changes, makes the field as
+#     resistive as the gas is viscous. In the corona of
+#     problems/MHD/fluxEmergenceLeake2010 (REF 2) the coefficient was 0.5-3 L₀v₀
+#     from before the emergence on, and the coronal flux rope of the paper's figure
+#     formed small and was gone within 230 s (README; whether this option restores
+#     it is to be shown). An Alfvénic or fast-mode structure has δB/B = δv/c_f, so
+#     its η is its ν as before; a current sheet at the grid scale still gets the cap.
 #
 #  *  lconserved (:dsgs_conserved). Every slot receives the kinematic μ and
 #     the case's user_primitives! hands the assembly the conserved variables
@@ -1627,15 +1706,10 @@ end
 #     switches on there. The μ_dsgs output fields of slots 2-5 are then
 #     kinematic too.
 # ================================================================================
-# TEMPORARY DIAGNOSTIC (JEXPRESSO_DSGS_DEBUG=1): per-equation maximum of the
-# normalized residual, printed every 200 calls. Not for commit.
-const _DSGS_DBG   = Ref(false)
-const _DSGS_DBGN  = Ref(0)
-const _DSGS_DBGV  = zeros(Float64, 8)
-const _DSGS_DBGNU = Ref(0.0)
-const _DSGS_DBGCAP = Ref(0.0)
-const _DSGS_DBGLOC = zeros(Int, 4)     # (ie, i, j, ieq) of the largest ratio
-const _DSGS_DBGTOP = Ref(0.0)
+
+# Signed residual of slot k at node (i,j) of element ie: three-level time difference minus RHS per unit mass.
+@inline _dsgs_rsig(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k) =
+    (wt[1]*q[ip,k] + wt[2]*q1[ip,k] + wt[3]*q2[ip,k]) - imK*rhs_el[ie,i,j,k]
 
 function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                                  ::DSGS_MHD, ::NSD_2D,
@@ -1653,7 +1727,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                                  wt::NTuple{3,TT},
                                  connijk::AbstractArray{TI,4},
                                  Δelem::AbstractVector{TT},
-                                 γ::TT, Pr_t::TT, CR::TT, Cmax::TT,
+                                 γ::TT, Pr_t::TT, C1::TT, Cmax::TT,
                                  comm,
                                  nelem::Int, ngl::Int;
                                  lglobal_norms::Bool=false,
@@ -1663,18 +1737,26 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                                  lconserved::Bool=false,
                                  Cmin::TT=zero(TT),
                                  cutoff::TT=zero(TT),
-                                 lnazarov_energy::Bool=false) where {TT<:AbstractFloat, TI<:Integer}
+                                 lnazarov_energy::Bool=false,
+                                 lfast_floors::Bool=false,
+                                 lthermal::Bool=false,
+                                 linduction::Bool=false,
+                                 lflowcap::Bool=false,
+                                 stab::TT=zero(TT),
+                                 Δgap::Union{Nothing,AbstractVector{TT}}=nothing,
+                                 Δt::TT=zero(TT),
+                                 νphys::Union{Nothing,AbstractVector{TT}}=nothing,
+                                 ηphys::Union{Nothing,AbstractVector{TT}}=nothing,
+                                 rhosens::Union{Nothing,NTuple{3,TT}}=nothing,
+                                 qref::Union{Nothing,AbstractMatrix}=nothing) where {TT<:AbstractFloat, TI<:Integer}
     _DSGS_FROZEN[] && return nothing   # :dsgs_freeze_stage: keep this step's value
+    # :dsgs_rho_sensor: the weights that give the highest Legendre mode of log10 of a nodal line
+    pnw = rhosens === nothing ? _DSGS_NO_PNW : _dsgs_pn_weights(ω, ngl)
 
     neqs = size(μ_dsgs, 2)
     NRES = min(neqs, 8)          # residual max excludes the ψ slot
+    lth  = lthermal && neqs >= 9
     rel  = TT(1.0e-3)            # floor fraction of the physical scales
-    ldbg = get(ENV, "JEXPRESSO_DSGS_DEBUG", "") == "1"   # hoisted: no Ref read in the loops
-    _DSGS_DBG[] = ldbg
-    if ldbg
-        fill!(_DSGS_DBGV, 0.0); _DSGS_DBGNU[] = 0.0; _DSGS_DBGCAP[] = 0.0
-        _DSGS_DBGTOP[] = 0.0; fill!(_DSGS_DBGLOC, 0)
-    end
     # avg_e / den_e: preallocated element mean / spread scratch (llocal_norms)
     γm1  = γ - one(TT)
     eps  = TT(1.0e-16)
@@ -1726,7 +1808,10 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
     ρ_avg = max(abs(avg[1]), eps)
     p_avg = γm1*max(avg[4] - TT(0.5)*(avg[2]*avg[2] + avg[3]*avg[3] + avg[5]*avg[5])/ρ_avg
                     - TT(0.5)*(avg[6]*avg[6] + avg[7]*avg[7] + avg[8]*avg[8]), zero(TT))
-    c_avg = sqrt(max(γ*p_avg/ρ_avg, eps))
+    # :dsgs_fast_floors: the fast-speed bound √((γp + |B|²)/ρ) in place of c, so a resolved
+    # magnetosonic wave is not read as under-resolved at low β (ρc, ρc², √ρ c → ρc_f, γp+|B|², √(γp+|B|²)).
+    B2_avg = avg[6]*avg[6] + avg[7]*avg[7] + avg[8]*avg[8]
+    c_avg  = sqrt(max(lfast_floors ? (γ*p_avg + B2_avg)/ρ_avg : γ*p_avg/ρ_avg, eps))
     @inbounds begin
         denom[1] = _dsgs_denom(denom[1], rel*ρ_avg)                 # ρ
         mom_fl   = rel*ρ_avg*c_avg
@@ -1750,8 +1835,12 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
         Δ = Δelem[ie]/ngl
 
         ratio = zero(TT)      # max_i ‖R_i‖∞,e / denom_i
+        ratioB = zero(TT)     # the same over the B slots only (linduction)
         wmax  = zero(TT)      # (‖v‖ + c_f)∞,e
+        umax  = zero(TT)      # ‖v‖∞,e (lflowcap)
+        umax2 = zero(TT)      # the in-plane speed's ‖(u, v)‖∞,e (:dsgs_rho_sensor)
         ρ_el  = zero(TT)      # element-mean density
+        den_th = one(TT)      # thermal-energy normalization (lth)
 
         # Element-local normalization: ⟨q_i⟩_e and ‖q_i − ⟨q_i⟩_e‖∞,e, floored
         # at `rel` of the element-mean scales exactly as the domain norms are.
@@ -1791,7 +1880,8 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
             ρ_e = max(abs(avg_e[1]), eps)
             p_e = γm1*max(avg_e[4] - TT(0.5)*(avg_e[2]*avg_e[2] + avg_e[3]*avg_e[3] + avg_e[5]*avg_e[5])/ρ_e
                           - TT(0.5)*(avg_e[6]*avg_e[6] + avg_e[7]*avg_e[7] + avg_e[8]*avg_e[8]), zero(TT))
-            c_e = sqrt(max(γ*p_e/ρ_e, eps))
+            B2_e = avg_e[6]*avg_e[6] + avg_e[7]*avg_e[7] + avg_e[8]*avg_e[8]
+            c_e  = sqrt(max(lfast_floors ? (γ*p_e + B2_e)/ρ_e : γ*p_e/ρ_e, eps))
             den_e[1] = max(den_e[1], local_rel*ρ_e)
             mom_e    = local_rel*ρ_e*c_e
             den_e[2] = max(den_e[2], mom_e)
@@ -1807,6 +1897,25 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
             end
         end
         den = llocal_norms ? den_e : denom
+        if lth   # ρe = p/(γ−1), normalized per element for either norm scope: spread, floored at local_rel·γ p(q̄_K)
+            if !llocal_norms
+                for ieq = 1:9; avg_e[ieq] = zero(TT); end
+                for j = 1:ngl, i = 1:ngl, ieq = 1:9; avg_e[ieq] += q[connijk[ie,i,j,1],ieq]; end
+                for ieq = 1:9; avg_e[ieq] /= TT(ngl*ngl); end
+            end
+            ρm = max(abs(avg_e[1]), eps)
+            pm = γm1*max(avg_e[4] - TT(0.5)*(avg_e[2]*avg_e[2] + avg_e[3]*avg_e[3] + avg_e[5]*avg_e[5])/ρm -
+                         TT(0.5)*(avg_e[6]*avg_e[6] + avg_e[7]*avg_e[7] + avg_e[8]*avg_e[8]), zero(TT))
+            eavg = zero(TT); emin = typemax(TT); emax = typemin(TT)
+            for j = 1:ngl, i = 1:ngl
+                ip = connijk[ie,i,j,1]; ρn = max(q[ip,1], eps)
+                en = q[ip,4] - TT(0.5)*(q[ip,2]*q[ip,2] + q[ip,3]*q[ip,3] + q[ip,5]*q[ip,5])/ρn -
+                     TT(0.5)*(q[ip,6]*q[ip,6] + q[ip,7]*q[ip,7] + q[ip,8]*q[ip,8] + q[ip,9]*q[ip,9])
+                eavg += en; emin = min(emin, en); emax = max(emax, en)
+            end
+            eavg *= one(TT)/TT(ngl*ngl)
+            den_th = max(emax - eavg, eavg - emin, local_rel*γ*pm) + eps
+        end
 
         for j = 1:ngl
             for i = 1:ngl
@@ -1817,14 +1926,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                     R = abs((wt[1]*q[ip,ieq] + wt[2]*q1[ip,ieq] + wt[3]*q2[ip,ieq]) - imK*rhs_el[ie,i,j,ieq])
                     r = R/den[ieq]
                     ratio = max(ratio, r)
-                    if ldbg
-                        _DSGS_DBGV[ieq] = max(_DSGS_DBGV[ieq], Float64(r))
-                        if Float64(r) > _DSGS_DBGTOP[]
-                            _DSGS_DBGTOP[] = Float64(r)
-                            _DSGS_DBGLOC[1] = ie; _DSGS_DBGLOC[2] = i
-                            _DSGS_DBGLOC[3] = j;  _DSGS_DBGLOC[4] = ieq
-                        end
-                    end
+                    ieq >= 6 && (ratioB = max(ratioB, r))
                 end
 
                 ρl = max(q[ip,1], eps)
@@ -1839,19 +1941,29 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                 # over all propagation directions (a² = γp/ρ, b² = |B|²/ρ).
                 cf = sqrt(max(γ*pl/ρl + B2/ρl, zero(TT)))
                 wmax  = max(wmax, sqrt(ul*ul + vl*vl + wl*wl) + cf)
+                umax  = max(umax, sqrt(ul*ul + vl*vl + wl*wl))
+                umax2 = max(umax2, sqrt(ul*ul + vl*vl))
                 ρ_el += ρl
+                if lth   # R_ρe = R_E − v·R_m + ½|v|² R_ρ − B·R_B − ψ R_ψ
+                    Rth = _dsgs_rsig(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, 4) +
+                          TT(0.5)*(ul*ul + vl*vl + wl*wl)*_dsgs_rsig(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, 1) -
+                          ul*_dsgs_rsig(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, 2) -
+                          vl*_dsgs_rsig(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, 3) -
+                          wl*_dsgs_rsig(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, 5) -
+                          q[ip,6]*_dsgs_rsig(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, 6) -
+                          q[ip,7]*_dsgs_rsig(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, 7) -
+                          q[ip,8]*_dsgs_rsig(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, 8) -
+                          ψl*_dsgs_rsig(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, 9)
+                    ratio = max(ratio, abs(Rth)/den_th)
+                end
             end
         end
         ρ_el /= TT(ngl*ngl)
 
-        μ_res = CR*Δ*Δ*_dsgs_cut(ratio, cutoff)
+        μ_res = C1*Δ*Δ*_dsgs_cut(ratio, cutoff)
         μ_max = Cmax*Δ*wmax
         μ_c   = max(zero(TT), min(μ_max, μ_res))    # kinematic, m²/s (residual, capped)
         μ     = μ_c
-        if ldbg
-            _DSGS_DBGNU[]  = max(_DSGS_DBGNU[],  Float64(μ_c))
-            _DSGS_DBGCAP[] = max(_DSGS_DBGCAP[], Float64(μ_max))
-        end
 
         # Background floor Cmin·Δ·(‖v‖+c_f), a fraction of the wave-speed cap
         # (Cmin = 0 by default: pure Marras). The residual sensor is blind to a
@@ -1864,6 +1976,26 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
         # resolved structure by only √(Cmin Δ c t) ≈ 1 H₀ over the whole run.
         μ_floor = Cmin > zero(TT) ? Cmin*Δ*wmax : zero(TT)
         μ = max(μ, μ_floor)
+        # Stability cap (:dsgs_stab_cap = stab): never more than the explicit time step integrates,
+        # μ ≤ stab·Δx²/Δt with Δx the smallest LGL gap of the element. The first-order cap above grows
+        # with the fast speed, and where that has grown since the time step was chosen it passes the
+        # limit of the explicit scheme: with CarpenterKennedy2N54 on degree-4 elements, μ = C_max Δ c_f
+        # with C_max = 0.5 is unstable from a fast CFL number of ~0.6 (viscous number 0.36), far below
+        # the 1.6 of the advection alone (problems/MHD/fluxEmergenceLeake2010, README, "Time step").
+        μ_stab = (stab > zero(TT) && Δgap !== nothing && Δt > zero(TT)) ? stab*Δgap[ie]*Δgap[ie]/Δt : TT(Inf)
+        if μ > μ_stab
+            _dsgs_stab_report(μ, μ_stab, μ_max)
+            μ = μ_stab
+        end
+        _dsgs_record!(ratio, μ)          # running maxima over the run (_DSGS_RUN_STATS)
+        # resistivity: the same μ, or (linduction) the one of the induction residuals alone
+        μ_B = linduction ? max(max(zero(TT), min(μ_max, C1*Δ*Δ*_dsgs_cut(ratioB, cutoff))), μ_floor) : μ
+        μ_B = min(μ_B, μ_stab)
+        # (lflowcap, :dsgs_eta_flow_cap) capped at the first-order diffusivity of the frozen-in field,
+        # C_max Δ ‖v‖∞,e, the flow speed alone: B is carried by v, and the fast speed of the cap above
+        # is the momentum's (problems/MHD/fluxEmergenceLeake2010: at a coronal current sheet
+        # C_max Δ c_f is ~10 L₀v₀, a Lundquist number of a few hundred)
+        lflowcap && (μ_B = max(min(μ_B, Cmax*Δ*umax), μ_floor))
 
         # dynamic coefficient for u/v/w/T: ρ̄·μ with the element mean, or the
         # kinematic μ that SGS_diffusion(::DSGS_MHD) scales by the nodal ρ
@@ -1876,6 +2008,22 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
         # needs it — the LGL undershoot of that contact goes below the 1e-8
         # of its light side as soon as it is displaced (fluxEmergenceSon2025).
         μ_dsgs[ie,1] = visc_coeff[1]*μ                             # ρ
+        if rhosens !== nothing
+            # :dsgs_rho_sensor = (a₀, a₁, C): where the density of the element has a node-to-node part —
+            # the highest Legendre mode of log₁₀(ρ/ρ_e) along any of its lines, a: a contact it cannot
+            # resolve, or the wiggle one leaves behind — the mass slot gets the first-order diffusivity
+            # of a field carried by the flow, C Δ ‖(u, v)‖∞, ramped from a = a₀ to a₁ and held to the
+            # stability limit. The residual sensor hardly sees a contact (it moves with the flow, at a
+            # pressure that does not change), and with :μ[1] < 1 the density has a fraction of what it
+            # sets: a row of nodes at an element face in a steep, sheared edge then loses its mass to its
+            # neighbours within a minute (problems/MHD/fluxEmergenceLeake2010, README, "The density
+            # sensor"). Nothing where the density is smooth or the plasma at rest.
+            aw = _dsgs_logrho_mode(q, qref, connijk, pnw, ie, ngl)
+            Sw = (aw - rhosens[1])/(rhosens[2] - rhosens[1])
+            if Sw > zero(TT)
+                μ_dsgs[ie,1] = max(μ_dsgs[ie,1], min(rhosens[3]*Δ*umax2*min(Sw, one(TT)), μ_stab))
+            end
+        end
         if lconserved
             # Laplacian on the CONSERVED variables (the case's user_primitives!
             # returns ρ, ρu, ρv, E, ρw, B, ψ themselves, rhs.jl drops the τ·u
@@ -1919,25 +2067,871 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
             end
         end
         for ieq = 6:min(neqs,8)
-            μ_dsgs[ie,ieq] = visc_coeff[ieq]*μ                     # B (resistivity)
+            μ_dsgs[ie,ieq] = visc_coeff[ieq]*μ_B                   # B (resistivity)
         end
         if neqs >= 9
             μ_dsgs[ie,9] = visc_coeff[9]*μ                         # ψ
         end
-    end
+        # A :μ multiplier above 1 (a resistivity factor, say) must not carry a slot past the stability
+        # cap that μ and μ_B were held to: the cap is the explicit step's, whatever the slot. With
+        # multipliers up to 1 this changes nothing. Conserved form only: every slot is kinematic there.
+        if lconserved && isfinite(μ_stab)
+            for ieq = 1:neqs
+                μ_dsgs[ie,ieq] = min(μ_dsgs[ie,ieq], μ_stab)
+            end
+        end
 
-    if ldbg
-        _DSGS_DBGN[] += 1
-        if _DSGS_DBGN[] <= 12 || _DSGS_DBGN[] % 200 == 0
-            edge = (_DSGS_DBGLOC[2] == 1 || _DSGS_DBGLOC[2] == ngl ||
-                    _DSGS_DBGLOC[3] == 1 || _DSGS_DBGLOC[3] == ngl) ? "EDGE" : "int "
-            @printf(" # DSGS dbg call %6d  nu_max=%.4e cap=%.4e  argmax: eq %d node (%d,%d) of %d %s  ratio by eq: %s   denom: %s\n",
-                    _DSGS_DBGN[], _DSGS_DBGNU[], _DSGS_DBGCAP[],
-                    _DSGS_DBGLOC[4], _DSGS_DBGLOC[2], _DSGS_DBGLOC[3], ngl, edge,
-                    join((@sprintf("%.2e", _DSGS_DBGV[k]) for k = 1:NRES), " "),
-                    join((@sprintf("%.2e", Float64(denom[k])) for k = 1:NRES), " "))
+        # Explicit physical dissipation of a visco-resistive case (:mhd_dissipation, as the 3D
+        # kernel below): kinematic ν on the momentum slots (ρu, ρv, ρw; the dynamic ρ̄ν in the
+        # non-conserved form without the nodal-ρ scaling) and η on the B slots, on top of the
+        # DynSGS coefficient. Not on ρ, E or ψ.
+        if νphys !== nothing
+            νp = (lconserved || lnodal_rho) ? νphys[ie] : ρ_el*νphys[ie]
+            μ_dsgs[ie,2] += νp
+            μ_dsgs[ie,3] += νp
+            neqs >= 5 && (μ_dsgs[ie,5] += νp)
+        end
+        if ηphys !== nothing
+            for ieq = 6:min(neqs,8)
+                μ_dsgs[ie,ieq] += ηphys[ie]
+            end
         end
     end
+
+    return nothing
+end
+
+# ================================================================================
+# _dsgs_curl_resistive_2d!: divergence-preserving DynSGS resistivity in 2D
+# (:dsgs_curl_resistivity).
+#
+# The component Laplacian ∇·(η∇B) of the conserved-form kernel does not keep the
+# discrete divergence of the field: with η constant per element its strong-form,
+# lumped-mass DSS divergence is as large as the tendency itself (measured on
+# stretched quadrilaterals), so wherever the sensor fires on B it makes ∇·B,
+# which GLM then carries away (in a low-β corona as a Lorentz force B δB/ρ).
+# The ideal induction term does keep it: ∂ₜB_x = −∂_y E_z, ∂ₜB_y = ∂_x E_z is the
+# DSS-averaged strong-form curl of a single-valued nodal E_z, whose discrete
+# divergence vanishes identically. This routine writes the resistive part of
+# the in-plane induction the same way,
+#
+#     ∂ₜ(B_x, B_y) = −∇ₕ×(E ẑ),      E = η j_z,   j_z = ∂_x δB_y − ∂_y δB_x,
+#
+# with δB = B − B_e the departure from the reference field (zero at rest), η the
+# element coefficient of the B slots (DynSGS + :mhd_dissipation), and E the
+# lumped-mass average of the element values η_e j_z,e at each node, summed over
+# the ranks (DSS_global_RHS! on the scratch array `scr`, an npoin × neqs array
+# that is zero on entry and is left zero). The element contributions ω J (−∂_y E,
+# ∂_x E) are added to slots 6 and 7 of rhs_diff_el, whose own Laplacian the
+# caller has switched off. For a solenoidal field and constant η this is η∇²B,
+# the operator it replaces. B_z (no part in ∇·B in 2D) and the energy keep their
+# Laplacians: the conserved-form Laplacian of E already carries the magnetic
+# energy flux and the Ohmic heating of the resistive term to leading order.
+# ================================================================================
+function _dsgs_curl_resistive_2d!(rhs_diff_el::AbstractArray{TT}, scr::AbstractMatrix{TT},
+                                  ηe::AbstractVector{TT}, q::AbstractMatrix{TT}, qe::AbstractMatrix,
+                                  connijk::AbstractArray{TI,4}, ω::AbstractVector, dψ::AbstractMatrix,
+                                  Je::AbstractArray, dξdx::AbstractArray, dξdy::AbstractArray,
+                                  dηdx::AbstractArray, dηdy::AbstractArray,
+                                  g_dss_cache, neqs::Int, nelem::Int, ngl::Int, npoin::Int,
+                                  wall::AbstractVector{Bool}=Bool[]) where {TT<:AbstractFloat, TI<:Integer}
+    fill!(scr, zero(TT))
+    @inbounds for ie = 1:nelem
+        η = ηe[ie]
+        for l = 1:ngl, k = 1:ngl
+            dBxdξ = zero(TT); dBxdη = zero(TT); dBydξ = zero(TT); dBydη = zero(TT)
+            for m = 1:ngl
+                ipξ = connijk[ie,m,l,1]; ipη = connijk[ie,k,m,1]
+                dBxdξ += dψ[m,k]*(q[ipξ,6] - qe[ipξ,6]); dBxdη += dψ[m,l]*(q[ipη,6] - qe[ipη,6])
+                dBydξ += dψ[m,k]*(q[ipξ,7] - qe[ipξ,7]); dBydη += dψ[m,l]*(q[ipη,7] - qe[ipη,7])
+            end
+            jz = (dBydξ*dξdx[ie,k,l] + dBydη*dηdx[ie,k,l]) - (dBxdξ*dξdy[ie,k,l] + dBxdη*dηdy[ie,k,l])
+            w  = ω[k]*ω[l]*Je[ie,k,l]
+            ip = connijk[ie,k,l,1]
+            scr[ip,1] += w*η*jz
+            scr[ip,2] += w
+        end
+    end
+    DSS_global_RHS!(scr, g_dss_cache, neqs)
+    # E = 0 on the walls (wall[ip], the nodes of the non-periodic boundary edges): a
+    # conducting wall for the resistive field, as the ideal E = −u×B is at a no-slip wall.
+    # With the wall values of the one-sided E kept, the operator has growing modes, the
+    # fastest at the corners of the domain (its Poynting flux through the wall feeds
+    # them); with E = 0 there it has none (problems/MHD/fluxEmergenceLeake2010, README,
+    # "Divergence of B"). The update is still the curl of a nodal scalar: ∇·B is kept.
+    lwall = length(wall) == npoin
+    @inbounds for ip = 1:npoin
+        scr[ip,1] = (scr[ip,2] > zero(TT) && !(lwall && wall[ip])) ? scr[ip,1]/scr[ip,2] : zero(TT)
+    end
+    @inbounds for ie = 1:nelem
+        for l = 1:ngl, k = 1:ngl
+            dEdξ = zero(TT); dEdη = zero(TT)
+            for m = 1:ngl
+                dEdξ += dψ[m,k]*scr[connijk[ie,m,l,1],1]
+                dEdη += dψ[m,l]*scr[connijk[ie,k,m,1],1]
+            end
+            dEdx = dEdξ*dξdx[ie,k,l] + dEdη*dηdx[ie,k,l]
+            dEdy = dEdξ*dξdy[ie,k,l] + dEdη*dηdy[ie,k,l]
+            w = ω[k]*ω[l]*Je[ie,k,l]
+            rhs_diff_el[ie,k,l,6] -= w*dEdy
+            rhs_diff_el[ie,k,l,7] += w*dEdx
+        end
+    end
+    fill!(scr, zero(TT))
+    return nothing
+end
+
+# ================================================================================
+# _dsgs_energy_consistent_2d!: the energy slot of the energy-consistent DynSGS-MHD
+# (:dsgs_thermal_energy, dsgs_thermal_energy above), 2D conserved element form.
+#
+# rhs_diff_el holds the element contributions (×ω J) of every slot's DynSGS term, the E
+# slot's being the diffusion of the thermal energy departure. At each element node this
+# adds to the E slot the energy those terms move into or out of the kinetic, magnetic
+# and ψ energies,
+#
+#     W = u·R_ρu − ½|u|² R_ρ + B·R_B + ψ R_ψ,
+#
+# which the pressure p = (γ−1)(E − ½ρ|u|² − ½|B|² − ½ψ²) then does not see (u, B, ψ are
+# nodal, so the DSS sum of the element products is the product of the assembled rates),
+# and the heat they dissipate, ω J Q with
+#
+#     Q = max(0, ρ_e Σ_i μ_i ∇m̃_i·∇u_i) + η_⊥ j_z(δB)² + η_z |∇δBz|² + μ_ψ |∇ψ|²,
+#
+# m̃ = ρu/ρ_e (the reference-weighted momentum primitive), δB = B − B_e, j_z = ∂δBy/∂x −
+# ∂δBx/∂y (the curl form, :dsgs_curl_resistivity; η|∇δBx|² + η|∇δBy|² for the component
+# Laplacian). Every term of Q is ≥ 0, so the DynSGS changes p only by diffusing the
+# internal energy and by heating. Total energy is conserved to the discretization: the
+# momentum part exactly where the viscous term is not clipped, the field part up to
+# ∫η ∇B_e:∇δB, a boundary term for a potential reference field. Explicit ν, η
+# (:mhd_dissipation, :mhd_anomalous_eta) ride in μ_dsgs, so their heating is included.
+# :dsgs_heating (dsgs_heat_factor, dsgs_heat_shock, dsgs_heat_viscous above) scales Q or keeps
+# only its shock-viscosity and explicit parts, or its viscous and explicit parts; νphys, ηphys
+# are those explicit coefficients.
+# ================================================================================
+function _dsgs_energy_consistent_2d!(rhs_diff_el::AbstractArray{TT}, μ_dsgs::AbstractMatrix{TT},
+                                     q::AbstractMatrix{TT}, qe::AbstractMatrix,
+                                     connijk::AbstractArray{TI,4}, ω::AbstractVector, dψ::AbstractMatrix,
+                                     Je::AbstractArray, dξdx::AbstractArray, dξdy::AbstractArray,
+                                     dηdx::AbstractArray, dηdy::AbstractArray,
+                                     nelem::Int, ngl::Int, lcurlB::Bool;
+                                     νphys::Union{Nothing,AbstractVector}=nothing,
+                                     ηphys::Union{Nothing,AbstractVector}=nothing,
+                                     lvel::Bool=false,
+                                     μstab::Union{Nothing,AbstractVector}=nothing) where {TT<:AbstractFloat, TI<:Integer}
+    fheat  = TT(dsgs_heat_factor[])
+    lshock = dsgs_heat_shock[]
+    lvisc  = dsgs_heat_viscous[]
+    lnode  = lvel && μstab !== nothing
+    @inbounds for ie = 1:nelem
+        μu = μ_dsgs[ie,2]; μv = μ_dsgs[ie,3]; μw = μ_dsgs[ie,5]
+        ηx = μ_dsgs[ie,6]; ηy = μ_dsgs[ie,7]; ηz = μ_dsgs[ie,8]; μψ = μ_dsgs[ie,9]
+        # (lvel, :dsgs_velocity_viscosity: the momentum is diffused with the mass slot's coefficient μ_ρ and
+        # the rest of the viscosity is the stress ρ_e s_min (μ − μ_ρ)₊ ∇v, _dsgs_velocity_viscosity_2d! below)
+        smin = lvel ? _dsgs_smin_2d(q, qe, connijk, ie, ngl) : one(TT)
+        μρ   = lvel ? μ_dsgs[ie,1] : zero(TT)
+        # (:dsgs_velocity_weight => "node": the stress weighs node q with ρ_e min(s_q, h s_min), as the kernel below)
+        scap = lnode ? _dsgs_scap(smin, max(μu - μρ, μv - μρ, μw - μρ, zero(TT)), μρ, TT(μstab[ie])) : smin
+        # the explicit ν, η riding in μ_dsgs (dsgs_heat_shock: they heat, the DynSGS part by compression only)
+        νp = (lshock && νphys !== nothing) ? TT(νphys[ie]) : zero(TT)
+        ηp = ((lshock || lvisc) && ηphys !== nothing) ? TT(ηphys[ie]) : zero(TT)
+        for l = 1:ngl, k = 1:ngl
+            # element-local ξ and η derivatives of u, m̃ = ρu/ρ_e, δB and ψ at node (k, l)
+            duξ = zero(TT); duη = zero(TT); dvξ = zero(TT); dvη = zero(TT); dwξ = zero(TT); dwη = zero(TT)
+            dmuξ = zero(TT); dmuη = zero(TT); dmvξ = zero(TT); dmvη = zero(TT); dmwξ = zero(TT); dmwη = zero(TT)
+            dbxξ = zero(TT); dbxη = zero(TT); dbyξ = zero(TT); dbyη = zero(TT); dbzξ = zero(TT); dbzη = zero(TT)
+            dpξ = zero(TT); dpη = zero(TT)
+            for m = 1:ngl
+                aξ = dψ[m,k]; aη = dψ[m,l]
+                iξ = connijk[ie,m,l,1]; iη = connijk[ie,k,m,1]
+                rξ = one(TT)/q[iξ,1]; rη = one(TT)/q[iη,1]
+                eξ = one(TT)/qe[iξ,1]; eη = one(TT)/qe[iη,1]
+                duξ += aξ*q[iξ,2]*rξ; duη += aη*q[iη,2]*rη
+                dvξ += aξ*q[iξ,3]*rξ; dvη += aη*q[iη,3]*rη
+                dwξ += aξ*q[iξ,5]*rξ; dwη += aη*q[iη,5]*rη
+                dmuξ += aξ*q[iξ,2]*eξ; dmuη += aη*q[iη,2]*eη
+                dmvξ += aξ*q[iξ,3]*eξ; dmvη += aη*q[iη,3]*eη
+                dmwξ += aξ*q[iξ,5]*eξ; dmwη += aη*q[iη,5]*eη
+                dbxξ += aξ*(q[iξ,6] - qe[iξ,6]); dbxη += aη*(q[iη,6] - qe[iη,6])
+                dbyξ += aξ*(q[iξ,7] - qe[iξ,7]); dbyη += aη*(q[iη,7] - qe[iη,7])
+                dbzξ += aξ*(q[iξ,8] - qe[iξ,8]); dbzη += aη*(q[iη,8] - qe[iη,8])
+                dpξ  += aξ*(q[iξ,9] - qe[iξ,9]); dpη  += aη*(q[iη,9] - qe[iη,9])
+            end
+            ξx = dξdx[ie,k,l]; ξy = dξdy[ie,k,l]; ηxk = dηdx[ie,k,l]; ηyk = dηdy[ie,k,l]
+            dudx = duξ*ξx + duη*ηxk;    dudy = duξ*ξy + duη*ηyk
+            dvdx = dvξ*ξx + dvη*ηxk;    dvdy = dvξ*ξy + dvη*ηyk
+            dwdx = dwξ*ξx + dwη*ηxk;    dwdy = dwξ*ξy + dwη*ηyk
+            dmudx = dmuξ*ξx + dmuη*ηxk; dmudy = dmuξ*ξy + dmuη*ηyk
+            dmvdx = dmvξ*ξx + dmvη*ηxk; dmvdy = dmvξ*ξy + dmvη*ηyk
+            dmwdx = dmwξ*ξx + dmwη*ηxk; dmwdy = dmwξ*ξy + dmwη*ηyk
+            dbxdx = dbxξ*ξx + dbxη*ηxk; dbxdy = dbxξ*ξy + dbxη*ηyk
+            dbydx = dbyξ*ξx + dbyη*ηxk; dbydy = dbyξ*ξy + dbyη*ηyk
+            dbzdx = dbzξ*ξx + dbzη*ηxk; dbzdy = dbzξ*ξy + dbzη*ηyk
+            dpdx  = dpξ*ξx + dpη*ηxk;   dpdy  = dpξ*ξy + dpη*ηyk
+            ip  = connijk[ie,k,l,1]
+            ρe  = TT(qe[ip,1])
+            if lvel
+                # what the two terms dissipate: (ρ μ_ρ + ρ_e s_min (μ − μ_ρ)₊) |∇v|², never negative
+                # (lnode: ρ_e min(s, h s_min) for ρ_e s_min)
+                ρe = lnode ? ρe*min(q[ip,1]/ρe, scap) : ρe*smin
+                dmudx = dudx; dmudy = dudy; dmvdx = dvdx; dmvdy = dvdy; dmwdx = dwdx; dmwdy = dwdy
+                gu = dudx*dudx + dudy*dudy; gv = dvdx*dvdx + dvdy*dvdy; gw = dwdx*dwdx + dwdy*dwdy
+                Dm = q[ip,1]*μρ*(gu + gv + gw) +
+                     ρe*(max(μu - μρ, zero(TT))*gu + max(μv - μρ, zero(TT))*gv + max(μw - μρ, zero(TT))*gw)
+            else
+                Dm = ρe*(μu*(dudx*dmudx + dudy*dmudy) + μv*(dvdx*dmvdx + dvdy*dmvdy) +
+                         μw*(dwdx*dmwdx + dwdy*dmwdy))
+            end
+            jz  = dbydx - dbxdy
+            QB  = lcurlB ? ηx*jz*jz : ηx*(dbxdx*dbxdx + dbxdy*dbxdy) + ηy*(dbydx*dbydx + dbydy*dbydy)
+            ρ   = q[ip,1]; u = q[ip,2]/ρ; v = q[ip,3]/ρ; w = q[ip,5]/ρ
+            if lshock
+                # (lvel: the explicit ν is part of the stress on the velocity gradient, as far as μ − μ_ρ holds it)
+                νe  = lvel ? min(νp, max(μu - μρ, zero(TT))) : νp
+                Dp  = max(ρe*νe*((dudx*dmudx + dudy*dmudy) + (dvdx*dmvdx + dvdy*dmvdy) + (dwdx*dmwdx + dwdy*dmwdy)), zero(TT))
+                QBp = (lcurlB ? ηp*jz*jz : ηp*(dbxdx*dbxdx + dbxdy*dbxdy + dbydx*dbydx + dbydy*dbydy)) +
+                      ηp*(dbzdx*dbzdx + dbzdy*dbzdy)
+                dv  = min(dudx + dvdy, zero(TT))
+                wsh = lvel ? ρ*μρ + ρe*max(μu - μρ - νe, zero(TT)) : ρ*max(μu - νp, zero(TT))
+                Q   = Dp + QBp + min(wsh*dv*dv, max(max(Dm, zero(TT)) - Dp, zero(TT)))
+            elseif lvisc
+                # all the viscous dissipation (DynSGS and explicit ν), and the explicit η's Ohmic heat
+                QBp = (lcurlB ? ηp*jz*jz : ηp*(dbxdx*dbxdx + dbxdy*dbxdy + dbydx*dbydx + dbydy*dbydy)) +
+                      ηp*(dbzdx*dbzdx + dbzdy*dbzdy)
+                Q   = max(Dm, zero(TT)) + QBp
+            else
+                Q   = fheat*(max(Dm, zero(TT)) + QB + ηz*(dbzdx*dbzdx + dbzdy*dbzdy) + μψ*(dpdx*dpdx + dpdy*dpdy))
+            end
+            W   = u*rhs_diff_el[ie,k,l,2] + v*rhs_diff_el[ie,k,l,3] + w*rhs_diff_el[ie,k,l,5] -
+                  TT(0.5)*(u*u + v*v + w*w)*rhs_diff_el[ie,k,l,1] +
+                  q[ip,6]*rhs_diff_el[ie,k,l,6] + q[ip,7]*rhs_diff_el[ie,k,l,7] +
+                  q[ip,8]*rhs_diff_el[ie,k,l,8] + q[ip,9]*rhs_diff_el[ie,k,l,9]
+            rhs_diff_el[ie,k,l,4] += W + ω[k]*ω[l]*Je[ie,k,l]*Q
+        end
+    end
+    return nothing
+end
+
+# ================================================================================
+# _dsgs_energy_consistent_3d!: the same energy slot in 3D (:dsgs_thermal_energy with the 3D
+# conserved element form and the reference weight, :dsgs_ref_weight), for the 3D Leake cases.
+# rhs_diff_el[ie,i,j,k,s] holds the element contributions of every slot's DynSGS term (and of
+# the explicit ν, η riding in μ_dsgs), the E slot's being the diffusion of the thermal energy
+# departure; this adds, node by node,
+#
+#     W = u·R_ρu − ½|u|² R_ρ + B·R_B + ψ R_ψ      and      ω J Q,
+#
+#     Q = max(0, ρ_e Σ_i μ_i ∇m̃_i·∇u_i) + Σ_c η_c |∇δB_c|² + μ_ψ |∇δψ|²
+#
+# (m̃ = ρu/ρ_e; the B slots are component Laplacians in 3D, so their heat is the gradient
+# form). With :dsgs_heating => "shock" the explicit ν and η heat in full, the DynSGS viscosity
+# only where the flow is compressed and the DynSGS resistivity not at all; with "viscous" all the
+# viscous dissipation and the explicit η heat, the DynSGS resistivity not at all (2D, above).
+# ================================================================================
+# x, y, z derivatives of field f at element node (ie, i, j, k) from its ξ, η, ζ derivatives
+@inline function _dsgs_g3(Fξ, Fη, Fζ, ie, i, j, k, f, ξx, ξy, ξz, hx, hy, hz, zx, zy, zz)
+    @inbounds a = Fξ[ie,i,j,k,f]; @inbounds b = Fη[ie,i,j,k,f]; @inbounds c = Fζ[ie,i,j,k,f]
+    return (a*ξx + b*hx + c*zx, a*ξy + b*hy + c*zy, a*ξz + b*hz + c*zz)
+end
+
+# Buffers of _dsgs_energy_consistent_3d!, kept between calls (one set per element count and type).
+const _DSGS_E3D_BUF = Ref{Any}(nothing)
+
+function _dsgs_energy_consistent_3d!(rhs_diff_el::AbstractArray{TT}, μ_dsgs::AbstractMatrix{TT},
+                                     q::AbstractMatrix{TT}, qe::AbstractMatrix,
+                                     connijk::AbstractArray{TI,4}, ω::AbstractVector, dψ::AbstractMatrix,
+                                     Je::AbstractArray,
+                                     dξdx::AbstractArray, dξdy::AbstractArray, dξdz::AbstractArray,
+                                     dηdx::AbstractArray, dηdy::AbstractArray, dηdz::AbstractArray,
+                                     dζdx::AbstractArray, dζdy::AbstractArray, dζdz::AbstractArray,
+                                     nelem::Int, ngl::Int;
+                                     νphys::Union{Nothing,AbstractVector}=nothing,
+                                     ηphys::Union{Nothing,AbstractVector}=nothing) where {TT<:AbstractFloat, TI<:Integer}
+    fheat  = TT(dsgs_heat_factor[])
+    lshock = dsgs_heat_shock[]
+    lvisc  = dsgs_heat_viscous[]
+    NF = 10   # u, v, w, m̃u, m̃v, m̃w (ρu/ρ_e …), δBx, δBy, δBz, δψ at every element node
+    # The element arrays of this code have the element index fastest ([ie, i, j, k]): every loop below runs
+    # over the elements innermost, so that those arrays are read in order (the kernel is bound by memory).
+    b = _DSGS_E3D_BUF[]
+    if b === nothing || size(b[1]) != (nelem, ngl, ngl, ngl, NF) || eltype(b[1]) != TT
+        b = (zeros(TT, nelem, ngl, ngl, ngl, NF), zeros(TT, nelem, ngl, ngl, ngl, NF),
+             zeros(TT, nelem, ngl, ngl, ngl, NF), zeros(TT, nelem, ngl, ngl, ngl, NF))
+        _DSGS_E3D_BUF[] = b
+    end
+    F  = b[1]::Array{TT,5}; Fξ = b[2]::Array{TT,5}; Fη = b[3]::Array{TT,5}; Fζ = b[4]::Array{TT,5}
+    @inbounds for k = 1:ngl, j = 1:ngl, i = 1:ngl
+        for ie = 1:nelem
+            ip = connijk[ie,i,j,k]
+            r = one(TT)/q[ip,1]; e = one(TT)/TT(qe[ip,1])
+            F[ie,i,j,k,1] = q[ip,2]*r; F[ie,i,j,k,2] = q[ip,3]*r; F[ie,i,j,k,3] = q[ip,5]*r
+            F[ie,i,j,k,4] = q[ip,2]*e; F[ie,i,j,k,5] = q[ip,3]*e; F[ie,i,j,k,6] = q[ip,5]*e
+            F[ie,i,j,k,7] = q[ip,6] - TT(qe[ip,6]); F[ie,i,j,k,8] = q[ip,7] - TT(qe[ip,7])
+            F[ie,i,j,k,9] = q[ip,8] - TT(qe[ip,8]); F[ie,i,j,k,10] = q[ip,9] - TT(qe[ip,9])
+        end
+    end
+    # ξ, η, ζ derivatives (the derivative at node i is Σ_m dψ[m,i] f[m], as in the 2D kernel)
+    fill!(Fξ, zero(TT)); fill!(Fη, zero(TT)); fill!(Fζ, zero(TT))
+    @inbounds for f = 1:NF, k = 1:ngl, j = 1:ngl, i = 1:ngl, m = 1:ngl
+        a = dψ[m,i]; bη = dψ[m,j]; c = dψ[m,k]
+        @simd for ie = 1:nelem
+            Fξ[ie,i,j,k,f] += a*F[ie,m,j,k,f]
+            Fη[ie,i,j,k,f] += bη*F[ie,i,m,k,f]
+            Fζ[ie,i,j,k,f] += c*F[ie,i,j,m,f]
+        end
+    end
+    @inbounds for k = 1:ngl, j = 1:ngl, i = 1:ngl
+        wq = ω[i]*ω[j]*ω[k]
+        for ie = 1:nelem
+            ξx = dξdx[ie,i,j,k]; ξy = dξdy[ie,i,j,k]; ξz = dξdz[ie,i,j,k]
+            hx = dηdx[ie,i,j,k]; hy = dηdy[ie,i,j,k]; hz = dηdz[ie,i,j,k]
+            zx = dζdx[ie,i,j,k]; zy = dζdy[ie,i,j,k]; zz = dζdz[ie,i,j,k]
+            # x, y, z derivatives of the fields (_dsgs_g3: no closures here, they box)
+            g1 = _dsgs_g3(Fξ, Fη, Fζ, ie, i, j, k, 1, ξx, ξy, ξz, hx, hy, hz, zx, zy, zz)
+            g2 = _dsgs_g3(Fξ, Fη, Fζ, ie, i, j, k, 2, ξx, ξy, ξz, hx, hy, hz, zx, zy, zz)
+            g3 = _dsgs_g3(Fξ, Fη, Fζ, ie, i, j, k, 3, ξx, ξy, ξz, hx, hy, hz, zx, zy, zz)
+            g4 = _dsgs_g3(Fξ, Fη, Fζ, ie, i, j, k, 4, ξx, ξy, ξz, hx, hy, hz, zx, zy, zz)
+            g5 = _dsgs_g3(Fξ, Fη, Fζ, ie, i, j, k, 5, ξx, ξy, ξz, hx, hy, hz, zx, zy, zz)
+            g6 = _dsgs_g3(Fξ, Fη, Fζ, ie, i, j, k, 6, ξx, ξy, ξz, hx, hy, hz, zx, zy, zz)
+            b1 = _dsgs_g3(Fξ, Fη, Fζ, ie, i, j, k, 7, ξx, ξy, ξz, hx, hy, hz, zx, zy, zz)
+            b2 = _dsgs_g3(Fξ, Fη, Fζ, ie, i, j, k, 8, ξx, ξy, ξz, hx, hy, hz, zx, zy, zz)
+            b3 = _dsgs_g3(Fξ, Fη, Fζ, ie, i, j, k, 9, ξx, ξy, ξz, hx, hy, hz, zx, zy, zz)
+            g1x = g1[1]; g2y = g2[2]; g3z = g3[3]
+            d14 = g1[1]*g4[1] + g1[2]*g4[2] + g1[3]*g4[3]          # ∇u·∇m̃u
+            d25 = g2[1]*g5[1] + g2[2]*g5[2] + g2[3]*g5[3]
+            d36 = g3[1]*g6[1] + g3[2]*g6[2] + g3[3]*g6[3]
+            gb1 = b1[1]*b1[1] + b1[2]*b1[2] + b1[3]*b1[3]
+            gb2 = b2[1]*b2[1] + b2[2]*b2[2] + b2[3]*b2[3]
+            gb3 = b3[1]*b3[1] + b3[2]*b3[2] + b3[3]*b3[3]
+            μu = μ_dsgs[ie,2]; μv = μ_dsgs[ie,3]; μw = μ_dsgs[ie,5]
+            ip = connijk[ie,i,j,k]
+            ρe = TT(qe[ip,1])
+            Dm = ρe*(μu*d14 + μv*d25 + μw*d36)
+            ρ  = q[ip,1]; u = q[ip,2]/ρ; v = q[ip,3]/ρ; w = q[ip,5]/ρ
+            if lshock
+                νp  = νphys !== nothing ? TT(νphys[ie]) : zero(TT)
+                ηp  = ηphys !== nothing ? TT(ηphys[ie]) : zero(TT)
+                Dp  = max(ρe*νp*(d14 + d25 + d36), zero(TT))
+                QBp = ηp*(gb1 + gb2 + gb3)
+                dv  = min(g1x + g2y + g3z, zero(TT))          # ∇·v where compressed
+                wsh = ρ*max(μu - νp, zero(TT))
+                Q   = Dp + QBp + min(wsh*dv*dv, max(max(Dm, zero(TT)) - Dp, zero(TT)))
+            elseif lvisc
+                # all the viscous dissipation (DynSGS and explicit ν), and the explicit η's Ohmic heat
+                ηp  = ηphys !== nothing ? TT(ηphys[ie]) : zero(TT)
+                Q   = max(Dm, zero(TT)) + ηp*(gb1 + gb2 + gb3)
+            else
+                gp  = _dsgs_g3(Fξ, Fη, Fζ, ie, i, j, k, 10, ξx, ξy, ξz, hx, hy, hz, zx, zy, zz)
+                Q   = fheat*(max(Dm, zero(TT)) + μ_dsgs[ie,6]*gb1 + μ_dsgs[ie,7]*gb2 + μ_dsgs[ie,8]*gb3 +
+                             μ_dsgs[ie,9]*(gp[1]*gp[1] + gp[2]*gp[2] + gp[3]*gp[3]))
+            end
+            W = u*rhs_diff_el[ie,i,j,k,2] + v*rhs_diff_el[ie,i,j,k,3] + w*rhs_diff_el[ie,i,j,k,5] -
+                TT(0.5)*(u*u + v*v + w*w)*rhs_diff_el[ie,i,j,k,1] +
+                q[ip,6]*rhs_diff_el[ie,i,j,k,6] + q[ip,7]*rhs_diff_el[ie,i,j,k,7] +
+                q[ip,8]*rhs_diff_el[ie,i,j,k,8] + q[ip,9]*rhs_diff_el[ie,i,j,k,9]
+            rhs_diff_el[ie,i,j,k,4] += W + wq*Je[ie,i,j,k]*Q
+        end
+    end
+    return nothing
+end
+
+# ================================================================================
+# _dsgs_velocity_viscosity_2d!: the DynSGS viscosity on the VELOCITY (:dsgs_velocity_viscosity),
+# 2D conserved element form with the reference weight (:dsgs_conserved, :dsgs_ref_weight).
+#
+# The conserved form diffuses the momentum as every other slot, ∇·(ρ_e μ ∇(ρv/ρ_e)). With
+# s = ρ/ρ_e that is
+#
+#     ∇·(ρ_e μ ∇(s v)) = ∇·(ρ μ ∇v) + ∇·(v ρ_e μ ∇s) ,
+#
+# a viscous stress on the velocity gradient and the momentum of a mass flux ρ_e μ ∇s: a
+# viscosity only where the mass slot diffuses with the same coefficient (Guermond & Popov,
+# SIAM J. Appl. Math. 74:284, 2014: the mass flux f of the regularization carries f ⊗ v, and
+# only then is the velocity of a uniform flow left alone). Where the mass coefficient μ_ρ is
+# smaller (:μ[1] < 1, and the explicit ν of :mhd_dissipation, which has none), the difference
+# is momentum taken out of dense plasma that moves through thin plasma, with no mass to go
+# with it: the operator relaxes ρv/ρ_e, not v, and a sheet of thickness δ, 10³ times denser
+# than what it falls through, is braked at ~ μ|v|/δ². In problems/MHD/fluxEmergenceLeake2010
+# (REF 4, :μ[1] = 0.1) that is the force on the cold plasma that the emerging field lifts
+# into the corona: on its steep field lines, at 1160 s, the diffusion terms carry 1.24 times
+# its weight along the field, the stress on the velocity gradient -1.42 of it, the pressure
+# none, and it slides down at 6.5 km/s where free fall gives 50 (tools/plot_leake2010.py
+# drain). It is compressed and heated there until its own pressure holds it, and the dome it
+# loads stops at 9 Mm (the erratum's: 13 Mm); whether removing this force lets it drain is
+# what the option is for (the case's README, "The viscosity on the velocity").
+#
+# This kernel REPLACES the element contributions of ρu, ρv, ρw by those of
+#
+#     R_ρv = ∇·(ρ_e μ_ρ ∇(ρv/ρ_e)) + ∇·(ρ_e s_min (μ − μ_ρ)₊ ∇v) ,
+#
+# the diffusion of the momentum with the MASS slot's coefficient (μ_dsgs[:,1]) — the momentum
+# of the mass that slot diffuses, with the stress ρ μ_ρ ∇v that belongs to it — and the rest
+# of the viscosity as a stress on the velocity gradient. A velocity uniform across any
+# density contrast is then left alone to round-off (the first term is v R_ρ node by node, the
+# second zero), whatever the two coefficients are. Both terms are diffusions with a
+# non-negative coefficient, which the two obvious alternatives are not:
+#   - the stress with the density of each quadrature node, ρ (μ − μ_ρ) ∇v, relaxes a light
+#     node beside a dense one at μ ρ_dense/ρ_light, past the explicit limit that the
+#     coefficient was capped for (:dsgs_stab_cap) wherever the contrast across an element
+#     exceeds ~2; hence ρ_e s_min, s_min the smallest ρ/ρ_e of the element, with which no node
+#     is diffused faster than by the operator this replaces (in an atmosphere that is the
+#     reference's, s = 1, it is ρ μ ∇v exactly);
+#   - the mass flux written by itself, ∇·(v F_ρ) + ∇·(ρ_e s_min μ ∇v), is the above with the
+#     stress coefficient ρ_e s_min μ − ρ μ_ρ, negative at the dense nodes of an element whose
+#     contrast exceeds μ/μ_ρ: a blob 10³ times the coronal density went non-finite at its
+#     edge in 33 s (REF 1) that way.
+# The price is a weaker stress where the density jumps inside an element. What the two
+# terms dissipate is (ρ μ_ρ + ρ_e s_min (μ − μ_ρ)₊) |∇v|² ≥ 0, which
+# _dsgs_energy_consistent_2d!(lvel = true) returns as heat. Called after the generic
+# assembly and before the energy slot, which reads the rates this leaves.
+#
+# `μstab` (:dsgs_velocity_weight => "node"; the element's stability limit stab·Δx²/Δt of
+# :dsgs_stab_cap): the stress weight of quadrature node q is ρ_e min(s_q, h s_min) instead of
+# ρ_e s_min, with h = max(1, (μ_stab − μ_ρ)/(μ − μ_ρ)₊): each node's own density, held to what
+# the element's lightest node can take at the stability limit. s_min spends none of the
+# margin between the coefficient and that limit (a factor 20–600 where the DynSGS is not on
+# its cap): one node drained to the floor inside plasma 300 times denser takes the stress of
+# the elements that share it down 300-fold, for the dense nodes too, and the heat of what is
+# left, uniform per volume, goes per unit mass to the light node. With the node's weight the
+# stress is ρ(μ − μ_ρ)∇v wherever the contrast across the element is below h, the heat per unit
+# mass is the same at every node there, and the light node is relaxed towards its neighbours at
+# no more than μ_stab; no node is diffused faster than the limit the coefficient is capped
+# for. In problems/MHD/fluxEmergenceLeake2010 (README, "The viscosity on the velocity") the
+# elements of the drained dome that hold a node below the reference density had a stress
+# coefficient 65 times smaller than the others and held the rows of its density maps.
+#
+# `check`: the mass slot's contributions are rebuilt from μ_ρ ρ_e ∇((ρ − ρ_e)/ρ_e) and
+# compared with what the generic assembly left in rhs_diff_el[:,:,:,1], and in the elements
+# where ρ/ρ_e is uniform to 10⁻¹² (there the two forms are one operator) the new momentum
+# contributions with the ones they replace; returns the largest difference and the largest
+# contribution of each (rhs.jl checks them once per run, _DSGS_VELVISC_CHECKED: a case whose
+# user_primitives! or weights are not the reference-weighted ones this kernel assumes stops
+# there).
+# ================================================================================
+const _DSGS_VELVISC_CHECKED = Ref{Bool}(false)
+const _DSGS_VELVISC_TRIES   = Ref{Int}(0)      # calls made in check mode (a rank with no mass flux gives up after 200)
+@inline function _dsgs_smin_2d(q::AbstractMatrix{TT}, qe::AbstractMatrix, connijk::AbstractArray{TI,4},
+                               ie::Int, ngl::Int) where {TT<:AbstractFloat, TI<:Integer}
+    smin = typemax(TT)
+    @inbounds for l = 1:ngl, k = 1:ngl
+        ip = connijk[ie,k,l,1]
+        smin = min(smin, q[ip,1]/TT(qe[ip,1]))
+    end
+    return smin
+end
+# :dsgs_velocity_weight => "node": the largest ρ/ρ_e a node is weighed with in the stress of an
+# element whose smallest is s_min, h s_min with h = max(1, (μ_stab − μ_ρ)/μ′), μ′ = (μ − μ_ρ)₊ the
+# largest stress coefficient of the element: the lightest node is then relaxed at μ_ρ + h μ′ ≤ μ_stab
+@inline function _dsgs_scap(smin::TT, μs::TT, μρ::TT, μst::TT) where {TT<:AbstractFloat}
+    μs > zero(TT) || return typemax(TT)
+    return smin*max(one(TT), (μst - μρ)/μs)
+end
+
+function _dsgs_velocity_viscosity_2d!(rhs_diff_el::AbstractArray{TT}, μ_dsgs::AbstractMatrix{TT},
+                                      q::AbstractMatrix{TT}, qe::AbstractMatrix,
+                                      connijk::AbstractArray{TI,4}, ω::AbstractVector, dψ::AbstractMatrix,
+                                      Je::AbstractArray, dξdx::AbstractArray, dξdy::AbstractArray,
+                                      dηdx::AbstractArray, dηdy::AbstractArray,
+                                      nelem::Int, ngl::Int; check::Bool=false,
+                                      μstab::Union{Nothing,AbstractVector}=nothing) where {TT<:AbstractFloat, TI<:Integer}
+    errmax = zero(TT); refmax = zero(TT); errs = zero(TT); refs = zero(TT)
+    chk = check ? zeros(TT, ngl, ngl) : zeros(TT, 0, 0)
+    old = check ? zeros(TT, ngl, ngl, 3) : zeros(TT, 0, 0, 0)
+    lnode = μstab !== nothing
+    @inbounds for ie = 1:nelem
+        μρ = μ_dsgs[ie,1]
+        μu = max(μ_dsgs[ie,2] - μρ, zero(TT)); μv = max(μ_dsgs[ie,3] - μρ, zero(TT)); μw = max(μ_dsgs[ie,5] - μρ, zero(TT))
+        smin = _dsgs_smin_2d(q, qe, connijk, ie, ngl)
+        # (lnode) the largest ρ/ρ_e the stress may weigh a node with: h s_min
+        scap = lnode ? _dsgs_scap(smin, max(μu, μv, μw), μρ, TT(μstab[ie])) : smin
+        if check
+            for l = 1:ngl, k = 1:ngl
+                old[k,l,1] = rhs_diff_el[ie,k,l,2]; old[k,l,2] = rhs_diff_el[ie,k,l,3]; old[k,l,3] = rhs_diff_el[ie,k,l,5]
+            end
+            fill!(chk, zero(TT))
+        end
+        for l = 1:ngl, k = 1:ngl
+            rhs_diff_el[ie,k,l,2] = zero(TT); rhs_diff_el[ie,k,l,3] = zero(TT); rhs_diff_el[ie,k,l,5] = zero(TT)
+        end
+        for l = 1:ngl, k = 1:ngl
+            # element-local ξ and η derivatives at node (k, l) of the velocity (u, v, w), of the momentum
+            # m̃ = ρv/ρ_e and (check) of (ρ − ρ_e)/ρ_e
+            duξ = zero(TT); duη = zero(TT); dvξ = zero(TT); dvη = zero(TT); dwξ = zero(TT); dwη = zero(TT)
+            dmuξ = zero(TT); dmuη = zero(TT); dmvξ = zero(TT); dmvη = zero(TT); dmwξ = zero(TT); dmwη = zero(TT)
+            dsξ = zero(TT); dsη = zero(TT)
+            for m = 1:ngl
+                aξ = dψ[m,k]; aη = dψ[m,l]
+                iξ = connijk[ie,m,l,1]; iη = connijk[ie,k,m,1]
+                rξ = one(TT)/q[iξ,1]; rη = one(TT)/q[iη,1]
+                eξ = one(TT)/TT(qe[iξ,1]); eη = one(TT)/TT(qe[iη,1])
+                duξ += aξ*q[iξ,2]*rξ; duη += aη*q[iη,2]*rη
+                dvξ += aξ*q[iξ,3]*rξ; dvη += aη*q[iη,3]*rη
+                dwξ += aξ*q[iξ,5]*rξ; dwη += aη*q[iη,5]*rη
+                dmuξ += aξ*q[iξ,2]*eξ; dmuη += aη*q[iη,2]*eη
+                dmvξ += aξ*q[iξ,3]*eξ; dmvη += aη*q[iη,3]*eη
+                dmwξ += aξ*q[iξ,5]*eξ; dmwη += aη*q[iη,5]*eη
+                if check
+                    dsξ += aξ*(q[iξ,1] - TT(qe[iξ,1]))*eξ; dsη += aη*(q[iη,1] - TT(qe[iη,1]))*eη
+                end
+            end
+            ξx = dξdx[ie,k,l]; ξy = dξdy[ie,k,l]; ηxk = dηdx[ie,k,l]; ηyk = dηdy[ie,k,l]
+            ip  = connijk[ie,k,l,1]
+            ρe  = TT(qe[ip,1])
+            cm  = μρ*ρe                    # the momentum with the mass slot's coefficient
+            cs  = lnode ? ρe*min(q[ip,1]/ρe, scap) : ρe*smin      # the stress on the velocity gradient
+            ωJ  = ω[k]*ω[l]*Je[ie,k,l]
+            fx = cm*(dmuξ*ξx + dmuη*ηxk) + cs*μu*(duξ*ξx + duη*ηxk); fy = cm*(dmuξ*ξy + dmuη*ηyk) + cs*μu*(duξ*ξy + duη*ηyk)
+            aξu = (ξx*fx + ξy*fy)*ωJ; aηu = (ηxk*fx + ηyk*fy)*ωJ
+            fx = cm*(dmvξ*ξx + dmvη*ηxk) + cs*μv*(dvξ*ξx + dvη*ηxk); fy = cm*(dmvξ*ξy + dmvη*ηyk) + cs*μv*(dvξ*ξy + dvη*ηyk)
+            aξv = (ξx*fx + ξy*fy)*ωJ; aηv = (ηxk*fx + ηyk*fy)*ωJ
+            fx = cm*(dmwξ*ξx + dmwη*ηxk) + cs*μw*(dwξ*ξx + dwη*ηxk); fy = cm*(dmwξ*ξy + dmwη*ηyk) + cs*μw*(dwξ*ξy + dwη*ηyk)
+            aξw = (ξx*fx + ξy*fy)*ωJ; aηw = (ηxk*fx + ηyk*fy)*ωJ
+            for i = 1:ngl
+                hξ = dψ[i,k]; hη = dψ[i,l]
+                rhs_diff_el[ie,i,l,2] -= hξ*aξu; rhs_diff_el[ie,k,i,2] -= hη*aηu
+                rhs_diff_el[ie,i,l,3] -= hξ*aξv; rhs_diff_el[ie,k,i,3] -= hη*aηv
+                rhs_diff_el[ie,i,l,5] -= hξ*aξw; rhs_diff_el[ie,k,i,5] -= hη*aηw
+            end
+            if check
+                Fx = cm*(dsξ*ξx + dsη*ηxk); Fy = cm*(dsξ*ξy + dsη*ηyk)          # the mass slot's flux
+                aξ1 = (ξx*Fx + ξy*Fy)*ωJ; aη1 = (ηxk*Fx + ηyk*Fy)*ωJ
+                for i = 1:ngl
+                    chk[i,l] -= dψ[i,k]*aξ1; chk[k,i] -= dψ[i,l]*aη1
+                end
+            end
+        end
+        if check
+            smax = zero(TT)
+            for l = 1:ngl, k = 1:ngl
+                errmax = max(errmax, abs(chk[k,l] - rhs_diff_el[ie,k,l,1]))
+                refmax = max(refmax, abs(rhs_diff_el[ie,k,l,1]))
+                ip = connijk[ie,k,l,1]
+                smax = max(smax, q[ip,1]/TT(qe[ip,1]))
+            end
+            # ρ/ρ_e uniform in the element and μ ≥ μ_ρ: the two forms are one operator
+            if smax - smin <= TT(1.0e-12)*smin && min(μ_dsgs[ie,2], μ_dsgs[ie,3], μ_dsgs[ie,5]) >= μρ
+                for l = 1:ngl, k = 1:ngl
+                    errs = max(errs, abs(rhs_diff_el[ie,k,l,2] - old[k,l,1]), abs(rhs_diff_el[ie,k,l,3] - old[k,l,2]),
+                               abs(rhs_diff_el[ie,k,l,5] - old[k,l,3]))
+                    refs = max(refs, abs(old[k,l,1]), abs(old[k,l,2]), abs(old[k,l,3]))
+                end
+            end
+        end
+    end
+    return errmax, refmax, errs, refs
+end
+
+# ================================================================================
+# _mhd_anomalous_eta_2d!: current-dependent (anomalous) magnetic diffusivity
+#
+#     η = η₀ max(0, |j|/j_crit − 1),     j = ∇×B,
+#
+# per element, with |j| the largest nodal value of the element (2D: ∂/∂z = 0,
+# j = (∂B_z/∂y, −∂B_z/∂x, ∂B_y/∂x − ∂B_x/∂y)), ADDED to ηe. The ion-acoustic
+# anomalous resistivity of Leake, Linton & Antiochos (ApJ 722:550, 2010, Eqs.
+# 7-8; problems/MHD/fluxEmergenceLeake2010), written as a diffusivity: η₀ and
+# j_crit in the case's code units (B in the units of the state, lengths in
+# mesh units). Returns the number of elements where it is active.
+# ================================================================================
+function _mhd_anomalous_eta_2d!(ηe::AbstractVector{TT}, q::AbstractMatrix{TT},
+                                connijk::AbstractArray{TI,4}, dψ::AbstractMatrix,
+                                dξdx::AbstractArray, dξdy::AbstractArray,
+                                dηdx::AbstractArray, dηdy::AbstractArray,
+                                nelem::Int, ngl::Int, η0::TT, jcrit::TT) where {TT<:AbstractFloat, TI<:Integer}
+    nact = 0
+    @inbounds for ie = 1:nelem
+        j2max = zero(TT)
+        for l = 1:ngl, k = 1:ngl
+            dBxdξ = zero(TT); dBxdη = zero(TT)
+            dBydξ = zero(TT); dBydη = zero(TT)
+            dBzdξ = zero(TT); dBzdη = zero(TT)
+            for m = 1:ngl
+                ipξ = connijk[ie,m,l,1]; ipη = connijk[ie,k,m,1]
+                dBxdξ += dψ[m,k]*q[ipξ,6]; dBxdη += dψ[m,l]*q[ipη,6]
+                dBydξ += dψ[m,k]*q[ipξ,7]; dBydη += dψ[m,l]*q[ipη,7]
+                dBzdξ += dψ[m,k]*q[ipξ,8]; dBzdη += dψ[m,l]*q[ipη,8]
+            end
+            ξx = dξdx[ie,k,l]; ξy = dξdy[ie,k,l]; ηx = dηdx[ie,k,l]; ηy = dηdy[ie,k,l]
+            jx =  dBzdξ*ξy + dBzdη*ηy                       #  ∂B_z/∂y
+            jy = -(dBzdξ*ξx + dBzdη*ηx)                     # −∂B_z/∂x
+            jz = (dBydξ*ξx + dBydη*ηx) - (dBxdξ*ξy + dBxdη*ηy)
+            j2max = max(j2max, jx*jx + jy*jy + jz*jz)
+        end
+        r = sqrt(j2max)/jcrit
+        if r > one(TT)
+            ηe[ie] += η0*(r - one(TT))
+            nact += 1
+        end
+    end
+    return nact
+end
+
+# ================================================================================
+# compute_dsgs_viscosity!(::DSGS_MHD, ::NSD_3D)
+#
+# The element form of the 2D kernel above for the nine-field 3D GLM-MHD system
+# (ρ, ρu, ρv, E, ρw, Bx, By, Bz, ψ): the same residual (three-level history
+# minus the element's weak RHS per unit lumped mass), the same max over the
+# normalized residuals of slots 1-8, the same floors (sound or, with
+# lfast_floors, fast-speed), the same element (llocal_norms) or domain
+# normalization, the thermal-energy residual (lthermal), the cap Cmax·Δ·(|v|+c_f),
+# the Cmin floor and the cutoff; only the node loops run over (i,j,k).
+#
+# Conserved form only (lconserved = true): the 3D assembly
+# (_viscous_rhs_el_3d_dsgs!, rhs.jl) applies one Laplacian per slot to what the
+# case's user_primitives! returns, so the conserved variables are diffused with
+# one kinematic ν each, and the energy slot keeps the kinetic and magnetic
+# energy that the momentum and field diffusion remove: that is the viscous and
+# Ohmic heating, with total energy conserved.
+#
+# Explicit physical dissipation (νphys, ηphys): per-element KINEMATIC viscosity
+# and magnetic diffusivity added to the momentum slots (2, 3, 5) and to the B
+# slots (6-8) respectively, on top of the DynSGS coefficient. They are not
+# added to ρ, E or ψ (no mass diffusion, no heat conduction). Pass `nothing`
+# for none. They are the explicit ν and η of a visco-resistive model
+# (problems/MHD/fluxEmergenceLeake2014), filled once by rhs.jl from the case's
+# :mhd_dissipation function at the element centroids.
+# ================================================================================
+@inline _dsgs_rsig3(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k, s) =
+    (wt[1]*q[ip,s] + wt[2]*q1[ip,s] + wt[3]*q2[ip,s]) - imK*rhs_el[ie,i,j,k,s]
+
+function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
+                                 ::DSGS_MHD, ::NSD_3D,
+                                 q::AbstractMatrix{TT},
+                                 q1::AbstractMatrix{TT},
+                                 q2::AbstractMatrix{TT},
+                                 rhs_el::AbstractArray{TT},
+                                 ω::AbstractVector{TT},
+                                 Je::AbstractArray{TT},
+                                 visc_coeff::AbstractVector{TT},
+                                 avg::AbstractVector{TT},
+                                 denom::AbstractVector{TT},
+                                 avg_e::AbstractVector{TT},
+                                 den_e::AbstractVector{TT},
+                                 wt::NTuple{3,TT},
+                                 connijk::AbstractArray{TI,4},
+                                 Δelem::AbstractVector{TT},
+                                 γ::TT, Cmax::TT,
+                                 comm,
+                                 nelem::Int, ngl::Int;
+                                 C1::TT=one(TT),
+                                 lglobal_norms::Bool=false,
+                                 llocal_norms::Bool=false,
+                                 local_rel::TT=one(TT),
+                                 lconserved::Bool=true,
+                                 Cmin::TT=zero(TT),
+                                 cutoff::TT=zero(TT),
+                                 lfast_floors::Bool=false,
+                                 lthermal::Bool=false,
+                                 linduction::Bool=false,
+                                 stab::TT=zero(TT),
+                                 Δgap::Union{Nothing,AbstractVector}=nothing,
+                                 Δt::TT=zero(TT),
+                                 lnazarov_energy::Bool=false,
+                                 Pr_t::TT=TT(0.7),
+                                 νphys::Union{Nothing,AbstractVector{TT}}=nothing,
+                                 ηphys::Union{Nothing,AbstractVector{TT}}=nothing) where {TT<:AbstractFloat, TI<:Integer}
+    lconserved || error(" compute_dsgs_viscosity!(::DSGS_MHD, ::NSD_3D): only the conserved form is implemented in 3D (:dsgs_conserved => true).")
+    _DSGS_FROZEN[] && return nothing   # :dsgs_freeze_stage: keep this step's value
+
+    neqs = size(μ_dsgs, 2)
+    neqs >= 9 || error(" compute_dsgs_viscosity!(::DSGS_MHD, ::NSD_3D): needs the nine-field state (ρ, ρu, ρv, E, ρw, Bx, By, Bz, ψ).")
+    NRES = 8                     # residual max excludes the ψ slot
+    rel  = TT(1.0e-3)
+    γm1  = γ - one(TT)
+    eps  = TT(1.0e-16)
+    n3   = ngl*ngl*ngl
+    inv_n3 = one(TT)/TT(n3)
+
+    # --- Domain means and spreads (only used without llocal_norms) ---------
+    if !llocal_norms
+        @inbounds for ieq = 1:neqs
+            avg[ieq] = zero(TT); denom[ieq] = zero(TT)
+        end
+        @inbounds for ie = 1:nelem, k = 1:ngl, j = 1:ngl, i = 1:ngl
+            ip = connijk[ie,i,j,k]
+            for ieq = 1:neqs
+                avg[ieq] += q[ip,ieq]
+            end
+        end
+        inv_npts = one(TT)/max(TT(nelem*n3), one(TT))
+        if lglobal_norms
+            npts_glob = MPI.Allreduce(TT(nelem*n3), MPI.SUM, comm)
+            MPI.Allreduce!(avg, MPI.SUM, comm)
+            inv_npts  = one(TT)/max(npts_glob, one(TT))
+        end
+        @inbounds for ieq = 1:neqs
+            avg[ieq] *= inv_npts
+        end
+        @inbounds for ie = 1:nelem, k = 1:ngl, j = 1:ngl, i = 1:ngl
+            ip = connijk[ie,i,j,k]
+            for ieq = 1:neqs
+                denom[ieq] = max(denom[ieq], abs(q[ip,ieq] - avg[ieq]))
+            end
+        end
+        if lglobal_norms
+            MPI.Allreduce!(denom, MPI.MAX, comm)
+        end
+        ρ_avg  = max(abs(avg[1]), eps)
+        p_avg  = γm1*max(avg[4] - TT(0.5)*(avg[2]*avg[2] + avg[3]*avg[3] + avg[5]*avg[5])/ρ_avg
+                         - TT(0.5)*(avg[6]*avg[6] + avg[7]*avg[7] + avg[8]*avg[8]), zero(TT))
+        B2_avg = avg[6]*avg[6] + avg[7]*avg[7] + avg[8]*avg[8]
+        c_avg  = sqrt(max(lfast_floors ? (γ*p_avg + B2_avg)/ρ_avg : γ*p_avg/ρ_avg, eps))
+        @inbounds begin
+            denom[1] = _dsgs_denom(denom[1], rel*ρ_avg)
+            mom_fl   = rel*ρ_avg*c_avg
+            denom[2] = _dsgs_denom(denom[2], mom_fl)
+            denom[3] = _dsgs_denom(denom[3], mom_fl)
+            denom[4] = _dsgs_denom(denom[4], rel*ρ_avg*c_avg*c_avg)
+            denom[5] = _dsgs_denom(denom[5], mom_fl)
+            b_fl = rel*sqrt(ρ_avg)*c_avg
+            for ieq = 6:8
+                denom[ieq] = _dsgs_denom(denom[ieq], b_fl)
+            end
+            for ieq = 1:neqs
+                denom[ieq] += eps
+            end
+        end
+    end
+
+    # --- Per element: residual L∞, wave-speed cap, coefficients -------------
+    @inbounds for ie = 1:nelem
+        Δ = Δelem[ie]/ngl                 # Marras's element length scale: min edge/(N+1)
+
+        # element means (needed by the local norms and the thermal residual)
+        for ieq = 1:neqs
+            avg_e[ieq] = zero(TT); den_e[ieq] = zero(TT)
+        end
+        for k = 1:ngl, j = 1:ngl, i = 1:ngl
+            ip = connijk[ie,i,j,k]
+            for ieq = 1:neqs
+                avg_e[ieq] += q[ip,ieq]
+            end
+        end
+        for ieq = 1:neqs
+            avg_e[ieq] *= inv_n3
+        end
+        ρ_e  = max(abs(avg_e[1]), eps)
+        p_e  = γm1*max(avg_e[4] - TT(0.5)*(avg_e[2]*avg_e[2] + avg_e[3]*avg_e[3] + avg_e[5]*avg_e[5])/ρ_e
+                       - TT(0.5)*(avg_e[6]*avg_e[6] + avg_e[7]*avg_e[7] + avg_e[8]*avg_e[8]), zero(TT))
+        if llocal_norms
+            for k = 1:ngl, j = 1:ngl, i = 1:ngl
+                ip = connijk[ie,i,j,k]
+                for ieq = 1:neqs
+                    den_e[ieq] = max(den_e[ieq], abs(q[ip,ieq] - avg_e[ieq]))
+                end
+            end
+            B2_e = avg_e[6]*avg_e[6] + avg_e[7]*avg_e[7] + avg_e[8]*avg_e[8]
+            c_e  = sqrt(max(lfast_floors ? (γ*p_e + B2_e)/ρ_e : γ*p_e/ρ_e, eps))
+            den_e[1] = max(den_e[1], local_rel*ρ_e)
+            mom_e    = local_rel*ρ_e*c_e
+            den_e[2] = max(den_e[2], mom_e)
+            den_e[3] = max(den_e[3], mom_e)
+            den_e[4] = max(den_e[4], local_rel*ρ_e*c_e*c_e)
+            den_e[5] = max(den_e[5], mom_e)
+            b_e = local_rel*sqrt(ρ_e)*c_e
+            for ieq = 6:8
+                den_e[ieq] = max(den_e[ieq], b_e)
+            end
+            for ieq = 1:neqs
+                den_e[ieq] += eps
+            end
+        end
+        den = llocal_norms ? den_e : denom
+
+        den_th = one(TT)
+        if lthermal   # ρe = p/(γ−1): spread over the element, floored at local_rel·γ p(q̄_K)
+            eavg = zero(TT); emin = typemax(TT); emax = typemin(TT)
+            for k = 1:ngl, j = 1:ngl, i = 1:ngl
+                ip = connijk[ie,i,j,k]; ρn = max(q[ip,1], eps)
+                en = q[ip,4] - TT(0.5)*(q[ip,2]*q[ip,2] + q[ip,3]*q[ip,3] + q[ip,5]*q[ip,5])/ρn -
+                     TT(0.5)*(q[ip,6]*q[ip,6] + q[ip,7]*q[ip,7] + q[ip,8]*q[ip,8] + q[ip,9]*q[ip,9])
+                eavg += en; emin = min(emin, en); emax = max(emax, en)
+            end
+            eavg *= inv_n3
+            den_th = max(emax - eavg, eavg - emin, local_rel*γ*p_e) + eps
+        end
+
+        ratio  = zero(TT)
+        ratioB = zero(TT)     # the same over the B slots only (linduction, as 2D)
+        wmax   = zero(TT)
+        for k = 1:ngl, j = 1:ngl, i = 1:ngl
+            ip  = connijk[ie,i,j,k]
+            imK = one(TT)/(ω[i]*ω[j]*ω[k]*Je[ie,i,j,k])   # element lumped mass at the node
+            for ieq = 1:NRES
+                r = abs(_dsgs_rsig3(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k, ieq))/den[ieq]
+                ratio = max(ratio, r)
+                (linduction && ieq >= 6) && (ratioB = max(ratioB, r))
+            end
+            ρl = max(q[ip,1], eps)
+            ul = q[ip,2]/ρl; vl = q[ip,3]/ρl; wl = q[ip,5]/ρl
+            B2 = q[ip,6]*q[ip,6] + q[ip,7]*q[ip,7] + q[ip,8]*q[ip,8]
+            ψl = q[ip,9]
+            pl = γm1*(q[ip,4] - TT(0.5)*ρl*(ul*ul + vl*vl + wl*wl) - TT(0.5)*B2 - TT(0.5)*ψl*ψl)
+            cf = sqrt(max(γ*pl/ρl + B2/ρl, zero(TT)))      # fast speed bounded over all directions
+            wmax = max(wmax, sqrt(ul*ul + vl*vl + wl*wl) + cf)
+            if lthermal   # R_ρe = R_E − v·R_m + ½|v|² R_ρ − B·R_B − ψ R_ψ
+                Rth = _dsgs_rsig3(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k, 4) +
+                      TT(0.5)*(ul*ul + vl*vl + wl*wl)*_dsgs_rsig3(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k, 1) -
+                      ul*_dsgs_rsig3(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k, 2) -
+                      vl*_dsgs_rsig3(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k, 3) -
+                      wl*_dsgs_rsig3(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k, 5) -
+                      q[ip,6]*_dsgs_rsig3(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k, 6) -
+                      q[ip,7]*_dsgs_rsig3(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k, 7) -
+                      q[ip,8]*_dsgs_rsig3(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k, 8) -
+                      ψl*_dsgs_rsig3(q, q1, q2, rhs_el, wt, imK, ip, ie, i, j, k, 9)
+                ratio = max(ratio, abs(Rth)/den_th)
+            end
+        end
+
+        μ_max   = Cmax*Δ*wmax
+        μ_res   = C1*Δ*Δ*_dsgs_cut(ratio, cutoff)
+        μ_c     = max(zero(TT), min(μ_max, μ_res))           # kinematic, residual-based, capped
+        μ_floor = Cmin > zero(TT) ? Cmin*Δ*wmax : zero(TT)
+        μ       = max(μ_c, μ_floor)
+        # Stability cap (:dsgs_stab_cap = stab, as 2D): never more than the explicit step integrates,
+        # μ ≤ stab·Δx²/Δt with Δx the smallest LGL gap of the element (Inf without it: nothing changes)
+        μ_stab = (stab > zero(TT) && Δgap !== nothing && Δt > zero(TT)) ? stab*TT(Δgap[ie])*TT(Δgap[ie])/Δt : TT(Inf)
+        if μ > μ_stab
+            _dsgs_stab_report(μ, μ_stab, μ_max)
+            μ = μ_stab
+        end
+        _dsgs_record!(ratio, μ)
+        # resistivity: the same μ, or (linduction, :dsgs_induction_sensor) the one of the induction residuals
+        μ_B = linduction ? max(max(zero(TT), min(μ_max, C1*Δ*Δ*_dsgs_cut(ratioB, cutoff))), μ_floor) : μ
+        μ_B = min(μ_B, μ_stab)
+        νp = νphys === nothing ? zero(TT) : νphys[ie]
+        ηp = ηphys === nothing ? zero(TT) : ηphys[ie]
+
+        μ_dsgs[ie,1] = visc_coeff[1]*μ                       # ρ
+        μ_dsgs[ie,2] = visc_coeff[2]*μ                       # ρu
+        μ_dsgs[ie,3] = visc_coeff[3]*μ                       # ρv
+        # E: with the split energy flux (lnazarov_energy, as 2D) this coefficient acts on
+        # the THERMAL part p/(γ−1) only, Dao & Nazarov's κ = ρν/Pr on the residual viscosity
+        # with the full background floor; the non-thermal part is diffused with the ρu
+        # slot's coefficient by the 3D _expansion_visc!.
+        μ_dsgs[ie,4] = lnazarov_energy ? visc_coeff[4]*max(γ*γm1/Pr_t*μ_c, μ_floor) :
+                                         visc_coeff[4]*μ     # E
+        μ_dsgs[ie,5] = visc_coeff[5]*μ                       # ρw
+        for ieq = 6:8
+            μ_dsgs[ie,ieq] = visc_coeff[ieq]*μ_B             # B
+        end
+        μ_dsgs[ie,9] = visc_coeff[9]*μ                       # ψ
+        # a :μ multiplier above 1 must not carry a slot past the stability cap (as 2D)
+        if isfinite(μ_stab)
+            for ieq = 1:neqs
+                μ_dsgs[ie,ieq] = min(μ_dsgs[ie,ieq], μ_stab)
+            end
+        end
+        # the case's explicit kinematic ν and η (:mhd_dissipation) on top
+        μ_dsgs[ie,2] += νp
+        μ_dsgs[ie,3] += νp
+        μ_dsgs[ie,5] += νp
+        for ieq = 6:8
+            μ_dsgs[ie,ieq] += ηp
+        end
+    end
+
     return nothing
 end
 
@@ -1975,7 +2969,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                                  wt::NTuple{3,TT},
                                  connijk::AbstractArray{TI,4},
                                  Δx::AbstractVector{TT},
-                                 γ::TT, Pr_t::TT, CR::TT, Cmax::TT,
+                                 γ::TT, Pr_t::TT, C1::TT, Cmax::TT,
                                  comm,
                                  nelem::Int, ngl::Int;
                                  lglobal_norms::Bool=false,
@@ -1985,7 +2979,9 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                                  lconserved::Bool=false,
                                  Cmin::TT=zero(TT),
                                  cutoff::TT=zero(TT),
-                                 lnazarov_energy::Bool=false) where {TT<:AbstractFloat, TI<:Integer}
+                                 lnazarov_energy::Bool=false,
+                                 lfast_floors::Bool=false,
+                                 lthermal::Bool=false) where {TT<:AbstractFloat, TI<:Integer}   # :dsgs_thermal_residual is 2D-only: accepted (rhs.jl passes it) and ignored
     _DSGS_FROZEN[] && return nothing   # :dsgs_freeze_stage: keep this step's value
 
     neqs = size(μ_dsgs, 2)
@@ -2030,7 +3026,8 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
     ρ_avg = max(abs(avg[1]), eps)
     p_avg = pres(avg[1], avg[2], avg[3], avg[4], (neqs >= 5 ? avg[5] : zero(TT)),
                  (neqs >= 6 ? avg[6] : zero(TT)), (neqs >= 7 ? avg[7] : zero(TT)), (neqs >= 8 ? avg[8] : zero(TT)))
-    c_avg = sqrt(max(γ*p_avg/ρ_avg, eps))
+    B2_avg = neqs >= 8 ? avg[6]*avg[6] + avg[7]*avg[7] + avg[8]*avg[8] : zero(TT)
+    c_avg  = sqrt(max(lfast_floors ? (γ*p_avg + B2_avg)/ρ_avg : γ*p_avg/ρ_avg, eps))   # :dsgs_fast_floors
     @inbounds begin
         denom[1] = _dsgs_denom(denom[1], rel*ρ_avg)
         mom_fl   = rel*ρ_avg*c_avg
@@ -2076,7 +3073,8 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
             ρ_e = max(abs(avg_e[1]), eps)
             p_e = pres(avg_e[1], avg_e[2], avg_e[3], avg_e[4], (neqs >= 5 ? avg_e[5] : zero(TT)),
                        (neqs >= 6 ? avg_e[6] : zero(TT)), (neqs >= 7 ? avg_e[7] : zero(TT)), (neqs >= 8 ? avg_e[8] : zero(TT)))
-            c_e = sqrt(max(γ*p_e/ρ_e, eps))
+            B2_e = neqs >= 8 ? avg_e[6]*avg_e[6] + avg_e[7]*avg_e[7] + avg_e[8]*avg_e[8] : zero(TT)
+            c_e  = sqrt(max(lfast_floors ? (γ*p_e + B2_e)/ρ_e : γ*p_e/ρ_e, eps))
             den_e[1] = max(den_e[1], local_rel*ρ_e)
             mom_e    = local_rel*ρ_e*c_e
             den_e[2] = max(den_e[2], mom_e)
@@ -2119,11 +3117,12 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
         end
         ρ_el /= TT(ngl)
 
-        μ_res = CR*Δ*Δ*_dsgs_cut(ratio, cutoff)
+        μ_res = C1*Δ*Δ*_dsgs_cut(ratio, cutoff)
         μ_max = Cmax*Δ*wmax
         μ_c   = max(zero(TT), min(μ_max, μ_res))
         μ_fl  = Cmin > zero(TT) ? Cmin*Δ*wmax : zero(TT)
         μ     = max(μ_c, μ_fl)
+        _dsgs_record!(ratio, μ)
         μ_dyn = lnodal_rho ? μ : ρ_el*μ
 
         μ_dsgs[ie,1] = visc_coeff[1]*μ
@@ -2159,7 +3158,7 @@ end
 # is the classical S̄), the residual ratio R_i = max over the equations of
 # R_i/n_i (eq. 4.8, with the n²/(n²+ε) guard), and
 #
-#     ν_i = min(C_max h_i λ_max,i,  C_R h_i² R_i)      (eq. 4.10),   h_i = Δ_K/(k+1)
+#     ν_i = min(C_max h_i λ_max,i,  C_1 h_i² R_i)      (eq. 4.10),   h_i = Δ_K/(k+1)
 #
 # at every node, floored at Cmin h_i λ_i as in the element kernel. ν is then a
 # continuous (C⁰, "DSS'd") field: the element loop interpolates the nodal
@@ -2193,7 +3192,7 @@ function compute_dsgs_viscosity_nodal!(μ_dsgs::AbstractMatrix{TT},
                                        wt::NTuple{3,TT},
                                        connijk::AbstractArray{TI,4},
                                        Δx::AbstractVector{TT},
-                                       γ::TT, Pr_t::TT, CR::TT, Cmax::TT, Cl::TT,
+                                       γ::TT, Pr_t::TT, C1::TT, Cmax::TT, Cl::TT,
                                        comm,
                                        nelem::Int, ngl::Int, npoin::Int;
                                        lglobal_norms::Bool=false,
@@ -2293,7 +3292,8 @@ function compute_dsgs_viscosity_nodal!(μ_dsgs::AbstractMatrix{TT},
     # --- nodal viscosity ---------------------------------------------------
     _dsgs_nodal_residual_1d!(Rnod, mnod, q, q1, q2, wt, rhs_el, ω, Je, connijk, nelem, ngl, npoin, NRES)
     @inbounds for ip = 1:npoin
-        ratio = _dsgs_cut(_dsgs_nodal_ratio(Rnod, ip, NRES, denom, qmin, qmax, nmin, nmax, Cl, eps), cutoff)
+        r0    = _dsgs_nodal_ratio(Rnod, ip, NRES, denom, qmin, qmax, nmin, nmax, Cl, eps)
+        ratio = _dsgs_cut(r0, cutoff)
         ρl = max(q[ip,1], eps)
         ul = q[ip,2]/ρl
         vl = q[ip,3]/ρl
@@ -2310,8 +3310,9 @@ function compute_dsgs_viscosity_nodal!(μ_dsgs::AbstractMatrix{TT},
         λ   = sqrt(ul*ul + vl*vl + wl*wl) + cf
         h   = hnod[ip]
 
-        ν_c = max(zero(TT), min(Cmax*h*λ, CR*h*h*ratio))
+        ν_c = max(zero(TT), min(Cmax*h*λ, C1*h*h*ratio))
         ν   = Cmin > zero(TT) ? max(ν_c, Cmin*h*λ) : ν_c
+        _dsgs_record!(r0, ν)
         ν_d = ρl*ν
 
         μ_pnode[ip,1] = visc_coeff[1]*ν
@@ -2564,7 +3565,7 @@ function compute_dsgs_viscosity_nodal!(μ_dsgs::AbstractMatrix{TT},
                                        wt::NTuple{3,TT},
                                        connijk::AbstractArray{TI,4},
                                        Δelem::AbstractVector{TT},
-                                       γ::TT, Pr_t::TT, CR::TT, Cmax::TT, Cl::TT,
+                                       γ::TT, Pr_t::TT, C1::TT, Cmax::TT, Cl::TT,
                                        comm,
                                        nelem::Int, ngl::Int, npoin::Int;
                                        lglobal_norms::Bool=false,
@@ -2604,7 +3605,8 @@ function compute_dsgs_viscosity_nodal!(μ_dsgs::AbstractMatrix{TT},
     fE = lnazarov_energy ? γ*γm1/Pr_t : one(TT)
     _dsgs_nodal_residual_2d!(Rnod, mnod, q, q1, q2, wt, rhs_el, ω, Je, connijk, nelem, ngl, npoin, NRES)
     @inbounds for ip = 1:npoin
-        ratio = _dsgs_cut(_dsgs_nodal_ratio(Rnod, ip, NRES, denom, qmin, qmax, nmin, nmax, Cl, eps), cutoff)
+        r0    = _dsgs_nodal_ratio(Rnod, ip, NRES, denom, qmin, qmax, nmin, nmax, Cl, eps)
+        ratio = _dsgs_cut(r0, cutoff)
         ρl = max(q[ip,1], eps)
         ul = q[ip,2]/ρl
         vl = q[ip,3]/ρl
@@ -2615,9 +3617,10 @@ function compute_dsgs_viscosity_nodal!(μ_dsgs::AbstractMatrix{TT},
         λ  = sqrt(ul*ul + vl*vl + wl*wl) + cf
         h  = hnod[ip]
 
-        ν_c = max(zero(TT), min(Cmax*h*λ, CR*h*h*ratio))
+        ν_c = max(zero(TT), min(Cmax*h*λ, C1*h*h*ratio))
         ν_f = Cmin > zero(TT) ? Cmin*h*λ : zero(TT)
         ν   = max(ν_c, ν_f)
+        _dsgs_record!(r0, ν)
         ν_d = ρl*ν
 
         μ_pnode[ip,1] = visc_coeff[1]*ν
@@ -2677,7 +3680,7 @@ function compute_dsgs_viscosity_nodal!(μ_dsgs::AbstractMatrix{TT},
                                        connijk::AbstractArray{TI,4},
                                        Δelem::AbstractVector{TT},
                                        PhysConst::PhysicalConst{TT},
-                                       Pr::TT, CR::TT, Cmax::TT, Cl::TT,
+                                       Pr::TT, C1::TT, Cmax::TT, Cl::TT,
                                        comm,
                                        nelem::Int, ngl::Int, npoin::Int;
                                        ltheta::Bool=true,
@@ -2729,7 +3732,7 @@ function compute_dsgs_viscosity_nodal!(μ_dsgs::AbstractMatrix{TT},
         end
         λ  = sqrt(ul*ul + vl*vl) + c
         h  = hnod[ip]
-        ν_c = max(zero(TT), min(Cmax*h*λ, CR*h*h*ratio))
+        ν_c = max(zero(TT), min(Cmax*h*λ, C1*h*h*ratio))
         ν   = Cmin > zero(TT) ? max(ν_c, Cmin*h*λ) : ν_c
         μd  = ρl*ν
         if ltheta
@@ -2763,7 +3766,7 @@ end
 # CG/DG spectral elements), in the form of the Euler and MHD kernels of
 # this file:
 #
-#     ν_res|e = C_R · Δ² · max_i ‖R_i‖∞,e / ‖δq_i − ⟨δq_i⟩‖∞,Ω
+#     ν_res|e = C_1 · Δ² · max_i ‖R_i‖∞,e / ‖δq_i − ⟨δq_i⟩‖∞,Ω
 #     ν_max|e = C_max · Δ · (‖v‖ + √(gH))∞,e
 #     ν|e     = max(ν_floor, max(0, min(ν_max, ν_res))),  ν_floor = C_min Δ (‖v‖ + √(gH))∞,e
 #
@@ -2800,7 +3803,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
                                  wt::NTuple{3,TT},
                                  connijk::AbstractArray{TI,4},
                                  Δelem::AbstractVector{TT},
-                                 g::TT, hmin::TT, CR::TT, Cmax::TT,
+                                 g::TT, hmin::TT, C1::TT, Cmax::TT,
                                  comm,
                                  nelem::Int, ngl::Int;
                                  lglobal_norms::Bool=false,
@@ -2876,7 +3879,7 @@ function compute_dsgs_viscosity!(μ_dsgs::AbstractMatrix{TT},
             vl = q[ip,3]/Hd
             wmax = max(wmax, sqrt(ul*ul + vl*vl) + sqrt(g*Hc))
         end
-        ν_res = CR*Δ*Δ*_dsgs_cut(ratio, cutoff)
+        ν_res = C1*Δ*Δ*_dsgs_cut(ratio, cutoff)
         ν_max = Cmax*Δ*wmax
         ν     = max(zero(TT), min(ν_max, ν_res))
         ν     = Cmin > zero(TT) ? max(ν, Cmin*Δ*wmax) : ν
@@ -2919,7 +3922,7 @@ function compute_dsgs_viscosity_nodal!(μ_dsgs::AbstractMatrix{TT},
                                        wt::NTuple{3,TT},
                                        connijk::AbstractArray{TI,4},
                                        Δelem::AbstractVector{TT},
-                                       g::TT, hmin::TT, CR::TT, Cmax::TT, Cl::TT,
+                                       g::TT, hmin::TT, C1::TT, Cmax::TT, Cl::TT,
                                        comm,
                                        nelem::Int, ngl::Int, npoin::Int;
                                        lglobal_norms::Bool=false,
@@ -2965,7 +3968,7 @@ function compute_dsgs_viscosity_nodal!(μ_dsgs::AbstractMatrix{TT},
         vl = q[ip,3]/Hd
         λ  = sqrt(ul*ul + vl*vl) + sqrt(g*Hc)
         h  = hnod[ip]
-        ν_c = max(zero(TT), min(Cmax*h*λ, CR*h*h*ratio))
+        ν_c = max(zero(TT), min(Cmax*h*λ, C1*h*h*ratio))
         ν   = Cmin > zero(TT) ? max(ν_c, Cmin*h*λ) : ν_c
         for ieq = 1:neqs
             μ_pnode[ip,ieq] = visc_coeff[ieq]*ν

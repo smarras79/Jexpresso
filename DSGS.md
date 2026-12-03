@@ -67,7 +67,7 @@ Per element $e$:
 
 $$
 \boxed{\;
-\mu_{res}\big|_e = C_R\,\Delta_e^2\,
+\mu_{res}\big|_e = C_1\,\Delta_e^2\,
 \max_i \frac{\lVert R_i\rVert_{\infty,e}}{\lVert q_i - \langle q_i\rangle\rVert_{\infty,\Omega}},
 \qquad
 \mu_{max}\big|_e = C_{max}\,\Delta_e\,\big(\lVert\mathbf{v}\rVert + c\big)_{\infty,e},
@@ -75,7 +75,7 @@ $$
 \mu\big|_e = \max\!\big(0,\ \min(\mu_{max},\ \mu_{res})\big)\;}
 $$
 
-with $C_R \approx 1$, $C_{max} \approx 0.5$ (Dao & Nazarov's names, kept throughout), and $\Delta_e$ the element length scale
+with $C_1 \approx 1$ (the name of the DynSGS-MHD paper, eq. 14; Dao & Nazarov's $C_R$), $C_{max} \approx 0.5$ (Dao & Nazarov's name), and $\Delta_e$ the element length scale
 divided by the polynomial count, $\Delta_e = \Delta_{elem}/(N+1)$.
 
 The three ingredients:
@@ -205,7 +205,7 @@ case file without touching the kernel.
 
 **State.** $\mathbf{q} = (\rho,\ \rho u,\ \rho E)$, `neqs = 3`, total-energy form.
 
-**Coefficients.** $C_R = 1$, $C_{max} = 0.5$, $\gamma = 1.4$ (hardcoded in the
+**Coefficients.** $C_1 = 1$, $C_{max} = 0.5$, $\gamma = 1.4$ (hardcoded in the
 function).
 
 **Element scale.** $\Delta = \Delta x_e/n_{gl}$, from `mesh.Δx`.
@@ -346,7 +346,7 @@ the residual set, the equation of state and the wave speed all differ from the
 for the equation set.
 
 **Coefficients.** From `inputs`, defaulted in `mod_inputs.jl`:
-`:dsgs_CR` (1.0), `:dsgs_Cmax` (0.5), `:dsgs_gamma` (5/3), `:dsgs_Prt` (0.7).
+`:dsgs_C1` (1.0), `:dsgs_Cmax` (0.5), `:dsgs_gamma` (5/3), `:dsgs_Prt` (0.7).
 $\gamma$ is a case input rather than `PhysConst.γ` because the latter is air's
 1.4, not the monatomic plasma's 5/3.
 
@@ -394,7 +394,7 @@ vortex, $B_x$ in a 1D shock tube, a tracer nobody has released — and for it th
 floor **is** the normalization, so its ordinary numerical error was amplified
 by up to 1000 and the max over the equations, eq. 4.8, was taken over the one
 variable with nothing to say. Measured on the vortex, reading the sensor on
-the clean viscosity-free solution ($C_R = C_{max} = C_{min} = 0$), the $\rho$
+the clean viscosity-free solution ($C_1 = C_{max} = C_{min} = 0$), the $\rho$
 ratio came out 40–60× every other equation's at every resolution, on its own
 enough to hold $\nu$ at its cap $C_{max}\Delta\lambda$ — an $O(h)$ viscosity,
 identical for every polynomial order, which flattened that case's convergence
@@ -465,6 +465,20 @@ end
 stage of every step, where `uaux` is $q^n$. The three buffers are initialized
 to the initial state in `params_setup.jl`.
 
+That holds while the steps sit on the grid $t^0 + n\Delta t$. The time loop
+shortens a step to land on an output time (its `tstops`) and the steps after it
+start from there, so the gate, which waits for a full $\Delta t$, then fires at
+another stage of every step: the first one a full $\Delta t$ after its last
+firing. The history holds the states of that stage, one $\Delta t$ apart, and
+the sensors still difference over $\Delta t$. What changes is the phase $\tau$
+of the stages against the history, and with it the legacy sensor's stage
+factors $1.5(1 - \tau/\Delta t)$ (§1.2): their mean over the stages of
+`CarpenterKennedy2N54`, weighted with the $b_i$, is 0.75 in phase and 0.78,
+0.92, 0.97 or 1.11 with the history taken at stage 3, 5, 2 or 4; the
+coefficient left in the output is the last stage's, 0.06 to 1.5 times
+$\lvert\partial_t q\rvert$. `:dsgs_stages` (below) does not rely on the gate: the
+time loop stamps the start of every step.
+
 **The first two steps.** With the history seeded from the initial condition the
 BDF2 returns $0$ on the first step and $1.5\,\partial_t q$ on the second: it is
 not a time derivative yet. A zero time term does **not** make the residual zero
@@ -500,8 +514,86 @@ $$
 the second being the three-point derivative at $\tau$ through
 $(q(\tau), q^n, q^{n-1})$: second order at every stage, equal to BDF2 at
 $\tau = h$, weights summing to zero. Dao & Nazarov compute the coefficient once
-per step from $t^n$ and freeze it over the stages; here it is re-evaluated at
-every stage, consistently.
+per step from $t^n$ and freeze it over the stages; here it can be re-evaluated at
+every stage, consistently. Since October 2026, `DSGS_MHD` and the CompEuler `DSGS`
+with this sensor freeze it by default (`:dsgs_freeze_stage`, `src/io/mod_inputs.jl`;
+the ShallowWater `DSGS` and `DSGS_SW` keep the per-stage coefficient): at $\tau > 0$ one of
+the three values is an RK internal stage, whose own error is $O(\Delta t)$, so the
+residual never falls below $O(\Delta t)$ on a resolved smooth solution. At $\tau = 0$
+the three values are step-level states and the floor is the BDF2 truncation error,
+$O(\Delta t^2)$. On the MHD Alfvén wave at $N = 4$ that is the difference between
+order 3.2 and 4.8 (`problems/MHD/alfvenWaveBabbarRanocha2026`). That floor is also
+the limit of the frozen coefficient: $\nu \approx C_1\,\Delta^2\,O(\Delta t^2)$, so at a
+fixed Courant number DynSGS adds an error of order $h^4$, whatever $N$. On the same
+wave it shows from $N = 5$ on: the DynSGS error converges at about 4 while the Galerkin
+error converges at 6 to 8 ($N = 7$ on $16^2$: $4.2\cdot10^{-8}$ against
+$5.5\cdot10^{-12}$), and halving $\Delta t$ alone divides it by 3.9 and 4.0 ($N = 6$ and
+7 on $16^2$). The smoothness cutoff removes that floor: with `:dsgs_cutoff` $= 10^{-3}$
+(the floor is $4\cdot10^{-6}$ to $7\cdot10^{-4}$ there) the DynSGS runs of $N = 5, 6, 7$
+reproduce the Galerkin ones bit for bit on every mesh but the coarsest of $N = 5$; it is
+that deck's default. On
+Brio–Wu ($N = 4, 7$; 600 and 1200 DOFs) the frozen and per-stage density errors differ by
+under 1% over the tube and by under 5% in the rarefaction fan, either way, with the
+same total variation; without its background floor, where the residual alone sets
+$\nu$ at the jumps, by under 3%, with slightly less excess total variation frozen. On
+Sod (`sod1d`, its CI copy) the frozen density error against the exact solution is 2.3%
+larger in $L^1$ (0.8% in $L^2$), with a pressure dip of 0.8% of the ambient value just
+ahead of the shock that the per-stage run does not have. The
+legacy sensor below must not be frozen (its stencil reads $-\tfrac12\partial_t q$ at
+$\tau = 0$), and an explicit request for it is ignored.
+
+**Selected stages: `:dsgs_stages`** (2D `DSGS_MHD`; `rhs.jl`, `_visc_lag`). The
+DynSGS block is two thirds of a stage of a DynSGS-MHD run, and it is computed
+at every stage. `:dsgs_stages => (1, 5)` computes the sensor and the coefficient
+at the first stage of the step only, applies the operators at the listed stages
+with that coefficient, and holds the assembled viscous right-hand side of the
+last listed stage at the others; the work term of the `:dsgs_thermal_energy`
+slot (`SGS.jl`, `_dsgs_energy_consistent_2d!`) is a nodal product of the held
+rates and is taken again at every stage, so the pressure still sees nothing of
+the momentum and field diffusion.
+The DynSGS term is then first order in time, which a regularization can
+afford. Two things follow. The legacy sensor is read where it is largest,
+$1.5\lvert\partial_t q\rvert$ against a stage mean of 0.75: the same coefficient
+needs `:dsgs_C1` halved (to leading order: the sensor is
+$-1.5(1 - c_i)\,\partial_tq + V$ with $V$ the viscous tendency, which weighs
+more at the later stages, and where the DynSGS is at work the five-stage mean
+is nearer 0.9; in the kick test of the Leake 2010 case 0.6 times the
+five-stage $C_1$ reproduces the five-stage run best). And the diffusion is integrated by another scheme
+than the rest: by forward Euler with `(1,)`, stable on degree-4 elements in 2D
+to a viscous number $\mu\Delta t/\Delta x_{min}^2$ of 0.18 (the five-stage
+scheme: 0.42); with `(1, 5)` by $1 + z + b_5c_5z^2$, $b_5c_5 = 0.147$, close to
+the two-stage Chebyshev polynomial $1 + z + z^2/8$ and stable to 0.6 at every
+fast CFL number up to 1.6. `:dsgs_stab_cap` must stay below these. The step
+clock is a callback of the time loop, not the gate above. Measured in
+`problems/MHD/fluxEmergenceLeake2010/README.md`, *The DynSGS at two stages of
+the five*.
+
+**The order of the time difference: `:dsgs_bdf_order`.** `:dsgs_bdf_order => k`
+(1 to 6, default 2) takes $\partial_t q$ at $\tau = 0$ with the backward-difference
+formula of order $k$ on $(q^n, \dots, q^{n-k})$, whose truncation error is
+$-\tfrac{\Delta t^k}{k+1}\,\partial_t^{k+1} q$, so the floor of $\nu$ above becomes
+$C_1\,\Delta^2\,O(\Delta t^k)$; the default runs the BDF2 path exactly as before, bit
+for bit. The states older than $q^{n-2}$ sit in `params.dsgs_qhist`, and the kernels
+keep their three-term stencil because the history part of the difference is summed into
+one array first (`rhs.jl`, `_dsgs_bdf_combine!`, weights $(w_0, 1, 0)$); the startup
+hold is at least $k$ steps, and the legacy sensor always takes BDF2. Two things bound
+what it buys. The residual of the integrated solution also carries the explicit
+integrator's own defect, $O(\Delta t^p)$ ($p = 4$ for `CarpenterKennedy2N54`), so
+$k > 4$ lowers the constant, not the order. And the residual subtracts the inviscid
+element RHS only, so the sensor reads back the viscous tendency its own coefficient,
+frozen over each step, put into the history: a step-to-step alternation of it comes back
+multiplied by $\tfrac12\big|\sum_j c_j(-1)^j\big| = \sum_{j=1}^{k} 2^{j-1}/j$, which is
+2 for BDF2 and 3.3, 5.3, 8.5 for $k = 3, 4, 5$. Where the sensor is genuinely active
+that loop can cross unit gain — on the $\beta = 5$ isentropic vortex at $N = 5$ on
+$8^2$ ($t = 0.1$) BDF2, BDF3 and BDF4 end with the same error and BDF5 grows $\nu$
+step after step to 8× the Galerkin error. On the smooth MHD vortex at $32^2$, $N = 4$
+to 7, BDF5 leaves DynSGS where BDF2 has it (1.055–1.085× Galerkin with either, equal
+to the fifth digit); on the $\beta = 5$ isentropic vortex DynSGS is 6 to 1700× Galerkin
+with either, from a $\nu$ that grows in time whatever the order. Halving $\Delta t$
+moves the DynSGS excess over Galerkin by under 0.4 % (MHD) and 6 % (Euler), where a
+BDF2 floor would fall 4×. On both, the excess is the spatial part of the residual,
+not the time difference
+(`problems/MHD/smoothVortex/README.md`, *The order of the sensor's time difference*).
 
 Every DynSGS result obtained before this change (September 2026) used the
 fixed BDF2 on $(q(\tau), q^n, q^{n-1})$ together with the assembled RHS
@@ -540,7 +632,31 @@ density spans eight decades between the photosphere and the corona:
   run a grid-scale sawtooth grew across the chromosphere–corona transition with
   $\mu = 10^{-11}$ there. The element spread of a smooth stratified field is
   $O(q_i)$ ($\rho$ changes by $e^{-1}$ across a $1H_0$ element), so the ratio
-  keeps the meaning of a relative under-resolution rate.
+  keeps the meaning of a relative under-resolution rate. The Mach 800 beam of
+  `astroJetWuShu2018` is blind to the domain norm in the same way: its $p/(\gamma-1)$ is
+  $5.6\times10^{-6}$ of $E$, so a noise that moves $p$ from 1 to 800 reads 1% of the cap
+  against the domain spread of $E$, and from the first refinement level on, elements above
+  the nozzle reach inadmissible means. The case uses element norms.
+- **`:dsgs_fast_floors => true`** (MHD, 1D and 2D, both norm scopes) builds those
+  floors with the fast-speed bound $\bar c_f = \sqrt{(\gamma\bar p + |\bar{\mathbf B}|^2)/\bar\rho}$
+  of the mean state instead of the sound speed: $\bar\rho\bar c_f$,
+  $\gamma\bar p + |\bar{\mathbf B}|^2$, $\sqrt{\gamma\bar p + |\bar{\mathbf B}|^2}$.
+  With $c_f/c = \sqrt{1 + 2/(\gamma\beta)}$, sound-speed floors read a resolved fast
+  wave $c_f/c$ ($\rho\mathbf v$, $\mathbf B$) to $(c_f/c)^2$ ($E$) times too strong
+  at low $\beta$: 12 and 144 in the ambient of `astroJetWuShu2018` ($\beta = 10^{-2}$),
+  75 and 5,700 in that of `blastBalsaraSpicer1999` ($\beta = 2.5\times10^{-4}$). Both use it;
+  the blast README records the trade-off (unsaturated $\mu$, a pressure undershoot at the fast front).
+- **`:dsgs_thermal_residual => true`** (MHD 2D, either norm scope; it is always normalized per element) adds the thermal energy
+  $\rho e = E - \tfrac12|\mathbf m|^2/\rho - \tfrac12|\mathbf B|^2 - \tfrac12\psi^2$ to the max, through the
+  chain rule on the signed conserved residuals,
+  $R_{\rho e} = R_E - \mathbf v\cdot R_{\mathbf m} + \tfrac12|\mathbf v|^2 R_\rho - \mathbf B\cdot R_{\mathbf B} - \psi R_\psi$,
+  over $\max(\|\rho e - \langle\rho e\rangle_K\|_{\infty,K},\ \gamma\bar p_K)$. In a resolved fast wave $R_E$ and
+  $\mathbf B\cdot R_{\mathbf B}$ cancel down to the thermal part; a ripple in $\mathbf B$ does not, and at low $\beta$
+  one of relative size $\beta/(2(\gamma-1))$ costs all of $p$. On the blast at 128² it removes the fast-front
+  undershoot (blast README), and the blast deck uses it. It is not for a hypersonic beam: in the Mach-800 jet,
+  where $\frac12\rho|\mathbf v|^2$ is all of $E$, it puts $\nu$ at its cap along the beam and heats it (median $p$ 206
+  against 9 at $y$ = 0.01–0.1, lvl 0). With domain norms it does not keep the full-width jet symmetric either
+  (asymmetry $10^{-2}$ by $t = 10^{-4}$, as with element norms), so `astroJetWuShu2018` does not use it.
 - **`:dsgs_conserved => true`** hands every slot the same kinematic $\mu$ and
   drops the $\tau\cdot u$ term; with a `user_primitives!` that returns the
   conserved variables the operator becomes a Laplacian on
@@ -621,6 +737,40 @@ density spans eight decades between the photosphere and the corona:
   viscous stability limit as soon as the model switches on there. With this
   option the `mu_dsgs_ρu`, `mu_dsgs_ρv`, `mu_dsgs_ρw` and `mu_dsgs_ρE` output
   fields hold the kinematic coefficient, like the magnetic slots.
+- **`:dsgs_velocity_viscosity => true`** (2D, with `:dsgs_conserved`,
+  `:dsgs_ref_weight` and `:dsgs_thermal_energy`; `_dsgs_velocity_viscosity_2d!`
+  in SGS.jl). The conserved form's momentum flux,
+  $\rho_e\mu\nabla(\rho\mathbf v/\rho_e) = \rho\mu\nabla\mathbf v + \mathbf v\,\rho_e\mu\nabla(\rho/\rho_e)$,
+  is a viscous stress plus the momentum of a mass flux, and is a viscosity
+  only where the mass slot diffuses with the same coefficient (Guermond &
+  Popov 2014). With `:μ[1]` below the momentum multipliers, or an explicit ν
+  (`:mhd_dissipation`), the excess is momentum taken out of dense plasma that
+  moves through thin plasma: the operator relaxes $\rho\mathbf v/\rho_e$, not
+  $\mathbf v$, and a structure of thickness $\delta$ is braked at
+  $\sim\mu\lvert\mathbf v\rvert/\delta^2$. The option replaces the momentum
+  contributions by
+  $\nabla\cdot(\rho_e\mu_\rho\nabla(\rho\mathbf v/\rho_e)) + \nabla\cdot(\rho_e s_{min}(\mu-\mu_\rho)_+\nabla\mathbf v)$:
+  the momentum diffused with the mass slot's coefficient $\mu_\rho$, and the
+  rest of the viscosity as a stress on the velocity gradient, weighted with
+  the element's smallest $\rho/\rho_e$ so that no node is diffused faster than
+  before. A uniform velocity is left alone to round-off; both terms have
+  non-negative coefficients (writing the mass flux's momentum by itself does
+  not, and failed); the heat returned is what the two dissipate. The kernel
+  verifies itself at the first right-hand side with a mass flux. Measured on
+  `problems/MHD/fluxEmergenceLeake2010` (README, "The viscosity on the
+  velocity"): a cold blob 10³ times the coronal density falls along the field
+  at 14.2 km/s after 93 s where free fall gives 14.7 and the default form
+  11.2. Default false: every other case is unchanged to the bit.
+- **In 3D** (`compute_dsgs_viscosity!(::DSGS_MHD, ::NSD_3D)`, conserved form
+  only), `:dsgs_induction_sensor`, `:dsgs_stab_cap` and `:dsgs_thermal_energy`
+  with `:dsgs_heating` do what they do in 2D (`_dsgs_energy_consistent_3d!`;
+  it needs `:dsgs_ref_weight`, whose heat it adds, and the case's
+  `user_primitives!` must put the thermal departure in slot 4, as
+  `problems/MHD/fluxEmergenceLeake2022` does with `LK22_DSGS=lk10`). The B
+  slots stay component Laplacians (there is no curl form in 3D), so their
+  heat is $\sum_c\eta_c\lvert\nabla\delta B_c\rvert^2$; the explicit ν, η of
+  `:mhd_dissipation` are added after the stability cap. Off by default: the
+  3D cases are unchanged to the bit.
 
 ### 4.6 The 1D kernel: `brioWu1d`
 
@@ -652,12 +802,12 @@ total-energy forms) and `DSGS_MHD` alike (`compute_dsgs_viscosity_nodal!`):
   the support of node $i$ (the elements containing it), `:dsgs_Cl` their
   $C_l$ (0 = the classical $\bar S$, 0.4 in their runs), with the
   $n^2/(n^2+\epsilon)$ guard of eq. 4.8;
-- $\nu_i = \min(C_{max}h_i\lambda_i,\ C_R h_i^2 R_i)$ at every node (eq. 4.10),
+- $\nu_i = \min(C_{max}h_i\lambda_i,\ C_1 h_i^2 R_i)$ at every node (eq. 4.10),
   $h_i = \max \Delta_K/(k+1)$ over the support (the element form's $\Delta$;
   the paper's $h_K/k$ with the circumradius is $\Delta_K/(\sqrt2 k)$ on a
   square, within 12 % of it at $k = 4$, while $\Delta_K/k$ put the
   rising-bubble case past the explicit viscous limit at start-up),
-  $C_{max} =$ `:dsgs_Cmax`, $C_R =$ `:dsgs_CR`,
+  $C_{max} =$ `:dsgs_Cmax`, $C_1 =$ `:dsgs_C1`,
   bounded from below by $C_{min} h_i\lambda_i$ (a `max`, the counterpart of the `min` cap);
 - the slot coefficients from $\nu_i$ exactly as in the element kernels, with
   the **nodal** density in the dynamic coefficients;
@@ -674,8 +824,9 @@ the $C_{min}$ floor both forms give the same profile). The 3D kernel
 (§3.1) is element-form only, so the switch has no 3D counterpart yet. Measured on the Brio–Wu tube: both forms give the same
 solution, and the element-scale ripples the compound wave radiates into
 the plateau behind it are damped by neither — the residual viscosity
-scales with their amplitude — and need the $C_{min}$ floor (3 % there, see the
-case README).
+scales with their amplitude — and need the $C_{min}$ floor: $C_{min} = 0.06$,
+the deck's default (6 % of $\Delta(|u|+c_f)$, 12 % of the cap; 0.03 leaves the
+ripples, see the case README).
 
 ### 4.8 MPI
 
@@ -813,7 +964,7 @@ path is bit-for-bit what it was.
 | `src/kernel/physics/SGS.jl` | `compute_dsgs_viscosity!` (1D, 2D-θ, 3D-θ, 2D-MHD, 2D shallow water) and the nodal forms, `broadcast_dsgs_to_nodes!`, the `SGS_diffusion` accessors |
 | `src/kernel/operators/rhs.jl` | dispatch in `viscous_rhs_el!`, `_viscous_rhs_el_2d_dsgs!` / `_viscous_rhs_el_3d_dsgs!`, the step-cadenced history gate in `_build_rhs!` |
 | `src/kernel/infrastructure/params_setup.jl` | `μ_dsgs`, `μ_dsgs_pnode`, `visc_coeff_dsgs`, `dsgs_qnm1/2`, `dsgs_avg/denom`, `dsgs_thist` |
-| `src/io/mod_inputs.jl` | `:dsgs_CR`, `:dsgs_Cmax`, `:dsgs_gamma`, `:dsgs_Prt`, `:lsutherland`, `:sutherland_*`, `:Pr_lam` defaults |
+| `src/io/mod_inputs.jl` | `:dsgs_C1`, `:dsgs_Cmax`, `:dsgs_gamma`, `:dsgs_Prt`, `:lsutherland`, `:sutherland_*`, `:Pr_lam` defaults |
 | `src/io/write_output.jl` | the `mu_dsgs_*` VTK fields |
 | `tools/plot_orszag_tang.jl` | off-line figures from a finished MHD run, including the viscosity map |
 | `tools/vtu_reader.jl` | the minimal `.pvtu`/`.vtu` reader that script uses |
@@ -826,7 +977,7 @@ path is bit-for-bit what it was.
 :visc_model => DSGS_MHD(),    # 2D ideal GLM-MHD
 :visc_model => DSGS_SW(),     # 2D non-linear shallow water
 :μ          => [0.0, 1.0, …], # per-equation multipliers, length neqs
-:dsgs_CR    => 1.0,           # DSGS_MHD only
+:dsgs_C1    => 1.0,           # DSGS_MHD only
 :dsgs_Cmax    => 0.5,
 :dsgs_gamma => 5.0/3.0,
 :dsgs_Prt   => 0.7,
@@ -882,7 +1033,7 @@ reasoning matters if the model is revisited.
    comment was written while defect 4 was also present: with a stage-cadenced
    history the BDF2 term is not a time derivative at all, so removing $M^{-1}$
    was compensating for a broken numerator. Had it still under-stabilized, the
-   fix would have been to raise $C_R$, not to restore wrong units.
+   fix would have been to raise $C_1$, not to restore wrong units.
 
 2. **The 2D θ-path had its momentum slots zeroed** by a leftover diagnostic
    (`# DIAG: momentum DSGS forced to zero …`), so only $\rho\theta$ was

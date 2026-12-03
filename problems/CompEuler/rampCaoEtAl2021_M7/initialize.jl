@@ -196,6 +196,76 @@ function ramp_profile_at(n, δ, z, yy, Te, Tw, Taw)
     return su, Tw + (Taw - Tw)*su + (Te - Taw)*su*su
 end
 
+#---------------------------------------------------------------------------------
+# THE INLET DATUM, IN ONE PLACE.
+#
+# user_bc.jl's "inflow" branch and the starting field below both read this, so
+# they cannot drift apart. They used to, and that disagreement is the defect this
+# file's header called "inherent to the no-strip choice". It is not inherent.
+#
+# WHAT WAS WRONG. Section 2.3 puts a 1 mm strip of free stream ahead of the
+# leading edge; this deck removed it (see the mesh block in user_inputs.jl), so
+# the inflow plane IS the leading edge. The starting field then took
+# s_wall = -1 on the x = 0 column, which forced the free-stream branch, and
+# user_bc.jl clamped the same column to the free stream — while the "wall"
+# condition clamped the corner node (0,0) to u = v = 0 and T = T_w. So along
+# x = 0 the node at y = 0 was held at 0 m/s and 293 K and the node one spacing
+# above it at 1726 m/s and 125 K, BY TWO DIRICHLET CONDITIONS FIGHTING EACH
+# OTHER, across dy = 1.5e-4 m. That is the same illegal starting field this
+# file's own fix-2 note describes for the top boundary — "a 446 m/s shear across
+# 2.58e-5 m held open by a Dirichlet condition" — at 3.9x the velocity jump, and
+# with a 168 K temperature jump on top of it. The starting field also jumped in x:
+# free stream at x = 0, a boundary layer at the first interior column.
+#
+# THE FIX. The inflow plane carries the SAME laminar profile the interior does,
+# evaluated at s = 0, where delta = delta_floor. Three disagreements close at once:
+#
+#   * ramp_profile_at(0, delta, ...) returns su = 0 and T = T_w EXACTLY, so the
+#     inlet datum at y = 0 IS the no-slip isothermal wall. The two conditions
+#     that claim the corner node now agree instead of fighting.
+#   * at y >= delta_floor the profile returns su = 1 and T = T_inf exactly, so the
+#     datum is the undisturbed free stream there, agreeing with the "top"
+#     condition and with the interior to the last bit.
+#   * delta(s) -> delta_floor as s -> 0, so the starting field is now continuous
+#     in x across the inflow plane.
+#
+# This is what the upstream strip was for, done without the strip — and without
+# the strip's own cost, the worst cell on the grid (see user_bc.jl).
+#
+# Filled by initialize() before any boundary condition can be evaluated; the
+# accessor errors rather than silently returning a free stream if it ever is not.
+#---------------------------------------------------------------------------------
+if !@isdefined(ramp_inlet_δ)
+    const ramp_inlet_δ  = Ref(-1.0)                    # delta at s = 0; < 0 = unset
+    const ramp_inlet_z  = Ref(Float64[])               # the tabulated profile
+    const ramp_inlet_yy = Ref(Float64[])
+    const ramp_inlet_T  = Ref((0.0, 0.0, 0.0))         # (T_e, T_w, T_aw)
+end
+
+#
+# The conserved inlet state (ρ, ρu, ρv, ρE) at height y on the inflow plane.
+# v = 0: the inflow plane is on the flat plate, where the profile does not turn.
+# p = p_inf across the layer, the same boundary-layer approximation the starting
+# field makes, so ρ follows from T.
+#
+function ramp_inlet_state(y)
+    δ = ramp_inlet_δ[]
+    δ > 0.0 || error(string(" problems/CompEuler/rampCaoEtAl2021_M7: ramp_inlet_state(",
+                            y, ") was called before initialize() filled the inlet profile. ",
+                            "The inflow boundary condition and the starting field share this ",
+                            "datum deliberately — see the note above it."))
+    Te, Tw, Taw = ramp_inlet_T[]
+    su, T = ramp_profile_at(y, δ, ramp_inlet_z[], ramp_inlet_yy[], Te, Tw, Taw)
+
+    PhysConst = PhysicalConst{Float64}()
+    _, u∞, _, p∞, _, _ = ramp_freestream()
+
+    u  = su*u∞
+    ρ  = p∞/(PhysConst.Rair*T)
+    ρE = p∞/PhysConst.γm1 + 0.5*ρ*u*u
+
+    return ρ, ρ*u, 0.0, ρE
+end
 
 function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, TFloat)
 
@@ -306,7 +376,45 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
     # there. That is inherent to the no-strip choice, not to these two lines.
     #-----------------------------------------------------------------------------
     δref, sref = 1.38e-3, 0.059                       # Section 2.2
-    δfloor     = 6.0e-4                               # 4 element heights (0.06/401)
+
+    #
+    # delta_floor IS A MESH QUANTITY, so it is read FROM the mesh.
+    #
+    # It used to be the literal 6.0e-4, commented "4 element heights (0.06/401)"
+    # — true of ramp15_uniform.msh and of no other grid. On the graded
+    # ramp15.msh (dy_wall = 4.6e-5) that literal is 13 element heights, and on
+    # any coarser grid it is a FRACTION of one, which is the thing the floor
+    # exists to prevent. Nothing would have said so: the case would simply have
+    # started with a boundary layer its grid cannot carry.
+    #
+    # mesh.Δelem_s is MPI.Allreduce(minimum(Δelem), MIN) — the globally smallest
+    # element, the same quantity the CFL report prints — so every rank gets the
+    # same floor. mesh.nelem would NOT do: it is rank-local, and on 64 ranks each
+    # rank would pick a different boundary-layer thickness. Δelem[ie] is the
+    # SHORTEST element side (mesh.jl, compute_element_size!), which on this grid
+    # family is the wall-normal spacing, since dy = 1.5e-4 against dx >= 4.7e-4.
+    #
+    # 4 element heights is Cao et al.'s resolution of the layer kept intact: at
+    # :nop => 4 that is 16 LGL intervals across delta. On ramp15_uniform.msh this
+    # evaluates to 5.985e-4, i.e. the 6.0e-4 it replaces, so the production grid
+    # is unchanged to three digits and any other grid now scales with it.
+    #
+    h_elem = Float64(mesh.Δelem_s)
+    if !(isfinite(h_elem) && h_elem > 0.0)
+        error(string(" problems/CompEuler/rampCaoEtAl2021_M7: mesh.Δelem_s = ", mesh.Δelem_s,
+                     " — cannot size the boundary-layer floor from this mesh."))
+    end
+    δfloor = 4.0*h_elem                               # 4 element heights, from THIS mesh
+
+    #
+    # The inlet datum (see ramp_inlet_state above): the inflow plane carries the
+    # profile at s = 0, where delta = delta_floor. Filled HERE, before the time
+    # loop can evaluate a boundary condition.
+    #
+    ramp_inlet_δ[]  = δfloor
+    ramp_inlet_z[]  = zt
+    ramp_inlet_yy[] = yyt
+    ramp_inlet_T[]  = (T∞, Tw, Taw)
 
     nbl = 0
     for ip = 1:mesh.npoin
@@ -315,7 +423,13 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
         x, y = mesh.coords[1,ip], mesh.coords[2,ip]
 
         if x <= 1.0e-12
-            s_wall, n_wall = -1.0, y                  # the leading-edge column
+            # THE INFLOW PLANE IS THE LEADING EDGE (no upstream strip), so
+            # s_wall = 0 and the column carries the profile at delta = delta_floor
+            # — the same datum user_bc.jl imposes there. This used to be -1.0,
+            # which forced the free-stream branch below and set the whole column
+            # to 1726 m/s and 125 K, against a wall node clamped to 0 m/s and
+            # 293 K one spacing away. See the note on ramp_inlet_state.
+            s_wall, n_wall = 0.0, y
         elseif x <= L
             s_wall, n_wall = x, y                     # flat plate
         else
@@ -324,7 +438,22 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
             n_wall = -ξ*sα + y*cα
         end
 
-        if s_wall <= 0.0 || n_wall <= 0.0
+        # BOTH tests are now STRICT, and both matter.
+        #
+        # s_wall == 0 is the inflow plane and must take the profile branch
+        # (delta = delta_floor there) -- see the note on ramp_inlet_state.
+        #
+        # n_wall == 0 is THE WALL ITSELF, and it used to take the free-stream
+        # branch: every node on the plate and the ramp started at 1725.6 m/s and
+        # 125 K, and user_bc.jl clamped it to 0 m/s and 293 K on the first RHS
+        # evaluation. That is an impulsive start along the WHOLE wall, not just at
+        # the leading edge, and it is the same class of defect as the inflow one
+        # (a Dirichlet condition fighting the field it is handed). With the strict
+        # test, n_wall == 0 takes the profile and ramp_profile_at returns su = 0
+        # and T = T_w EXACTLY, so the starting field satisfies the no-slip
+        # isothermal wall identically, everywhere, at t = 0. Only n_wall < 0 --
+        # genuinely below the wall contour -- is free stream.
+        if s_wall < 0.0 || n_wall < 0.0
             u, v, T = u∞, v∞, T∞                      # free stream
         else
             δ  = sqrt(δfloor*δfloor + δref*δref*(s_wall/sref))   # smooth: no kink
@@ -418,6 +547,17 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
     if rank == 0
         @printf("    starting field: laminar BL on %d of %d nodes (global; %d of %d on rank 0), T_aw = %.0f K\n",
                 nbl_g, npo_g, nbl, mesh.npoin, Taw)
+        @printf("    delta_floor = %.4e m = 4 x mesh.Delta_elem_s (%.4e m); delta_ref = %.3e m at s = %.3f m -> floor/ref = %.2f\n",
+                δfloor, h_elem, δref, sref, δfloor/δref)
+        @printf("    inlet datum = the profile at s = 0: u(0) = 0, T(0) = %.1f K (the wall), u(y>=delta_floor) = %.1f m/s (the free stream)\n",
+                Tw, u∞)
+        if δfloor > δref
+            @warn string(" problems/CompEuler/rampCaoEtAl2021_M7: delta_floor = ", δfloor,
+                         " m EXCEEDS delta_ref = ", δref, " m, the physical thickness at separation. ",
+                         "This grid is too coarse in the wall-normal direction for the boundary layer ",
+                         "to be the paper's: the whole plate runs a floor-dominated layer, so the case ",
+                         "is a STABILITY test and not a prediction of the separation bubble.")
+        end
     end
 
     if rank == 0

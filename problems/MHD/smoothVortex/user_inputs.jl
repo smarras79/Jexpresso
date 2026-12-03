@@ -2,15 +2,16 @@
 # Smooth MHD vortex — the accuracy test of Dao & Nazarov,
 # J. Sci. Comput. 92:77 (2022), §5.1.1 (Balsara, ApJS 151:149 (2004)).
 #
-# A steady vortex on a uniform advection over the doubly periodic [-5,5]²,
-# so the exact solution is the initial condition translated by v₀t and the
-# error can be measured exactly. This is the case their Fig. 1 convergence
-# history is built on, and `user_plot.jl` here reproduces that figure:
-# the L¹, L² and L∞ error of the velocity against 1/sqrt(#DOFs) on log-log
-# axes, one line per polynomial order, with slope guides.
+# A steady vortex on a uniform advection over the doubly periodic
+# [-L/2, L/2]² (L = 20 by default, the paper's [-10,10]²), so the exact
+# solution is the initial condition translated by v₀t and the error can be
+# measured exactly. This is the case their Fig. 1 convergence history is built
+# on, and `user_plot.jl` here reproduces that figure: the L¹, L² and L∞ error
+# of the velocity against #DOFs on log-log axes, one line per polynomial order
+# and stabilization, with slope guides.
 #
-#     tools/smooth_vortex_mesh.sh          # the meshes, once
-#     tools/smooth_vortex_scan.sh          # the sweep: 4 orders x 4 meshes
+#     tools/smooth_vortex_mpi_scan.sh      # the sweep, DynSGS and Galerkin
+#                                          # (README.md: the options)
 #
 # or by hand,
 #
@@ -25,17 +26,13 @@
 #                       the time integrator; see the note by _sv_solver on why
 #                       a 4th-order one caps the measured rate at 4
 #   JEXPRESSO_SV_TEND   final time                              (default 1.0)
-#   JEXPRESSO_SV_CMIN   the DynSGS background floor :dsgs_Cmin  (default 0)
-#   JEXPRESSO_SV_CR     :dsgs_CR                                 (default 1)
-#   JEXPRESSO_SV_REL    :dsgs_rel, the normalization floor        (default 1)
-#   JEXPRESSO_SV_NORMS  :dsgs_norms, "domain" (default) | "rank" | "element";
-#                       "rank" makes the answer depend on the rank count
-#   JEXPRESSO_SV_CMAX   :dsgs_Cmax                               (default 0.5)
 #   JEXPRESSO_SV_VISC   "dsgs" (default) or "none" for the plain Galerkin run,
 #                       the two panels of the paper's Fig. 1
-#   JEXPRESSO_SV_SENSOR "residual" (default, the element's own residual) or
-#                       "legacy" (the assembled rate)
+#   JEXPRESSO_SV_L      the box width L; picks vortex_L<L>_<n>x<n>.msh (default 20)
 #
+# Every DynSGS setting (sensor, norms, C_1, C_max, C_min, rel, cutoff, hold,
+# BDF order, freeze) is a literal entry of the Dict below; edit it there. The
+# environment variables that used to override them are refused (below).
 # The time step follows the resolution, Δt ∝ 1/(nelx·nop), so the Courant
 # number is the same at every point of a sweep and the comparison is not
 # contaminated by a changing time error. The reference value below is a
@@ -49,27 +46,14 @@ const SV_DT_REF       = 2.0e-3    # at nelx*nop = 64
 _sv_nop()  = something(tryparse(Int,     get(ENV, "JEXPRESSO_SV_NOP",  "")), SV_NOP_DEFAULT)
 _sv_nelx() = something(tryparse(Int,     get(ENV, "JEXPRESSO_SV_NELX", "")), SV_NELX_DEFAULT)
 _sv_tend() = something(tryparse(Float64, get(ENV, "JEXPRESSO_SV_TEND", "")), 1.0)
-_sv_cmin() = something(tryparse(Float64, get(ENV, "JEXPRESSO_SV_CMIN", "")), 0.0)
-# C_R and C_max as well, so that a run can keep the SENSOR (and its
-# diagnostics) while applying no viscosity at all: with both zero the
-# solution is the plain Galerkin one and the printed residual is the
-# residual of a clean solution, which is how one checks that the sensor
-# itself converges under refinement.
-_sv_cr()   = something(tryparse(Float64, get(ENV, "JEXPRESSO_SV_CR",   "")), 1.0)
-# :dsgs_rel — how far below its own physical scale a variable's spread may fall
-# before that scale normalizes its residual. 1 is the fix; 1e-3 is what the
-# kernels used before it, and reproduces the first-order convergence this case
-# was built to expose.
-_sv_rel()  = something(tryparse(Float64, get(ENV, "JEXPRESSO_SV_REL",  "")), 1.0)
-# "domain" (the default here) | "rank" | "element" — see :dsgs_norms below.
-_sv_norms() = lowercase(strip(get(ENV, "JEXPRESSO_SV_NORMS", "domain")))
-_sv_cmax() = something(tryparse(Float64, get(ENV, "JEXPRESSO_SV_CMAX", "")), 0.5)
+# The DynSGS settings are literal entries of the Dict in user_inputs(). These
+# environment variables used to override them and are no longer read: a run
+# that still sets one stops, instead of silently running the deck's value.
+const SV_DSGS_ENV_REMOVED = ("JEXPRESSO_SV_SENSOR", "JEXPRESSO_SV_NORMS", "JEXPRESSO_SV_C1",
+                             "JEXPRESSO_SV_CR", "JEXPRESSO_SV_CMAX", "JEXPRESSO_SV_CMIN",
+                             "JEXPRESSO_SV_REL", "JEXPRESSO_SV_CUTOFF", "JEXPRESSO_SV_HOLD",
+                             "JEXPRESSO_SV_BDF", "JEXPRESSO_SV_FREEZE")
 _sv_visc() = lowercase(strip(get(ENV, "JEXPRESSO_SV_VISC", "dsgs")))
-# "residual" (the default) measures the ELEMENT's own strong residual against
-# the BDF history; "legacy" measures the ASSEMBLED rate instead. Which one is
-# used decides whether an inter-element mismatch can reach the sensor, so the
-# convergence test needs to be able to run both.
-_sv_sensor() = lowercase(strip(get(ENV, "JEXPRESSO_SV_SENSOR", "residual")))
 
 function _sv_dt()
     d = tryparse(Float64, get(ENV, "JEXPRESSO_SV_DT", ""))
@@ -123,9 +107,6 @@ end
 # L = 15 puts the floor at 1e-12 and L = 20 at machine zero; generate those
 # meshes with SV_L=20 tools/smooth_vortex_mesh.sh.
 # The default is the box of the paper, [-10,10]^2, i.e. L = 20.
-_sv_hold() = something(tryparse(Int, get(ENV, "JEXPRESSO_SV_HOLD", "")), 2)
-_sv_cutoff() = something(tryparse(Float64, get(ENV, "JEXPRESSO_SV_CUTOFF", "")), 0.0)
-_sv_freeze() = get(ENV, "JEXPRESSO_SV_FREEZE", "0") in ("1", "true", "yes")
 _sv_lbox() = something(tryparse(Float64, get(ENV, "JEXPRESSO_SV_L", "")), 20.0)
 # The box is ALWAYS in the mesh name (vortex_L20_32x32.msh): a mesh whose name
 # does not say which box it is cannot be told apart from one that is a
@@ -136,12 +117,24 @@ _sv_mesh() = string("./problems/MHD/smoothVortex/vortex_", _sv_ltag(),
                        _sv_nelx(), "x", _sv_nelx(), ".msh")
 
 function user_inputs()
+    for v in SV_DSGS_ENV_REMOVED
+        haskey(ENV, v) && error(" problems/MHD/smoothVortex: ", v, " is no longer read; set the DynSGS settings in user_inputs.jl.")
+    end
     inputs = Dict(
         :ode_solver           => _sv_solver(),
         :Δt                   => _sv_dt(),
         :tinit                => 0.0,
         :tend                 => _sv_tend(),
         :diagnostics_at_times => (0.0, _sv_tend()),
+        # Mass and energy, the discrete totals Σ_K Σ_ij ω_iω_j J q of ρ and ρE,
+        # at every step, as for the rotor; tools/plot_conservation.py draws
+        # |Q(t) − Q(0)|/|Q(0)|. One file per run, named as its error record
+        # (user_plot.jl, _sv_tag), since the runs of a sweep share the output
+        # directory: conservation_nop<N>_nelx<M>_<tag>.dat.
+        :conservation_every   => 1,
+        :conservation_slots   => [1, 4],
+        :conservation_file    => inp -> string("conservation_nop", _sv_nop(), "_nelx", _sv_nelx(),
+                                               "_", _sv_tag(inp), ".dat"),
         :restart_time         => 0.0,
         :lrestart             => false,
         :lsource              => true,   # GLM ψ-damping source (Dedner mixed cleaning)
@@ -159,16 +152,26 @@ function user_inputs()
         :lvisc            => (_sv_visc() != "none"),
         :μ                => [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
         :visc_model       => DSGS_MHD(),
-        :dsgs_sensor      => _sv_sensor(),
-        :dsgs_rel         => _sv_rel(),
-        :dsgs_CR          => _sv_cr(),
-        :dsgs_Cmax        => _sv_cmax(),
-        :dsgs_Cmin        => _sv_cmin(),   # no background floor: it would be an
+        # "residual": each element's own strong residual against the BDF
+        # history (an inter-element mismatch reaches the sensor; the assembled
+        # rate of the former "legacy" sensor cancels it).
+        :dsgs_sensor      => "residual",
+        :dsgs_rel         => 1.0,   # floor = the variable's own physical scale (1e-3: the pre-Sep-2026 rule)
+        :dsgs_C1          => 1.0,
+        :dsgs_Cmax        => 0.5,
+        :dsgs_Cmin        => 0.0,          # no background floor: it would be an
                                            # order-independent O(h) error on a
                                            # smooth solution (see the README)
         :dsgs_gamma       => 5.0/3.0,
         :dsgs_Prt         => 1.0,
-        :dsgs_conserved   => true,
+        # PHYSICAL form, the one user_primitives.jl is written for (ρ, u, v,
+        # T = p/ρ, w, B, ψ): ν on ρ, ρ̄ν in the deviatoric stress, κ = ρ̄ν/Pr
+        # on ∇T (Dao & Nazarov 2022 §4.4, as in orszagTangBormanis2024), η = ν
+        # on B, and the τ·u and η B·∇B work terms in the energy. With
+        # :dsgs_conserved => true these primitives got one kinematic ν each
+        # (ν∇u, ν∇T, no stress, no work terms) — neither form.
+        :dsgs_conserved      => false,
+        :dsgs_nazarov_energy => true,
         # THE NORMALIZATION SCOPE CHANGES THE ANSWER, and by a lot. "rank"
         # normalizes each rank's residual by ITS OWN subdomain's spread, so ν
         # — and therefore the solution — depends on how the domain was cut.
@@ -178,22 +181,27 @@ function user_inputs()
         # no mesh refinement can go below. "domain" costs two small Allreduces
         # per RHS call (a few doubles) and is what Dao & Nazarov's eq. 4.8
         # means by the norm over Ω.
-        :dsgs_norms       => _sv_norms(),
-        # Compute the coefficient once per step instead of once per stage:
-        # JEXPRESSO_SV_FREEZE=1 (see :dsgs_freeze_stage in mod_inputs.jl).
-        # It is what keeps the residual, and with it nu, from stalling at
-        # O(dt) and capping a high-order accuracy test at second order.
-        :dsgs_freeze_stage => _sv_freeze(),
-        # Smoothness cutoff on the normalized residual (JEXPRESSO_SV_CUTOFF,
-        # :dsgs_cutoff in mod_inputs.jl): nu is zero where the sensor is only
-        # reading the element-local jump of a dt-proportional grid-scale
-        # residue, which is the floor that caps this very study's order.
-        :dsgs_cutoff       => _sv_cutoff(),
-        # Steps the coefficient is held at zero at the start of a run
-        # (JEXPRESSO_SV_HOLD, :dsgs_hold_steps). 2 is the minimum the BDF2
-        # history needs and the long-standing behaviour; more is the probe of
-        # whether the smooth-flow excess is a STARTUP dose.
-        :dsgs_hold_steps   => _sv_hold(),
+        :dsgs_norms       => "domain",
+        # The coefficient once per step instead of once per stage: it is what
+        # keeps the residual, and with it nu, from stalling at O(dt) and
+        # capping a high-order accuracy test.
+        :dsgs_freeze_stage => true,
+        # Smoothness cutoff on the normalized residual (SGS.jl, _dsgs_cut): ν
+        # takes max(0, ratio − cutoff). With the coefficient frozen per step the
+        # sensor still reads the BDF2 truncation error of a moving smooth
+        # solution, (Δt²/3)∂ₜ³q, which alone gives ν ∝ Δ²Δt² ∝ h⁴ and caps the
+        # measured order near 4 from N = 5 on (setup_notes/dsgsCutoff.pdf). A
+        # shock's ratio is O(10²), so 1e-3 removes the floor and leaves a shock
+        # as it was. Records: "dsgs" at 1e-3, "dsgs_nocut" at 0, "dsgs_cut"
+        # otherwise (user_plot.jl, SV_DSGS_CUTOFF: keep that equal to this).
+        :dsgs_cutoff       => 1.0e-3,
+        # Steps the coefficient is held at zero at the start of a run. 2 is the
+        # minimum the BDF2 history needs; more probes whether the smooth-flow
+        # excess is a STARTUP dose (records "dsgs_hold").
+        :dsgs_hold_steps   => 2,
+        # Order k of the residual sensor's backward difference: with BDF-k the
+        # floor above is −Δtᵏ/(k+1)·∂ₜᵏ⁺¹q (records "_bdf<k>" for k ≠ 2).
+        :dsgs_bdf_order    => 2,
         :lrichardson      => false,
         :energy_equation  => "energy",
         :lkep              => false,

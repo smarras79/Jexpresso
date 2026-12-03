@@ -242,6 +242,12 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if(!haskey(inputs, :lxy_partition))
         inputs[:lxy_partition] = true
     end
+    #   :lxy_partition_balanced  with :lxy_partition => true: the nx × ny bins hold equal NUMBERS
+    #                      of cells (x-rank columns, y-rank blocks within each) instead of equal
+    #                      extents, so a graded mesh is balanced to within one cell, with the same
+    #                      rank-0 read and local meshes without ghost cells (mesh.jl,
+    #                      _compute_xy_partition). Off unless the deck sets it (not defaulted here:
+    #                      the key is part of the mesh-cache fingerprint).
 
     if(!haskey(inputs, :ifirst_wall_node_index))
          inputs[:ifirst_wall_node_index] = 2 #default is the first LGL point above the surface node along the vertical direction of the surface element
@@ -651,6 +657,23 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
         inputs[:ndiagnostics_outputs] = 0
     end
     inputs[:lstep_heartbeat] = get(inputs, :lstep_heartbeat, false) == true   # per-step progress line
+    # Discrete totals of the :conservation_slots every :conservation_every steps (0: off) to
+    # <output_dir>/<:conservation_file>; plot with tools/plot_conservation.py. The file name is a
+    # String, or a Function of the completed inputs that returns one, evaluated when the file is
+    # opened: one name per run for cases whose runs share an output directory (MHD/smoothVortex,
+    # MHD/alfvenWaveBabbarRanocha2026).
+    inputs[:conservation_every] = Int(get(inputs, :conservation_every, 0))
+    inputs[:conservation_slots] = Int.(collect(get(inputs, :conservation_slots, [1])))
+    inputs[:conservation_file]  = get(inputs, :conservation_file, "conservation.dat")
+    # problems/MHD/blastBalsaraSpicer1999: ambient |B| along x (Heaviside-Lorentz); ambient β = 0.2/B0².
+    # 100/√(4π) is Balsara & Spicer's B = 100 (β = 2.51e-4). Change only this for a β sweep.
+    inputs[:blast_B0] = Float64(get(inputs, :blast_B0, 100.0/sqrt(4.0*π)))
+    # problems/MHD/shockCloudDaiWoodward1998 (and shockCloudMach15DaiWoodward1998): which test ("letters",
+    # Fig. 20, or "cloud", Fig. 23), the initial shock position, and the width over which the shock and the
+    # cloud edges are spread (0: DW's sharp data).
+    inputs[:sc_problem] = String(get(inputs, :sc_problem, "letters"))
+    inputs[:sc_shock_x] = Float64(get(inputs, :sc_shock_x, 0.2))
+    inputs[:sc_smooth]  = Float64(get(inputs, :sc_smooth, 0.0))
     if(!haskey(inputs, :Δt))
         inputs[:Δt] = 0.1  #Initial time is 0.0 by default
     end
@@ -878,6 +901,17 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     end
     if !haskey(inputs, :swe_limiter_diagnostic_interval)
         inputs[:swe_limiter_diagnostic_interval] = 1
+    end
+    # :lpositivity method: "repair" (node floors inside rhs!) or "conservative" (element limiter
+    # run as the RK stage limiter, src/kernel/positivity/positivity_driver.jl).
+    if(!haskey(inputs, :positivity_method))
+        inputs[:positivity_method] = "repair"
+    end
+    inputs[:positivity_method] = lowercase(string(inputs[:positivity_method]))
+    inputs[:positivity_method] in ("repair", "conservative") ||
+        error(" # ERROR mod_inputs.jl: :positivity_method must be \"repair\" or \"conservative\"")
+    if inputs[:lpositivity] == true && inputs[:positivity_method] == "conservative"
+        inputs[:ode_solver] = positivity_conservative_alg(inputs[:ode_solver])
     end
     if(!haskey(inputs, :output_dir))
         inputs[:output_dir] = "none"
@@ -1144,7 +1178,7 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     #
     # Marras-Nazarov DynSGS (visc_model = DSGS_MHD()) parameters, named as
     # in Dao & Nazarov (2022):
-    #   :dsgs_CR    C_R,   coefficient of the residual viscosity C_R·Δ²·‖R‖/‖q−⟨q⟩‖
+    #   :dsgs_C1    C_1,   coefficient of the residual viscosity C_1·Δ²·‖R‖/‖q−⟨q⟩‖
     #               (their eq. 4.10, typical range [0.1, 1], paper 1)
     #   :dsgs_Cmax  C_max, coefficient of the first-order viscosity C_max·Δ·(|v|+c_f)
     #               (their §4.2, typical range [0.15, 0.5], paper 0.5)
@@ -1153,13 +1187,14 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     #               deliberately NOT PhysConst.γ, which is air's 1.4)
     #   :dsgs_Prt   turbulent Prandtl number for the energy slot
     #
-    for (old, new) in ((:dsgs_C1, :dsgs_CR), (:dsgs_C2, :dsgs_Cmax), (:dsgs_C0, :dsgs_Cmin))
+    for (old, new) in ((:dsgs_CR, :dsgs_C1), (:dsgs_C2, :dsgs_Cmax), (:dsgs_C0, :dsgs_Cmin))
         if haskey(inputs, old)
-            error(" user_inputs.jl: $(old) has been renamed $(new) (Dao & Nazarov's C_R, C_max; C_min is the background floor).")
+            error(" user_inputs.jl: $(old) has been renamed $(new) (C_1, the residual coefficient of the DynSGS-MHD paper, eq. 14, " *
+                  "Dao & Nazarov's C_R; C_max, theirs; C_min, the background floor).")
         end
     end
-    if(!haskey(inputs, :dsgs_CR))
-        inputs[:dsgs_CR] = 1.0
+    if(!haskey(inputs, :dsgs_C1))
+        inputs[:dsgs_C1] = 1.0
     end
     if(!haskey(inputs, :dsgs_Cmax))
         inputs[:dsgs_Cmax] = 0.5
@@ -1245,6 +1280,97 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if(!haskey(inputs, :dsgs_local_rel))
         inputs[:dsgs_local_rel] = 1.0
     end
+    #   :dsgs_fast_floors  DSGS_MHD (1D, 2D, 3D): the floors ρc, ρc², √ρ c of the normalization (domain and
+    #                      element) use the fast-speed bound √((γp + |B|²)/ρ) in place of the sound
+    #                      speed c; for low-β plasma, where c ≪ c_f
+    if(!haskey(inputs, :dsgs_fast_floors))
+        inputs[:dsgs_fast_floors] = false
+    end
+    #   :dsgs_thermal_residual  DSGS_MHD 2D, 3D: add the residual of ρe = E − ½|m|²/ρ − ½|B|² − ½ψ² (chain rule on the
+    #                      conserved residuals) over max(its element spread, local_rel·γp̄), per element for any :dsgs_norms
+    if(!haskey(inputs, :dsgs_thermal_residual))
+        inputs[:dsgs_thermal_residual] = false
+    end
+    #   DSGS_MHD in 3D (compute_dsgs_viscosity!(::DSGS_MHD, ::NSD_3D)): element form and conserved
+    #                      form only (:dsgs_conserved => true), domain or element norms.
+    #   :mhd_dissipation   optional function (x, y, z) -> (ν, η) in 3D, (x, y) -> (ν, η) in 2D (y the
+    #                      vertical coordinate of the 2D cases): explicit kinematic viscosity and
+    #                      magnetic diffusivity of a visco-resistive MHD case (physics, not
+    #                      stabilization), added per element (at its centroid) to the DynSGS coefficient
+    #                      of the momentum and B slots (problems/MHD/fluxEmergenceLeake2014, -2022,
+    #                      -2022_2D, -2010). Element form only (not :ldsgs_nodal); in 2D with :dsgs_conserved
+    #                      the kinematic ν is added as is, otherwise as the dynamic ρ̄ν. Unset: none.
+    #   :mhd_anomalous_eta optional (η₀, j_crit), DSGS_MHD 2D: current-dependent diffusivity
+    #                      η₀ max(0, |∇×B|/j_crit − 1) per element (largest nodal |j|), added to the B
+    #                      slots on top of :mhd_dissipation (problems/MHD/fluxEmergenceLeake2010).
+    #                      Element form only. Unset: none.
+    #   :dsgs_curl_resistivity  DSGS_MHD 2D, element form: diffuse the in-plane field with the curl form
+    #                      ∂ₜB = −∇ₕ×(η j_z ẑ) (strong form, nodal η j_z summed over the ranks) instead of
+    #                      the component Laplacian, so that the DynSGS (and :mhd_dissipation) resistivity
+    #                      keeps the discrete divergence of B (SGS.jl, _dsgs_curl_resistive_2d!).
+    #                      Default false.
+    #   :dsgs_induction_sensor  DSGS_MHD 2D and 3D, element form: the coefficient of the B slots (the DynSGS
+    #                      resistivity) from the residuals of the induction equation alone; the other
+    #                      slots keep the max over all equations. For low-β plasmas, where one
+    #                      coefficient makes the field as resistive as an acoustic front makes the gas
+    #                      viscous (SGS.jl, linduction; problems/MHD/fluxEmergenceLeake2010). Default false.
+    #   :dsgs_stages       DSGS_MHD 2D: the Runge-Kutta stages at which the DynSGS block is evaluated,
+    #                      a list of stage numbers that starts with 1, e.g. (1, 5) (rhs.jl, _visc_lag).
+    #                      The sensor and the coefficient are computed at the first stage of the step
+    #                      only; the operators are applied at the listed stages with that coefficient;
+    #                      at the other stages the right-hand side of the last listed stage is held
+    #                      (the work term of the :dsgs_thermal_energy slot is still taken at each). The
+    #                      block is two thirds of a DynSGS-MHD stage. The deck must then halve :dsgs_C1
+    #                      with the "legacy" sensor (it reads twice its stage mean at the first stage)
+    #                      and keep :dsgs_stab_cap below the stable viscous number of the list, with
+    #                      CarpenterKennedy2N54 on degree-4 elements: 0.6 for (1, 5), 0.18 for (1,)
+    #                      (0.42 with every stage). CPU, time loop without AMR. Default: every stage.
+    #   :dsgs_velocity_viscosity  DSGS_MHD 2D, with :dsgs_conserved, :dsgs_ref_weight and
+    #                      :dsgs_thermal_energy: the momentum slots get a viscous stress on the VELOCITY
+    #                      gradient, ∇·(ρ_e s_min μ ∇v), plus the momentum of the mass the DynSGS diffuses,
+    #                      ∇·(v F_ρ), instead of the diffusion of ρv/ρ_e (SGS.jl,
+    #                      _dsgs_velocity_viscosity_2d!; Guermond & Popov 2014). The two are the same only
+    #                      where mass and momentum diffuse with one coefficient; with :μ[1] < 1, or an
+    #                      explicit ν, the diffusion of ρv/ρ_e takes momentum out of dense plasma moving
+    #                      through thin plasma (problems/MHD/fluxEmergenceLeake2010). Default false.
+    #   :dsgs_velocity_weight  with :dsgs_velocity_viscosity: the density the stress weighs a node with.
+    #                      "smin" (default): ρ_e s_min, the smallest ρ/ρ_e of the element for all its nodes.
+    #                      "node": ρ_e min(s, h s_min), each node's own density up to
+    #                      h = (μ_stab − μ_ρ)/(μ − μ_ρ) times the lightest, μ_stab the stability limit of
+    #                      :dsgs_stab_cap (which it needs): one drained node no longer takes the stress
+    #                      of its elements down with it (SGS.jl, _dsgs_scap).
+    #   :dsgs_stab_cap     DSGS_MHD 2D and 3D, element form: the coefficient never above stab·Δx²/Δt, Δx the
+    #                      smallest LGL gap of the element (0, the default: no cap). The first-order
+    #                      cap C_max Δ (|v| + c_f) follows the fast speed, and an explicit step
+    #                      integrates a diffusivity only up to a viscous number μ Δt/Δx² of ~0.4
+    #                      (CarpenterKennedy2N54, degree 4, 2D): where the fast speed has more than
+    #                      doubled since Δt was chosen the capped coefficient alone makes the run
+    #                      unstable, from a fast CFL number of ~0.6. 0.2 keeps it stable to ~1.4
+    #                      (SGS.jl; problems/MHD/fluxEmergenceLeake2010). With :dsgs_conserved the cap
+    #                      also holds after the :μ multipliers, so that one above 1 cannot pass it (in 3D,
+    #                      where only the conserved form exists, always; the explicit ν, η of
+    #                      :mhd_dissipation are added after it in both).
+    #   :dsgs_eta_flow_cap  DSGS_MHD 2D, element form: the coefficient of the B slots capped at
+    #                      C_max Δ ‖v‖∞,e (the flow speed: the first-order diffusivity of a field carried
+    #                      by v) instead of C_max Δ (‖v‖ + c_f)∞,e, which at a coronal current sheet is a
+    #                      Lundquist number of a few hundred (SGS.jl, lflowcap). Default false.
+    #   :dsgs_thermal_energy  DSGS_MHD 2D and 3D, conserved element form, no split energy flux (in 3D
+    #                      also :dsgs_ref_weight, which the heat it adds assumes): the E slot
+    #                      diffuses the thermal energy departure (the case's user_primitives! puts
+    #                      δ(p/(γ−1)) in slot 4 when SGS.jl's dsgs_thermal_energy[] is set) and gets the
+    #                      work of the other slots' DynSGS terms and the heat they dissipate, so that the
+    #                      DynSGS changes p only by diffusing the internal energy and by heating
+    #                      (SGS.jl, _dsgs_energy_consistent_2d!, _3d!; problems/MHD/fluxEmergenceLeake2010,
+    #                      fluxEmergenceLeake2022 with LK22_DSGS=lk10). Default false.
+    #   :dsgs_heating      with :dsgs_thermal_energy: what becomes of the heat the DynSGS dissipates
+    #                      (SGS.jl, dsgs_heat_factor, dsgs_heat_shock). A number: the fraction that goes
+    #                      into the internal energy (default 1, energy conserving; 0 loses it).
+    #                      "shock": the explicit ν, η (:mhd_dissipation, :mhd_anomalous_eta) heat in
+    #                      full, the DynSGS viscosity only where the flow is compressed, ρ μ (∇·v)₋²,
+    #                      and the DynSGS resistivity not at all (a scalar shock viscosity).
+    #                      "viscous": all the viscous dissipation (DynSGS and ν) and the explicit η
+    #                      heat, the DynSGS resistivity not at all: Lare's default tensor shock
+    #                      viscosity, which acts in every cell and heats in shear too.
     if(!haskey(inputs, :dsgs_nodal_rho))
         inputs[:dsgs_nodal_rho] = false
     end
@@ -1286,17 +1412,21 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     end
     #   :dsgs_freeze_stage  compute the coefficient ONCE PER TIME STEP, at the
     #                      stage that sits on tⁿ, and hold it for the rest of
-    #                      the step (default false: it is computed at every
-    #                      stage).
+    #                      the step instead of computing it at every stage.
+    #                      Default: true with the "residual" sensor for
+    #                      DSGS_MHD and for the CompEuler DSGS, false
+    #                      otherwise (ShallowWater DSGS, DSGS_SW); the
+    #                      "legacy" sensor ignores it (set below, after
+    #                      :dsgs_sensor).
     #
-    #                      ν = C_R h² R̃, and R̃ is a three-point time
+    #                      ν = C_1 h² R̃, and R̃ is a three-point time
     #                      difference across the stages. At an intermediate
     #                      stage one of those three values is an RK internal
     #                      stage, whose own error is O(Δt) — explicit RK
     #                      schemes have low stage order — so R̃ never falls
     #                      below O(Δt) however smooth and however well
     #                      resolved the solution is. ν then stalls at
-    #                      C_R h²·O(Δt), the RV solution departs from the
+    #                      C_1 h²·O(Δt), the RV solution departs from the
     #                      Galerkin one by O(h²), and the measured order of a
     #                      smooth accuracy test is capped at 2 as soon as the
     #                      spatial error drops under it — measured on the
@@ -1307,10 +1437,15 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     #                      At tⁿ the three values are step-level states, R̃ is
     #                      the BDF2 truncation error O(Δt²), and the floor
     #                      drops by a factor Δt. It also removes the stage
-    #                      cost of the sensor.
-    if(!haskey(inputs, :dsgs_freeze_stage))
-        inputs[:dsgs_freeze_stage] = false
-    end
+    #                      cost of the sensor. Measured on the MHD Alfvén
+    #                      wave (problems/MHD/alfvenWaveBabbarRanocha2026),
+    #                      N = 4, 16² -> 32²: order 3.2 per stage, 4.8 frozen,
+    #                      the same as Vern9 per stage.
+    #
+    #                      The "legacy" sensor must not be frozen: its BDF2 on
+    #                      (q_stage, qⁿ, qⁿ⁻¹) reads -½∂ₜq at τ = 0, which is
+    #                      the very stage the freeze keeps (the Alfvén wave,
+    #                      N = 4 on 16²: error 3.5e-3 per stage, 6.7e-3 frozen).
     #   :dsgs_cutoff       smoothness cutoff on the NORMALIZED residual:
     #                      ratio -> max(0, ratio - cutoff), so nu is exactly
     #                      zero below it, continuous across it, and unchanged
@@ -1371,6 +1506,50 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if(!haskey(inputs, :dsgs_hold_steps))
         inputs[:dsgs_hold_steps] = 2
     end
+    #   :dsgs_bdf_order    order k of the backward difference the "residual"
+    #                      sensor takes ∂ₜq with (default 2, BDF2: the sensor
+    #                      as it has always been, bit for bit). 1 to 6.
+    #
+    #                      At the stage that sits on tⁿ the residual is
+    #                      BDF-k(qⁿ, …, qⁿ⁻ᵏ) − M_e⁻¹R_e(qⁿ), and on a smooth,
+    #                      resolved solution what is left of it is the
+    #                      truncation error of that difference,
+    #                      −Δtᵏ/(k+1)·∂ₜᵏ⁺¹q, which no mesh refinement removes:
+    #                      ν ∝ Δ²Δtᵏ, i.e. ∝ h^(k+2) at a fixed Courant
+    #                      number. With BDF2 that is the h⁴ floor that caps
+    #                      DynSGS near order 4 from N = 5 on
+    #                      (problems/MHD/setup_notes/dsgsCutoff.pdf, §3);
+    #                      k = 4 or 5 moves it to h⁶ or h⁷ (with an explicit
+    #                      integrator of order p the residual also carries the
+    #                      integrator's own defect, O(Δtᵖ): p = 4 for
+    #                      CarpenterKennedy2N54).
+    #
+    #                      The difference only estimates a derivative — the
+    #                      integrator is untouched — so the zero-stability
+    #                      limit of BDF as a time integrator (k ≤ 6) is not a
+    #                      constraint here; the cap at 6 only bounds the
+    #                      round-off its growing weights amplify. The history
+    #                      needs k steps, so the startup hold is at least k
+    #                      (:dsgs_hold_steps). The "legacy" sensor always takes
+    #                      its BDF2.
+    #
+    #                      Measured on both smooth vortices (their READMEs):
+    #                      the floor is not what makes DynSGS exceed Galerkin
+    #                      there (BDF4/5 change the error in its fifth digit
+    #                      from 16² on, and halving Δt moves the excess by
+    #                      under 6 %), and where the sensor is active a higher
+    #                      k costs accuracy: the residual reads back the
+    #                      viscous tendency of its own step-frozen coefficient,
+    #                      and BDF-k amplifies a step-to-step swing of it by
+    #                      Σⱼ 2^(j−1)/j (2 for BDF2, 5.3 for BDF4, 8.5 for
+    #                      BDF5) — up to 4× the error of BDF2 on 8²–16².
+    if(!haskey(inputs, :dsgs_bdf_order))
+        inputs[:dsgs_bdf_order] = 2
+    end
+    let k = inputs[:dsgs_bdf_order]
+        (k isa Integer && 1 <= k <= 6) ||
+            error(" user_inputs.jl: :dsgs_bdf_order must be an integer from 1 to 6 (got $(k)).")
+    end
     #   :dsgs_nazarov_energy  heat conduction of the energy slot is Dao &
     #                      Nazarov's κ = ρν/Pr (JSC 2022, §4.4) instead of
     #                      the Fourier-law c_p ρν/Pr: ρν/Pr_t on ∇T in the
@@ -1417,12 +1596,85 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if(!haskey(inputs, :dsgs_reference))
         inputs[:dsgs_reference] = false
     end
+    #   :lwell_balanced    TOTAL variables, CG: evaluate the inviscid element
+    #                      RHS of the reference state qe (fluxes and sources)
+    #                      once and subtract it at every stage, so that qe is an
+    #                      exact discrete steady state (rhs.jl,
+    #                      _well_balanced_reference!). For equilibria the
+    #                      discrete operator balances only to the interpolation
+    #                      error: a strongly stratified atmosphere, a low-β
+    #                      potential field (problems/MHD/fluxEmergenceLeake2014).
+    #                      Supersedes :dsgs_reference, which it implies.
+    if(!haskey(inputs, :lwell_balanced))
+        inputs[:lwell_balanced] = false
+    end
+    #   :mhd_internal_energy  "off" | "lowbeta" | "all". 2D MHD, CG, TOTAL variables, the
+    #                      nine slots (ρ, ρu, ρv, ρE, ρw, Bx, By, Bz, ψ): the inviscid
+    #                      energy slot as the chain rule of the other slots plus the
+    #                      internal energy's own equation, ∂ₜe + ∇·(e u) + p∇·u = S_e, so
+    #                      that the pressure no longer is the remainder of two large
+    #                      energies (rhs.jl, _mhd_internal_energy_2d!). "lowbeta" where
+    #                      the internal energy is a small share of the total
+    #                      (:mhd_internal_energy_fraction), "all" everywhere.
+    #   :mhd_internal_energy_fraction  (r_on, r_off): the form is on where e/E <= r_on
+    #                      and off where e/E >= r_off, log-linear in between [(1e-3, 1e-2)]
+    if(!haskey(inputs, :mhd_internal_energy))
+        inputs[:mhd_internal_energy] = "off"
+    end
+    inputs[:mhd_internal_energy] = lowercase(string(inputs[:mhd_internal_energy]))
+    if !(inputs[:mhd_internal_energy] in ("off", "lowbeta", "all"))
+        error(" user_inputs.jl: :mhd_internal_energy must be \"off\", \"lowbeta\" or \"all\" (got $(inputs[:mhd_internal_energy])).")
+    end
+    if(!haskey(inputs, :mhd_internal_energy_fraction))
+        inputs[:mhd_internal_energy_fraction] = (1.0e-3, 1.0e-2)
+    end
+    #   :dsgs_rho_sensor   DSGS_MHD 2D, element form: nothing (default), or (a₀, a₁, C). The mass slot of an
+    #                      element whose density has a node-to-node part — the highest Legendre mode of
+    #                      log₁₀(ρ/ρ_e) (log₁₀ ρ without :dsgs_ref_weight) along any of its lines, a [dex] —
+    #                      gets at least C Δ ‖(u, v)‖∞, the first-order diffusivity of a field carried by
+    #                      the flow, ramped from a = a₀ to a₁ and held to the limit of :dsgs_stab_cap: for
+    #                      the contacts that the residual sensor does not see and :μ[1] < 1 leaves
+    #                      under-damped (SGS.jl, _dsgs_logrho_mode; problems/MHD/fluxEmergenceLeake2010).
+    if haskey(inputs, :dsgs_rho_sensor) && inputs[:dsgs_rho_sensor] !== nothing
+        r = inputs[:dsgs_rho_sensor]
+        (r isa Tuple && length(r) == 3 && all(x -> x isa Real, r) && 0 <= r[1] < r[2] && r[3] >= 0) ||
+            error(" user_inputs.jl: :dsgs_rho_sensor must be nothing or (a0, a1, C) with 0 <= a0 < a1 and C >= 0 (got $(r)).")
+        inputs[:dsgs_rho_sensor] = (Float64(r[1]), Float64(r[2]), Float64(r[3]))
+    else
+        inputs[:dsgs_rho_sensor] = nothing
+    end
+    if(!haskey(inputs, :dsgs_velocity_weight))
+        inputs[:dsgs_velocity_weight] = "smin"
+    end
+    inputs[:dsgs_velocity_weight] = lowercase(string(inputs[:dsgs_velocity_weight]))
+    if !(inputs[:dsgs_velocity_weight] in ("smin", "node"))
+        error(" user_inputs.jl: :dsgs_velocity_weight must be \"smin\" or \"node\" (got $(inputs[:dsgs_velocity_weight])).")
+    end
     if haskey(inputs, :dsgs_legacy_stencil)
         error(" user_inputs.jl: :dsgs_legacy_stencil has been replaced by :dsgs_sensor => \"legacy\" | \"residual\".")
     end
     inputs[:dsgs_sensor] = lowercase(string(inputs[:dsgs_sensor]))
     if !(inputs[:dsgs_sensor] in ("residual", "legacy"))
         error(" user_inputs.jl: :dsgs_sensor must be \"residual\" or \"legacy\" (got $(inputs[:dsgs_sensor])).")
+    end
+    # :dsgs_freeze_stage (documented above): on by default with the residual
+    # sensor for the MHD model and the CompEuler DSGS (the equation set
+    # tells the CompEuler DSGS() from the ShallowWater one); never with the
+    # legacy sensor.
+    if !haskey(inputs, :dsgs_freeze_stage)
+        vm = get(inputs, :visc_model, nothing)
+        inputs[:dsgs_freeze_stage] = inputs[:dsgs_sensor] == "residual" &&
+            (vm isa DSGS_MHD ||
+             (vm isa DSGS && string(get(inputs, :_parsed_equations, "")) == "CompEuler"))
+    elseif inputs[:dsgs_freeze_stage] == true && inputs[:dsgs_sensor] == "legacy"
+        rank == 0 && @warn " user_inputs.jl: :dsgs_freeze_stage is ignored with :dsgs_sensor => \"legacy\" (its stencil reads -∂ₜq/2 at the stage the freeze keeps); computing the coefficient at every stage."
+        inputs[:dsgs_freeze_stage] = false
+    end
+    # :dsgs_bdf_order (documented above) is the residual sensor's: the legacy
+    # one always takes its BDF2 of the stage state.
+    if inputs[:dsgs_sensor] == "legacy" && inputs[:dsgs_bdf_order] != 2
+        rank == 0 && @warn " user_inputs.jl: :dsgs_bdf_order is ignored with :dsgs_sensor => \"legacy\" (it always takes its BDF2 of the stage state); using 2."
+        inputs[:dsgs_bdf_order] = 2
     end
 
     #

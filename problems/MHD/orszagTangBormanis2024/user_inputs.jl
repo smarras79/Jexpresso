@@ -1,16 +1,15 @@
-_ot_tend() = something(tryparse(Float64, get(ENV, "JEXPRESSO_OT_TEND", "")), 1.0)
-_ot_dt()   = something(tryparse(Float64, get(ENV, "JEXPRESSO_OT_DT",   "")), 0.7e-5)
-# :dsgs_rel — how far below its own physical scale a variable's spread may
-# fall before that scale, and not the spread, normalizes its residual.
-# 1 is the current rule; 1e-3 is what the kernels used before September 2026,
-# which for this problem amplified the continuity-equation residual by up to
-# 1000 (ρ is uniform at t = 0, so the floor WAS its normalization).
-_ot_hold() = something(tryparse(Int, get(ENV, "JEXPRESSO_OT_HOLD", "")), 2)
-_ot_rel()  = something(tryparse(Float64, get(ENV, "JEXPRESSO_OT_REL",  "")), 1.0)
-_ot_norms() = lowercase(strip(get(ENV, "JEXPRESSO_OT_NORMS", "domain")))
+# Every setting is a literal entry of the Dict below. These environment
+# variables used to override some of them and are no longer read: a run that
+# still sets one stops, instead of silently running the deck's value.
+const OT_ENV_REMOVED = ("JEXPRESSO_OT_TEND", "JEXPRESSO_OT_DT", "JEXPRESSO_OT_HOLD",
+                        "JEXPRESSO_OT_REL", "JEXPRESSO_OT_NORMS")
 
 function user_inputs()
+    for v in OT_ENV_REMOVED
+        haskey(ENV, v) && error(" problems/MHD/orszagTangBormanis2024: ", v, " is no longer read; set it in user_inputs.jl.")
+    end
 
+    lvl = 0
     inputs = Dict(
         #---------------------------------------------------------------------------
         # 2D Orszag-Tang vortex, ideal GLM-MHD.
@@ -30,18 +29,16 @@ function user_inputs()
         # is deliberate — the vortex steepens into shocks by t ≈ 0.5 and the
         # local wave speeds grow. The reference simulation of the paper used
         # Δt = 8e-4 on its 128² finite-volume grid
-        :Δt                   =>  2.5e-5,  #256 nop4
+        #:Δt                   =>  2.5e-5,  #512 nop4
         #:Δt                   =>  5.0e-5,  #256 nop4
-        #:Δt                   => 0.16254-4,  #256 nop4
-        #:Δt                   => 0.3250e-4,  #128 nop4
-        #:Δt                   => 0.75e-4, # 64 nop4
-        #:Δt                   => 1.5e-4,  # 32 nop4
+        #:Δt                   => 1.0e-4,  #128 nop4
+        #:Δt                   => 2.0e-4,  #64 nop4
+        :Δt                   => 4.0e-4/2^lvl,  #32 nop4
         :tinit                => 0.0,
-        # JEXPRESSO_OT_TEND shortens the run without editing the deck — a
-        # smoke test of a change to the model is one short run, not 143 000
-        # steps.
         :tend                 => 1.0,   # the paper's t ∈ [0, 1] interval
         :diagnostics_at_times => (0.0:0.25:1.0),
+        :conservation_every   => 1,        # mass and energy totals every step: conservation.dat
+        :conservation_slots   => [1, 4],
         :restart_time         => 0.0,
         :lrestart             => false,
         :lsource              => true,   # GLM ψ-damping source (Dedner mixed cleaning; see user_source.jl)
@@ -77,7 +74,7 @@ function user_inputs()
         # coefficients by equation are those of Dao & Nazarov (2022, JSC
         # 92:77, §4.4), who apply the residual viscosity to these same
         # equations with continuous elements: one kinematic ν from the max
-        # of the normalized residuals (their eq. 4.8; :dsgs_CR and :dsgs_Cmax
+        # of the normalized residuals (their eq. 4.8; :dsgs_C1 and :dsgs_Cmax
         # are their C_R and C_max),
         # then ν on ∇ρ (:μ[1] = 1, their eq. 4.4, the term that keeps ρ
         # positive), the dynamic ρν in the momentum stress, κ = ρν/Pr on
@@ -91,28 +88,31 @@ function user_inputs()
         #---------------------------------------------------------------------------
         :lvisc            => true,
         :μ                => [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-        # DynSGS sensor: "legacy" = the sensor this case was validated with
-        # (the assembled RHS against a fixed BDF2 of the stage state, in
-        # effect a |∂ₜq| sensor); "residual" (the default) = the element-wise
-        # strong residual with the stage-consistent stencil, DSGS.md §1.2.
+        # DynSGS sensor "residual": each element's own strong residual,
+        # BDF2(qⁿ, qⁿ⁻¹, qⁿ⁻²) − RHS_e/M_e, with the coefficient computed once
+        # per step at tⁿ (:dsgs_freeze_stage, on by default with this sensor).
+        # Until Nov 2026 this deck ran "legacy" (the assembled RHS against a
+        # BDF2 of the stage state, in effect a |∂ₜq| sensor).
         :visc_model       => DSGS_MHD(),
-        :dsgs_sensor      => "legacy",
-        :dsgs_rel         => _ot_rel(),
-        # Steps the coefficient is held at zero at the start (JEXPRESSO_OT_HOLD,
-        # :dsgs_hold_steps): what a longer hold costs on a case whose shocks
+        :dsgs_sensor      => "residual",
+        # :dsgs_rel — how far below its own physical scale a variable's spread
+        # may fall before that scale normalizes its residual. 1 is the current
+        # rule; 1e-3 (before September 2026) amplified the continuity residual
+        # here by up to 1000 (ρ is uniform at t = 0, so the floor WAS its scale).
+        :dsgs_rel         => 1.0,
+        # Steps the coefficient is held at zero at the start (:dsgs_hold_steps): what a longer hold costs on a case whose shocks
         # form OUT of smooth data, as opposed to Brio-Wu's discontinuous start.
-        :dsgs_hold_steps  => _ot_hold(),
-        # NORMALIZATION SCOPE. The code-wide default is "rank": every rank
-        # normalizes the residual by ITS OWN subdomain's spread, so ν — and
-        # with it the solution — depends on how the domain was cut. On this
-        # case at 120² elements over 128 ranks that draws the partition into
+        :dsgs_hold_steps  => 2,
+        # NORMALIZATION SCOPE: the whole domain Ω, what the method means by the
+        # norm over Ω (two small Allreduces per evaluation of the coefficient).
+        # "rank" would normalize each rank by ITS OWN subdomain's spread, so ν —
+        # and with it the solution — would depend on how the domain was cut: on
+        # this case at 120² elements over 128 ranks that drew the partition into
         # the coefficient as vertical banding; measured on the smooth vortex
         # (nop 6, 32² elements): the error is 3.935e-7 on 2 ranks and 7.155e-6
-        # on 4, from nothing but the number of ranks. "domain" is two small
-        # Allreduces per RHS call and is what the method means by the norm
-        # over Ω. JEXPRESSO_OT_NORMS=rank restores the cheaper scope.
-        :dsgs_norms       => _ot_norms(),
-        :dsgs_CR          => 1.0,
+        # on 4, from nothing but the number of ranks.
+        :dsgs_norms       => "domain",
+        :dsgs_C1          => 1.0,
         :dsgs_Cmax        => 0.5,
         :dsgs_gamma       => 5.0/3.0,
         :dsgs_Prt         => 1.0,
@@ -166,8 +166,8 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # AMR (off)
         #---------------------------------------------------------------------------
-        :linitial_refine     => true,
-        :init_refine_lvl     => 4,
+        :linitial_refine     => lvl>0,
+        :init_refine_lvl     => lvl,
         :ladapt              => false,
         #---------------------------------------------------------------------------
     ) #Dict
