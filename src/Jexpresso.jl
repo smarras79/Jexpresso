@@ -246,6 +246,11 @@ include(joinpath( "kernel", "operators", "rhs.jl"))
 # SEM right-hand side on the spherical shell (+ the modal filter).
 include(joinpath( "kernel", "operators", "sphere_rhs.jl"))
 
+# The DynSGS coefficient on the shell (:visc_model => DSGS_SW()): uses the
+# DynSGS helpers of SGS.jl; called from the kernel of sphere_rhs.jl and from
+# the shell time loop.
+include(joinpath( "kernel", "operators", "sphere_dsgs.jl"))
+
 # Gridded monthly wind-stress climatologies.  The reader/interpolator is mesh
 # independent; the spherical builder samples the data once at SEM nodes.
 include(joinpath( "kernel", "operators", "seasonal_wind_stress.jl"))
