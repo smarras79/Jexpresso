@@ -54,9 +54,12 @@ function user_inputs()
         # No velocity cap (:swe_umax unset, i.e. off): the dissipation where
         # the flow is under-resolved, thin layers included, is the DynSGS below.
         #-----------------------------------------------------------------------
-        :swe_limiter          => "clip",
+        :swe_limiter          => "conservative",  # element limiter; the clip floor is its fallback
         :swe_hmin             => 1.0e-3,
         :swe_conserve_volume  => true,
+        # Below 0.1 m the flux advects with the desingularized velocity
+        # (user_flux.jl, ATLANTIC_HWET): the diagnostics report that one.
+        :swe_velocity_wet_depth => 0.1,
         :sphere_gravity       => 0.015,
 
         #-----------------------------------------------------------------------
@@ -105,7 +108,7 @@ function user_inputs()
         :ivisc_equations      => [1, 2, 3, 4],
         :dsgs_C1              => 1.0,
         :dsgs_Cmax            => 0.5,
-        :dsgs_swe_hmin        => 1.0e-3,  # = :swe_hmin
+        :dsgs_swe_hmin        => 0.1,     # = ATLANTIC_HWET of user_flux.jl
         # ν_e Δt/Δx_e² ≤ 0.15, Δx_e the element's viscous length: the most
         # sheared elements of this mesh have Δx_e 3x below their node spacing
         :dsgs_stab_cap        => 0.15,

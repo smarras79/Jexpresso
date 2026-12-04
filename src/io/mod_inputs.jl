@@ -872,9 +872,18 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if !haskey(inputs, :swe_hmin)
         inputs[:swe_hmin] = 1.0e-3
     end
+    # Spherical shell only: :swe_limiter => "conservative" is the element
+    # limiter of sphere_time_loop.jl (the shell counterpart of
+    # :positivity_method => "conservative"): elements with a node below
+    # :swe_hmin, or faster than |u_e| + :swe_limiter_froude*sqrt(g h_e) (element
+    # means; default 2), are contracted towards their mean, conserving mass and
+    # momentum. The "clip" floor stays behind it as the fallback.
     # Velocity cap applied by the same limiter after the depth floor:
     # |(Hu, Hv)| <= swe_umax * H, momentum rescaled, H untouched. 0 = off.
     # Needs :swe_limiter => "clip" (it runs inside that limiter).
+    # :swe_velocity_wet_depth => h_wet (spherical shell, default 0): the
+    # diagnostics report the desingularized speed √2 φ|φu|/√(φ⁴ + max(φ, g h_wet)⁴)
+    # instead of |φu|/φ, for a case whose flux advects with it.
     if !haskey(inputs, :swe_umax)
         inputs[:swe_umax] = 0.0
     end
