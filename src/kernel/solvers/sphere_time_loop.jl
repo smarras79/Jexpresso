@@ -111,18 +111,31 @@ function sphere_cfl_dt(q::AbstractMatrix{TF}, mesh::St_mesh,
 end
 
 #
+# |u| of a node from φ and |φu|. With φwet = g h_wet > 0 (:swe_velocity_wet_depth
+# => h_wet, for a case whose flux advects with the desingularized velocity of
+# Kurganov & Petrova, e.g. NorthAtlanticReducedGravity/user_flux.jl) it is
+# √2 φ |φu|/√(φ⁴ + max(φ, φwet)⁴): |φu|/φ from φwet up, going to zero with φ
+# below it. With φwet = 0 it is |φu|/|φ|, as it always was.
+#
+@inline sphere_speed(φ::T, m::T, φwet::T) where {T} =
+    φwet > zero(T) ? sqrt(T(2))*abs(φ)*m/sqrt(φ^4 + max(φ, φwet)^4) : m/abs(φ)
+
+#
 # The advective Courant number Δt max(|u| + √φ)/Δmin of a state: what the step
 # is actually running at, by the definition sphere_cfl_dt chooses Δt with. For
 # the diagnostics, so unlike sphere_cfl_dt it never stops the run: a node with
-# φ ≤ 0 makes it Inf (and a non-finite state NaN). Collective.
+# φ ≤ 0 makes it Inf (and a non-finite state NaN). Collective. φwet > 0: the
+# speed is the desingularized one of sphere_speed.
 #
 function sphere_cfl_number(q::AbstractMatrix{TF}, mesh::St_mesh,
-                           metrics::St_sphere_metrics{TF}, Δt::Real) where {TF}
+                           metrics::St_sphere_metrics{TF}, Δt::Real;
+                           φwet::Real = 0.0) where {TF}
     npoin::Int = Int(mesh.npoin)
     cmax = zero(TF)
+    φw = TF(φwet)
     @inbounds for ip = 1:npoin
         φ = q[ip,1]
-        c = φ > 0 ? sqrt(q[ip,2]^2 + q[ip,3]^2 + q[ip,4]^2)/φ + sqrt(φ) :
+        c = φ > 0 ? sphere_speed(φ, sqrt(q[ip,2]^2 + q[ip,3]^2 + q[ip,4]^2), φw) + sqrt(φ) :
                     (isnan(φ) ? φ : TF(Inf))
         cmax = max(cmax, c)
     end
@@ -203,12 +216,23 @@ mutable struct St_sphere_wetdry{T}
     min_h_before::T
     volume_redistributed::T
     max_u_before::T
+    # :swe_limiter => "conservative" — the element limiter below.
+    conservative::Bool
+    froude::T
+    limited_elems::Int
+    failed_elems::Int
+    theta_h_min::T
+    theta_u_min::T
 end
 
 function build_sphere_wetdry(inputs, ::Type{T}; verbose::Bool=true) where {T}
     strategy = lowercase(string(get(inputs, :swe_limiter, "none")))
     strategy == "none" && return nothing
-    strategy == "clip" || error("Spherical shallow water supports :swe_limiter = \"none\" or \"clip\".")
+    strategy in ("clip", "conservative") ||
+        error("Spherical shallow water supports :swe_limiter = \"none\", \"clip\" or \"conservative\".")
+    lcons = strategy == "conservative"
+    froude = T(get(inputs, :swe_limiter_froude, 2.0))
+    froude > zero(T) || error(":swe_limiter_froude must be positive")
     g = T(get(inputs, :sphere_gravity, get(inputs, :seasonal_wind_gprime, 9.80616)))
     hmin = T(get(inputs, :swe_hmin, 0.0))
     umax = T(get(inputs, :swe_umax, 0.0))
@@ -219,11 +243,136 @@ function build_sphere_wetdry(inputs, ::Type{T}; verbose::Bool=true) where {T}
     verbose && @printf(" #   wet/dry limiter: h >= %g m, %s, volume conservation %s\n",
                        hmin, umax > zero(T) ? @sprintf("|u| <= %g m/s", umax) : "no velocity cap",
                        conserve ? "ON" : "OFF")
+    verbose && lcons &&
+        @printf(" #   conservative element limiter: h >= %g m and |u| <= |u_e| + %g sqrt(g h_e) in every element\n",
+                hmin, froude)
     return St_sphere_wetdry(T(g*hmin), g, umax, conserve, 0, 0,
-                            T(Inf), zero(T), zero(T))
+                            T(Inf), zero(T), zero(T),
+                            lcons, froude, 0, 0, one(T), one(T))
 end
 
-@inline sphere_wetdry_limit!(u, ::Nothing, mesh, metrics, t) = nothing
+@inline sphere_wetdry_limit!(u, ::Nothing, mesh, metrics, t, sp = nothing) = nothing
+
+
+#---------------------------------------------------------------------------------
+# THE CONSERVATIVE ELEMENT LIMITER (:swe_limiter => "conservative")
+#
+# The shell counterpart of the conservative CG positivity limiter of the GLM-MHD
+# solver (Positivity.cpos_element_pass!, :positivity_method => "conservative"),
+# with the water level in the place of the density and a velocity bound in the
+# place of the pressure. The admissible set of an element e is the convex cone
+#
+#   G_e = { (φ, m) :  φ ≥ φ_min ,  |m| ≤ U_e φ } ,   U_e = |m̄_e|/φ̄_e + Fr √φ̄_e ,
+#
+# with φ̄_e, m̄_e the lumped-mass means (weights w = ω_i ω_j J). U_e is the
+# speed of the element mean plus Fr gravity-wave speeds of its mean depth
+# (:swe_limiter_froude, default 2): a LOCAL bound with no absolute velocity in
+# it, and one the mean satisfies by construction. An element with a node
+# outside G_e is contracted towards its mean (Zhang & Shu),
+#
+#   φ ← φ̄ + θ_u θ_φ (φ − φ̄) ,   m ← m̄ + θ_u (m − m̄) ,
+#
+# θ_φ = (φ̄ − φ_min)/(φ̄ − min φ) and θ_u the largest θ ≤ 1 that keeps every
+# node inside the velocity cone (a quadratic per node). The contraction leaves
+# the element's ∫φ and ∫m untouched. On a continuous space a node belongs to
+# several elements, so what is accumulated is the INCREMENT w (θ−1)(q − q̄) of
+# each one, assembled like a right-hand side (DSS across ranks, then M⁻¹): the
+# node ends up at the w/M-weighted — convex — combination of what its elements
+# wanted, which is inside the cones, and Σ M q is unchanged. Mass and momentum
+# are therefore conserved exactly and locally, unlike the "clip" floor, which
+# zeroes the momentum of a dry node and takes the water it adds from the whole
+# basin.
+#
+# What it cannot repair is an element whose MEAN is below the floor. Those are
+# counted (`mean below floor` on the wet/dry line) and left to the clip floor
+# that follows, as the MHD limiter leaves its own to cpos_floor!.
+#---------------------------------------------------------------------------------
+function _sphere_cpos_elements!(A::AbstractMatrix{T}, u::AbstractMatrix{T},
+                                connijk, ω, Je, nelem::Int, ngl::Int,
+                                φmin::T, Fr::T) where {T}
+    s = T(64)
+    nlim = 0; nfail = 0; θφmin = one(T); θumin = one(T)
+    @inbounds for ie = 1:nelem
+        W = zero(T); Sφ = zero(T); S1 = zero(T); S2 = zero(T); S3 = zero(T)
+        φlo = T(Inf); R = zero(T)
+        for j = 1:ngl, i = 1:ngl
+            ip = Int(connijk[ie,i,j])
+            w  = ω[i]*ω[j]*Je[ie,i,j]
+            φ  = u[ip,1]
+            W += w; Sφ += w*φ; S1 += w*u[ip,2]; S2 += w*u[ip,3]; S3 += w*u[ip,4]
+            φlo = min(φlo, φ); R = max(R, abs(φ))
+        end
+        φ̄ = Sφ/W; m̄1 = S1/W; m̄2 = S2/W; m̄3 = S3/W
+        if !(isfinite(φ̄) && φ̄ > zero(T))
+            nfail += 1
+            continue
+        end
+        # the floor the element is contracted to, a roundoff above the one that
+        # triggers it, so the assembled node does not land a bit below φ_min
+        φfl = φmin + s*eps(max(R, φ̄))
+        θφ  = one(T)
+        if φlo < φmin
+            if !(φ̄ > φfl)
+                nfail += 1
+                continue
+            end
+            θφ = clamp((φ̄ - φfl)/(φ̄ - φlo), zero(T), one(T))
+        end
+        U  = sqrt(m̄1*m̄1 + m̄2*m̄2 + m̄3*m̄3)/φ̄ + Fr*sqrt(φ̄)
+        U2 = U*U
+        c  = U2*φ̄*φ̄ - (m̄1*m̄1 + m̄2*m̄2 + m̄3*m̄3)
+        θu = one(T)
+        for j = 1:ngl, i = 1:ngl
+            ip = Int(connijk[ie,i,j])
+            φt = φ̄ + θφ*(u[ip,1] - φ̄)
+            m1 = u[ip,2]; m2 = u[ip,3]; m3 = u[ip,4]
+            m1*m1 + m2*m2 + m3*m3 > U2*φt*φt || continue
+            dφ = φt - φ̄; d1 = m1 - m̄1; d2 = m2 - m̄2; d3 = m3 - m̄3
+            # g(θ) = U²(φ̄ + θ dφ)² − |m̄ + θ d|² = a θ² + b θ + c, g(0) = c > 0
+            # and g(1) < 0: the first root, in the form that does not cancel.
+            a = U2*dφ*dφ - (d1*d1 + d2*d2 + d3*d3)
+            b = 2*(U2*φ̄*dφ - (m̄1*d1 + m̄2*d2 + m̄3*d3))
+            D = sqrt(max(b*b - 4*a*c, zero(T)))
+            t = 2c/(D - b)
+            θu = min(θu, (isfinite(t) && t >= zero(T)) ? min(t, one(T)) : zero(T))
+        end
+        (θφ < one(T) || θu < one(T)) || continue
+        nlim += 1
+        θφmin = min(θφmin, θφ); θumin = min(θumin, θu)
+        fφ = θu*θφ - one(T); fm = θu - one(T)
+        for j = 1:ngl, i = 1:ngl
+            ip = Int(connijk[ie,i,j])
+            w  = ω[i]*ω[j]*Je[ie,i,j]
+            A[ip,1] += w*fφ*(u[ip,1] - φ̄)
+            A[ip,2] += w*fm*(u[ip,2] - m̄1)
+            A[ip,3] += w*fm*(u[ip,3] - m̄2)
+            A[ip,4] += w*fm*(u[ip,4] - m̄3)
+        end
+    end
+    return nlim, nfail, θφmin, θumin
+end
+
+function _sphere_cpos_limit!(u::AbstractMatrix{T}, wetdry, mesh, metrics, sp) where {T}
+    npoin = Int(mesh.npoin)
+    A = sp.acc                       # the filter's accumulator, free between its uses
+    fill!(A, zero(T))
+    nlim, nfail, θφ, θu = _sphere_cpos_elements!(A, u, mesh.connijk, metrics.ω, metrics.Je,
+                                                 Int(mesh.nelem), Int(mesh.ngl),
+                                                 wetdry.phimin, wetdry.froude)
+    wetdry.limited_elems += nlim
+    wetdry.failed_elems  += nfail
+    wetdry.theta_h_min = min(wetdry.theta_h_min, θφ)
+    wetdry.theta_u_min = min(wetdry.theta_u_min, θu)
+    # The assembly is collective: every rank takes part as soon as one limited.
+    comm = get_mpi_comm()
+    nany = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(nlim, MPI.SUM, comm) : nlim
+    nany > 0 || return nothing
+    _sphere_dss_scale!(A, metrics.Minv, npoin, 4, sp.dss)
+    @inbounds for q = 1:4, ip = 1:npoin
+        u[ip,q] += A[ip,q]
+    end
+    return nothing
+end
 
 """
     sphere_wetdry_limit!(u, wetdry, mesh, metrics, t)
@@ -237,11 +386,18 @@ donor nodes is scaled by the same factor, preserving their velocity, and the
 optional velocity cap then changes momentum only.
 """
 function sphere_wetdry_limit!(u::AbstractMatrix{T}, wetdry::St_sphere_wetdry{T},
-                              mesh, metrics, t) where {T}
+                              mesh, metrics, t, sp = nothing) where {T}
     npoin = Int(mesh.npoin)
     phimin = wetdry.phimin
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
+
+    # The conservative element limiter first; the global floor below is then
+    # only what is left for the elements whose mean it could not use.
+    if wetdry.conservative
+        sp === nothing && error(":swe_limiter => \"conservative\" needs the shell operator parameters")
+        _sphere_cpos_limit!(u, wetdry, mesh, metrics, sp)
+    end
 
     local_min = minimum(@view u[1:npoin,1])
     global_min = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(local_min, MPI.MIN, comm) : local_min
@@ -324,6 +480,20 @@ function report_sphere_wetdry!(wetdry::St_sphere_wetdry, verbose::Bool)
         @printf(" #   wet/dry actions: floor corrections=%d, velocity caps=%d, redistributed volume=%.6e m^3, max|u| before cap=%.6g m/s\n",
                 corrected, capped, wetdry.volume_redistributed, maxu)
     end
+    if wetdry.conservative
+        nlim  = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(wetdry.limited_elems, MPI.SUM, comm) : wetdry.limited_elems
+        nfail = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(wetdry.failed_elems, MPI.SUM, comm) : wetdry.failed_elems
+        θh    = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(wetdry.theta_h_min, MPI.MIN, comm) : wetdry.theta_h_min
+        θu    = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(wetdry.theta_u_min, MPI.MIN, comm) : wetdry.theta_u_min
+        if verbose && (nlim > 0 || nfail > 0)
+            @printf(" #   conservative limiter: elements limited=%d, mean below floor=%d, min theta_h=%.3g, min theta_u=%.3g\n",
+                    nlim, nfail, θh, θu)
+        end
+        wetdry.limited_elems = 0
+        wetdry.failed_elems = 0
+        wetdry.theta_h_min = one(θh)
+        wetdry.theta_u_min = one(θu)
+    end
     wetdry.corrected_nodes = 0
     wetdry.capped_nodes = 0
     wetdry.min_h_before = typeof(wetdry.min_h_before)(Inf)
@@ -398,7 +568,7 @@ end
 # discretization try to leave the shell" diagnostic reported at the end.
 #
 function _sphere_stage_limiter!(u, integrator, p::St_sphere_ode_params, t)
-    sphere_wetdry_limit!(u, p.wetdry, p.mesh, p.metrics, t)
+    sphere_wetdry_limit!(u, p.wetdry, p.mesh, p.metrics, t, p.sp)
     if p.lproject
         d = project_momentum_to_sphere!(u, p.mesh; ivar = 2)
         p.driftmax[] = max(p.driftmax[], d)
@@ -418,7 +588,7 @@ end
 function _sphere_step_limiter!(u, integrator, p::St_sphere_ode_params, t)
     sphere_filter!(u, p.mesh, p.metrics, p.sp)
     # The modal projection can undershoot even when every RK stage was positive.
-    sphere_wetdry_limit!(u, p.wetdry, p.mesh, p.metrics, t)
+    sphere_wetdry_limit!(u, p.wetdry, p.mesh, p.metrics, t, p.sp)
     p.lproject && project_momentum_to_sphere!(u, p.mesh; ivar = 2)
     apply_sphere_walls!(u, p.walls; ivar = 2)
     #
@@ -564,14 +734,16 @@ function (mon::St_sphere_monitor)(integrator)
             # The shell state stores geopotential and Cartesian geopotential momentum.
             g = get(mon.inputs, :sphere_gravity, get(mon.inputs, :galewsky_gravity, 9.80616))
             hmin = minimum(@view u[1:mon.npoin, 1])/g
-            umax = maximum(sqrt(u[ip,2]^2 + u[ip,3]^2 + u[ip,4]^2)/abs(u[ip,1])
+            # the velocity the case advects with (sphere_speed)
+            φw = eltype(u)(g*get(mon.inputs, :swe_velocity_wet_depth, 0.0))
+            umax = maximum(sphere_speed(u[ip,1], sqrt(u[ip,2]^2 + u[ip,3]^2 + u[ip,4]^2), φw)
                            for ip in 1:mon.npoin)
             if MPI.Comm_size(comm) > 1
                 hmin = MPI.Allreduce(hmin, min, comm)
                 umax = MPI.Allreduce(umax, max, comm)
             end
             # the Courant number the step is running at now (collective)
-            cflnow = sphere_cfl_number(u, mon.mesh, mon.metrics, integrator.dt)
+            cflnow = sphere_cfl_number(u, mon.mesh, mon.metrics, integrator.dt; φwet = φw)
             mon.verbose && @printf(" #   t = %.1f s (%.3f d): min(h) = %.8g m, max|u| = %.8g m/s, CFL = %.3f\n",
                                    t, t/86400, hmin, umax, cflnow)
         end
@@ -762,7 +934,7 @@ function _sphere_march!(mesh::St_mesh,
     ζ0 = zeros(Float64, npoin)
 
     wetdry = build_sphere_wetdry(inputs, eltype(q.qn); verbose = verbose)
-    sphere_wetdry_limit!(q.qn, wetdry, mesh, metrics, t)
+    sphere_wetdry_limit!(q.qn, wetdry, mesh, metrics, t, sp)
     mass0, ener0, _ = sphere_diagnostics(q.qn, mesh, metrics)
 
     #
