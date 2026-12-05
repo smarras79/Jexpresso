@@ -26,11 +26,11 @@ function user_inputs()
         :ode_solver           => SSPRK33(),
         :lcfl_dt              => false,
         :cfl                  => 0.5,
-        :Δt                   => 600.0,
+        :Δt                   => 300.0,
         :tinit                => 0.0,
         :tend                 => 40.0 * year,
         :max_steps            => 2_073_600,
-        :ndiagnostics_outputs => 480,
+        :ndiagnostics_outputs => 960,
         :ndiagnostics_prints  => 200,
         :lmin_h_diagnostic    => true,
 
