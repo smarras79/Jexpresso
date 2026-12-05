@@ -2,7 +2,8 @@ function user_inputs()
 
     day = 86400.0 # seconds in a day
     year = 360.0 * day # seconds in a 360-day model year
-
+    lvl = 1 #initial mesh refinement. lvl=1 means it will be split once. etc.
+    
     inputs = Dict(
         #-----------------------------------------------------------------------
         # NorthAtlanticReducedGravity20S75N: one-active-layer, nonlinear
@@ -23,10 +24,10 @@ function user_inputs()
         #-----------------------------------------------------------------------
         # Time integration: 40-year spin-up with monthly output.
         #-----------------------------------------------------------------------
-        :ode_solver           => SSPRK33(),
+        :ode_solver           => SSPRK54(),
         :lcfl_dt              => false,
         :cfl                  => 0.5,
-        :Δt                   => 600.0,
+        :Δt                   => 500.0/lvl^2,
         :tinit                => 0.0,
         :tend                 => 40.0 * year,
         :max_steps            => 2_073_600,
@@ -118,7 +119,11 @@ function user_inputs()
         :restart_sphere_input_dir => "",
         :restart_sphere_iout      => 0,
         :restart_sphere_time      => 0.0,
-
+        #---------------------------------------------------------------------------
+        # init_refinement
+        #---------------------------------------------------------------------------
+        :linitial_refine     => lvl>0,
+        :init_refine_lvl     => lvl,
         #-----------------------------------------------------------------------
         # Output.
         #-----------------------------------------------------------------------
