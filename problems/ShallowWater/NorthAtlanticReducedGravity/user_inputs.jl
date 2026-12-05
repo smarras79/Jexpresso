@@ -26,11 +26,11 @@ function user_inputs()
         :ode_solver           => SSPRK33(),
         :lcfl_dt              => false,
         :cfl                  => 0.5,
-        :Δt                   => 600.0,
+        :Δt                   => 300.0,
         :tinit                => 0.0,
         :tend                 => 40.0 * year,
         :max_steps            => 2_073_600,
-        :ndiagnostics_outputs => 480,
+        :ndiagnostics_outputs => 960,
         :ndiagnostics_prints  => 200,
         :lmin_h_diagnostic    => true,
 
@@ -45,7 +45,7 @@ function user_inputs()
         :seasonal_wind_density        => 1000.0,
         :seasonal_wind_month_days     => 30.0,
         :seasonal_wind_time_origin    => 0.0,
-        :seasonal_wind_wet_depth      => 50.0,
+        :seasonal_wind_wet_depth      => 150.0,
         :seasonal_wind_dry_relaxation => 0.25 / 1200.0,
 
         #-----------------------------------------------------------------------
