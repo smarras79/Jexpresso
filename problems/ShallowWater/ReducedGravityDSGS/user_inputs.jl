@@ -52,7 +52,7 @@ function user_inputs()
         :visc_model           => DSGS_SW(),
         :dsgs_sensor          => "residual",
         :μ                    => [1.0, 1.0, 1.0],
-        :dsgs_CR              => 1.0e-1,
+        :dsgs_C1              => 1.0e-1,
         :dsgs_Cmax            => 0.5e-2,
         :dsgs_Cmin            => 0.05e-3,
         :dsgs_norms           => "domain",

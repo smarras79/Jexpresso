@@ -51,11 +51,15 @@ function user_inputs()
         #-----------------------------------------------------------------------
         # Wet/dry stabilization. The floor is applied after every SSPRK stage;
         # any added volume is removed globally from water above the floor.
+        # No velocity cap (:swe_umax unset, i.e. off): the dissipation where
+        # the flow is under-resolved, thin layers included, is the DynSGS below.
         #-----------------------------------------------------------------------
-        :swe_limiter          => "clip",
+        :swe_limiter          => "conservative",  # element limiter; the clip floor is its fallback
         :swe_hmin             => 1.0e-3,
-        :swe_umax             => 2.0,
         :swe_conserve_volume  => true,
+        # Below 0.1 m the flux advects with the desingularized velocity
+        # (user_flux.jl, ATLANTIC_HWET): the diagnostics report that one.
+        :swe_velocity_wet_depth => 0.1,
         :sphere_gravity       => 0.015,
 
         #-----------------------------------------------------------------------
@@ -94,15 +98,21 @@ function user_inputs()
                                           "north_atlantic_100km.msh"),
 
         #-----------------------------------------------------------------------
-        # Momentum viscosity and modal filtering.
+        # Shell DynSGS (src/kernel/operators/sphere_dsgs.jl): a residual-based
+        # viscosity ν_e per element, set once per step, on the continuity and
+        # the momentum equations (:μ are multipliers of ν_e). No modal filter.
         #-----------------------------------------------------------------------
         :lvisc                => true,
-        :μ                    => 300.0,
-        :ivisc_equations      => [2, 3, 4],
-        :lfilter              => true,
-        :filter_alpha         => 0.05,
-        :filter_order         => 8,
-        :filter_kcut          => 2 / 3,
+        :visc_model           => DSGS_SW(),
+        :μ                    => [1.0, 1.0, 1.0, 1.0],
+        :ivisc_equations      => [1, 2, 3, 4],
+        :dsgs_C1              => 1.0,
+        :dsgs_Cmax            => 0.5,
+        :dsgs_swe_hmin        => 0.1,     # = ATLANTIC_HWET of user_flux.jl
+        # ν_e Δt/Δx_e² ≤ 0.15, Δx_e the element's viscous length: the most
+        # sheared elements of this mesh have Δx_e 3x below their node spacing
+        :dsgs_stab_cap        => 0.15,
+        :lfilter              => false,
 
         #-----------------------------------------------------------------------
         # Fresh start. Set lrestart_sphere_vtk to true and supply the three

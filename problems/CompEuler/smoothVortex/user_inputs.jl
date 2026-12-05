@@ -27,7 +27,10 @@
 #                        comparison with problems/MHD/smoothVortex
 #   JEXPRESSO_EV_VISC    "dsgs" (default) or "none" for plain Galerkin
 #   JEXPRESSO_EV_SOLVER  ck54 (default), vern9, vern7, dp8, ssprk54, tsit5
-#   JEXPRESSO_EV_CMIN / _CR / _CMAX / _REL / _NORMS   the DynSGS coefficients
+#
+# Every DynSGS setting (sensor, norms, C_1, C_max, C_min, rel, cutoff, hold,
+# BDF order, freeze) is a literal entry of the Dict below; edit it there. The
+# environment variables that used to override them are refused (below).
 #
 # THE MESHES ARE THE MHD CASE'S. They are the same [-5,5]² doubly periodic
 # quad grids, and duplicating them here would only mean two copies to
@@ -79,12 +82,11 @@ function _ev_positivity_floors()
     ρc = T^(1.0/(γ - 1.0))
     return (1.0e-6*ρc, 1.0e-6*ρc^γ)
 end
-_ev_cmin()  = something(tryparse(Float64, get(ENV, "JEXPRESSO_EV_CMIN",  "")), 0.0)
-_ev_cr()    = something(tryparse(Float64, get(ENV, "JEXPRESSO_EV_CR",    "")), 1.0)
-_ev_cmax()  = something(tryparse(Float64, get(ENV, "JEXPRESSO_EV_CMAX",  "")), 0.5)
-_ev_rel()   = something(tryparse(Float64, get(ENV, "JEXPRESSO_EV_REL",   "")), 1.0)
+const EV_DSGS_ENV_REMOVED = ("JEXPRESSO_EV_SENSOR", "JEXPRESSO_EV_NORMS", "JEXPRESSO_EV_C1",
+                             "JEXPRESSO_EV_CR", "JEXPRESSO_EV_CMAX", "JEXPRESSO_EV_CMIN",
+                             "JEXPRESSO_EV_REL", "JEXPRESSO_EV_CUTOFF", "JEXPRESSO_EV_HOLD",
+                             "JEXPRESSO_EV_BDF", "JEXPRESSO_EV_FREEZE")
 _ev_visc()  = lowercase(strip(get(ENV, "JEXPRESSO_EV_VISC",  "dsgs")))
-_ev_norms() = lowercase(strip(get(ENV, "JEXPRESSO_EV_NORMS", "domain")))
 
 # The time integrator. As on the MHD case, a fourth-order one is not what
 # limits these runs — see the note by _sv_solver in
@@ -120,9 +122,6 @@ end
 # L = 15 puts the floor at 1e-12 and L = 20 at machine zero; generate those
 # meshes with SV_L=20 tools/smooth_vortex_mesh.sh.
 # The default is the box of the paper, [-10,10]^2, i.e. L = 20.
-_ev_hold() = something(tryparse(Int, get(ENV, "JEXPRESSO_EV_HOLD", "")), 2)
-_ev_cutoff() = something(tryparse(Float64, get(ENV, "JEXPRESSO_EV_CUTOFF", "")), 0.0)
-_ev_freeze() = get(ENV, "JEXPRESSO_EV_FREEZE", "0") in ("1", "true", "yes")
 _ev_lbox() = something(tryparse(Float64, get(ENV, "JEXPRESSO_EV_L", "")), 20.0)
 # The box is ALWAYS in the mesh name (vortex_L20_32x32.msh): a mesh whose name
 # does not say which box it is cannot be told apart from one that is a
@@ -133,6 +132,9 @@ _ev_mesh() = string("./problems/MHD/smoothVortex/vortex_", _ev_ltag(),
                        _ev_nelx(), "x", _ev_nelx(), ".msh")
 
 function user_inputs()
+    for v in EV_DSGS_ENV_REMOVED
+        haskey(ENV, v) && error(" problems/CompEuler/smoothVortex: ", v, " is no longer read; set the DynSGS settings in user_inputs.jl.")
+    end
     inputs = Dict(
         :ode_solver           => _ev_solver(),
         :Δt                   => _ev_dt(),
@@ -166,36 +168,38 @@ function user_inputs()
         :lvisc            => (_ev_visc() != "none"),
         :μ                => [1.0, 1.0, 1.0, 1.0],
         :visc_model       => DSGS(),
-        # "residual" (default) or "legacy", the assembled M^-1.RHS sensor:
-        # JEXPRESSO_EV_SENSOR. Which one is used decides what the coefficient
-        # measures on a SMOOTH solution — the element-local form reads the
-        # inter-element jump of a dt-proportional grid-scale residue, which the
-        # assembly cancels (measured here: far from the vortex the element
-        # term is 18x the assembled rate, and both halve when dt halves).
-        :dsgs_sensor      => get(ENV, "JEXPRESSO_EV_SENSOR", "residual"),
-        :dsgs_CR          => _ev_cr(),
-        :dsgs_Cmax        => _ev_cmax(),
-        :dsgs_Cmin        => _ev_cmin(),   # no background floor: it would be an
+        # "residual": the element-local strong residual. Compared with the
+        # former "legacy" sensor (the assembled M^-1.RHS), it is what the
+        # coefficient measures on a SMOOTH solution that differs — the
+        # element-local form reads the inter-element jump of a dt-proportional
+        # grid-scale residue, which the assembly cancels (measured here: far
+        # from the vortex the element term is 18x the assembled rate, and both
+        # halve when dt halves).
+        :dsgs_sensor      => "residual",
+        :dsgs_C1          => 1.0,
+        :dsgs_Cmax        => 0.5,
+        :dsgs_Cmin        => 0.0,          # no background floor: it would be an
                                            # order-independent O(h) error on a
                                            # smooth solution (see the README)
         :dsgs_Prt         => 0.7,
-        :dsgs_rel         => _ev_rel(),
-        :dsgs_norms       => _ev_norms(),
-        # Compute the coefficient once per step instead of once per stage:
-        # JEXPRESSO_EV_FREEZE=1 (see :dsgs_freeze_stage in mod_inputs.jl).
-        # It is what keeps the residual, and with it nu, from stalling at
-        # O(dt) and capping a high-order accuracy test at second order.
-        :dsgs_freeze_stage => _ev_freeze(),
-        # Smoothness cutoff on the normalized residual (JEXPRESSO_EV_CUTOFF,
-        # :dsgs_cutoff in mod_inputs.jl): nu is zero where the sensor is only
+        :dsgs_rel         => 1.0,
+        :dsgs_norms       => "domain",
+        # The coefficient once per step instead of once per stage: it is what
+        # keeps the residual, and with it nu, from stalling at O(dt) and
+        # capping a high-order accuracy test.
+        :dsgs_freeze_stage => true,
+        # Smoothness cutoff on the normalized residual (0: none in this deck): nu is zero where the sensor is only
         # reading the element-local jump of a dt-proportional grid-scale
         # residue, which is the floor that caps this very study's order.
-        :dsgs_cutoff       => _ev_cutoff(),
-        # Steps the coefficient is held at zero at the start of a run
-        # (JEXPRESSO_EV_HOLD, :dsgs_hold_steps). 2 is the minimum the BDF2
+        :dsgs_cutoff       => 0.0,
+        # Steps the coefficient is held at zero at the start of a run. 2 is the minimum the BDF2
         # history needs and the long-standing behaviour; more is the probe of
         # whether the smooth-flow excess is a STARTUP dose.
-        :dsgs_hold_steps   => _ev_hold(),
+        :dsgs_hold_steps   => 2,
+        # Order k of the residual sensor's backward difference: with no cutoff
+        # the sensor reads its BDF2 truncation error, −(Δt²/3)∂ₜ³q, on the
+        # resolved vortex; BDF-k leaves −Δtᵏ/(k+1)·∂ₜᵏ⁺¹q (records "dsgs_bdf<k>").
+        :dsgs_bdf_order    => 2,
         :lrichardson      => false,
         :energy_equation  => "energy",
         :lkep             => false,

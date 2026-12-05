@@ -141,11 +141,67 @@ end
 @inline function _dsgs_stencil(params, ::Type{TT}) where {TT}
     w = params.dsgs_wt[]
     wt = (TT(w[1]), TT(w[2]), TT(w[3]))
-    if params.dsgs_stage[]
+    if params.dsgs_hcomb_on[]
+        # :dsgs_bdf_order ≠ 2: the history part of the difference is already
+        # summed into dsgs_hcomb and the weights are (w₀, 1, 0), so the
+        # kernels' wt[1]·q + wt[2]·qA + wt[3]·qB is w₀q + Σⱼwⱼqⁿ⁻ʲ
+        # (_dsgs_bdf_combine!)
+        return params.dsgs_hcomb, params.dsgs_hcomb, wt
+    elseif params.dsgs_stage[]
         return params.dsgs_qn, params.dsgs_qnm1, wt
     else
         return params.dsgs_qnm1, params.dsgs_qnm2, wt
     end
+end
+
+# The state the residual's history holds at lag m: qⁿ⁻ᵐ (m = 0 is qⁿ).
+@inline _dsgs_hist(params, m::Int) = m == 0 ? params.dsgs_qn   :
+                                     m == 1 ? params.dsgs_qnm1 :
+                                     m == 2 ? params.dsgs_qnm2 : params.dsgs_qhist[m - 2]
+
+# BDF-k (:dsgs_bdf_order = k ≠ 2) for the residual's ∂ₜq at t = tⁿ + τ: the
+# derivative at the current state's time of the polynomial through it and k
+# states of the history. At the stage that sits on tⁿ (τ = 0, the current state
+# is qⁿ) the history is qⁿ⁻¹ … qⁿ⁻ᵏ at −h … −kh and the weights are the
+# backward-difference formula of order k,
+#
+#     k = 4:  ( 25/12, −4,  3,   −4/3, 1/4 )/h
+#     k = 5:  (137/60, −5,  5,  −10/3, 5/4, −1/5 )/h,
+#
+# whose truncation error is −hᵏ/(k+1)·∂ₜᵏ⁺¹q; at a later stage (τ > 0, only
+# when the coefficient is not frozen) it is qⁿ … qⁿ⁻ᵏ⁺¹ at 0 … −(k−1)h, the
+# (k+1)-point generalization of the stage-consistent BDF2 above. For k = 2
+# these are exactly the weights rhs! sets on the BDF2 path. The history part
+# Σⱼ wⱼqⁿ⁻ʲ is summed into dsgs_hcomb here, so the kernels see (w₀, 1, 0).
+function _dsgs_bdf_combine!(params, τ::Float64, h::Float64)
+    k    = params.dsgs_bdf_order
+    H    = params.dsgs_hcomb
+    at_n = τ <= 1.0e-8*h
+    t0   = at_n ? 0.0 : τ           # the current state's time, from tⁿ
+    lag0 = at_n ? 1 : 0             # the lag of the first history state
+    tj(j) = -(lag0 + j - 1)*h       # the time of history state j = 1 … k
+    w0 = 0.0
+    for j = 1:k
+        w0 += 1.0/(t0 - tj(j))
+    end
+    fill!(H, zero(eltype(H)))
+    for j = 1:k
+        # ℓⱼ'(t0) = Π_{m≠j}(t0 − t_m) / Π_{m≠j}(t_j − t_m), m over all k+1 nodes
+        num = 1.0
+        den = tj(j) - t0
+        for m = 1:k
+            m == j && continue
+            num *= t0 - tj(m)
+            den *= tj(j) - tj(m)
+        end
+        wj = eltype(H)(num/den)
+        q  = _dsgs_hist(params, lag0 + j - 1)
+        H .+= wj .* q
+    end
+    params.dsgs_stage[]    = false
+    params.dsgs_wt[]       = (w0, 1.0, 0.0)
+    params.dsgs_hcomb_on[] = true
+    return nothing
 end
 
 # DynSGS residual right-hand side. The kernels compare the assembled rate
@@ -182,7 +238,8 @@ end
 @inline function _dsgs_hold_steps(params)
     h = Int(get(params.inputs, :dsgs_hold_steps, 2))
     h <= 0 && return 0          # never holds: nhist starts at 0
-    return max(2, h) + 1        # nhist counts rotations: < hold+1 means "hold steps of them"
+    # BDF-k needs k steps of history (:dsgs_bdf_order; k = 2 is the minimum of 2 above)
+    return max(2, params.dsgs_bdf_order, h) + 1   # nhist counts rotations: < hold+1 means "hold steps of them"
 end
 
 function _dsgs_residual_rhs!(u, params, SD)
@@ -190,9 +247,6 @@ function _dsgs_residual_rhs!(u, params, SD)
     # that scale normalizes its residual (SGS.jl, _dsgs_denom). The kernels
     # carry the old 1e-3 as `rel`, so this is the factor onto it.
     _DSGS_RELMUL[] = 1.0e3*Float64(get(params.inputs, :dsgs_rel, 1.0))
-    # JEXPRESSO_DSGS_RSPLIT=1: record how each element's residual was made
-    # (SGS.jl, _DSGS_RSPLIT). Diagnostic only; off unless the variable is set.
-    _DSGS_RSPLIT[] = get(ENV, "JEXPRESSO_DSGS_RSPLIT", "") == "1"
     # Startup: while the BDF2 history is still the initial condition the
     # residual has no meaning (see the weights in rhs!). Hold it at zero.
     if params.dsgs_nhist[] < _dsgs_hold_steps(params)
@@ -212,8 +266,14 @@ function _dsgs_residual_rhs!(u, params, SD)
     # handed to a typed kernel below, never indexed inline — an inline loop
     # here boxed each access and allocated 6 MB per RHS call, measured)
     if params.dsgs_legacy[]
-        _dsgs_legacy_fill!(params.dsgs_rhs_res, params.RHS, params.Minv, params.ω, params.metrics.Je,
+        # params.RHS is still rank-local here: assemble a copy (other ranks, periodic copies) in
+        # RHS_visc, which stays zero until the viscous DSS that follows, and zero it again after.
+        G = params.RHS_visc
+        copyto!(G, params.RHS)
+        DSS_global_RHS!(G, params.g_dss_cache, params.neqs)
+        _dsgs_legacy_fill!(params.dsgs_rhs_res, G, params.Minv, params.ω, params.metrics.Je,
                            params.mesh.connijk, Int(params.mesh.nelem), Int(params.mesh.ngl), Int(params.neqs), SD)
+        fill!(G, zero(params.T))
         return params.dsgs_rhs_res
     end
     if !params.dsgs_ref_done[]
@@ -225,7 +285,8 @@ function _dsgs_residual_rhs!(u, params, SD)
         # (:dsgs_reference): for a shock tube qe holds the initial jump and
         # subtracting its element RHS would plant a residual at x = 0.5 for
         # the whole run (measured on sod1d)
-        lref  = get(params.inputs, :dsgs_reference, false) &&
+        # (:lwell_balanced has already subtracted it from params.rhs_el)
+        lref  = get(params.inputs, :dsgs_reference, false) && !get(params.inputs, :lwell_balanced, false) &&
                 params.SOL_VARS_TYPE == TOTAL() && size(qe, 2) >= neqs &&
                 any(x -> x != 0, @view(qe[1:npoin, 1:neqs]))
         params.dsgs_have_ref[] = lref
@@ -763,6 +824,211 @@ end
 end
 end
 
+#-----------------------------------------------------------------------------------
+# :lwell_balanced (TOTAL variables, CG): the element RHS of the reference state
+# qe — flux divergence plus sources, everything inviscid_rhs_el! computes — is
+# evaluated once and subtracted from the element RHS at every stage, so that
+# the discrete operator is exactly zero on qe. An analytic equilibrium (a
+# hydrostatic atmosphere, a potential field) is balanced only to the
+# interpolation error of the discrete operator; where that equilibrium is
+# strong against the dynamics, as the gravity of a 12-decade stratification or
+# the Lorentz force of a low-β coronal field, the imbalance is a spurious force
+# that drives flows from t = 0. The subtraction removes it exactly, leaving the
+# operator acting on the departure from qe; it is the TOTAL-variable form of
+# solving for the perturbation (Botta et al. 2004, Giraldo & Restelli 2008).
+# The viscous terms are not included: DynSGS acts on u − qe through
+# user_primitives. The reference is cached per run (keyed on params.rhs_el).
+#-----------------------------------------------------------------------------------
+const _WB_REF = Ref{Any}(nothing)
+
+function _well_balanced_reference!(u, params, lsource, SD)
+    c = _WB_REF[]
+    c !== nothing && c[1] === params.rhs_el && return nothing
+    params.SOL_VARS_TYPE == TOTAL() ||
+        error(" :lwell_balanced requires :SOL_VARS_TYPE => TOTAL() (PERT() is already the departure from qe).")
+    params.AD == ContGal() ||
+        error(" :lwell_balanced: CG only (the DG surface terms are not part of the reference).")
+    neqs  = params.neqs
+    npoin = params.mesh.npoin
+    qe    = params.qp.qe
+    size(qe, 2) >= neqs || error(" :lwell_balanced: qe has fewer columns than neqs.")
+    qe_flat = similar(u)
+    for ieq = 1:neqs
+        qe_flat[(ieq-1)*npoin+1:ieq*npoin] .= @view(qe[1:npoin, ieq])
+    end
+    saved = copy(params.rhs_el)
+    fill!(params.rhs_el, zero(params.T))
+    # the 1D/2D routines read the state from params.uaux, the 3D one refreshes it from its u argument
+    u2uaux!(@view(params.uaux[:,:]), qe_flat, neqs, npoin)
+    inviscid_rhs_el!(qe_flat, params, params.mesh.connijk, qe, params.mesh.coords, lsource,
+                     params.mp.S_micro, params.mp.qn, params.mp.flux_lw, params.mp.flux_sw, SD)
+    ref = copy(params.rhs_el)
+    copyto!(params.rhs_el, saved)
+    u2uaux!(@view(params.uaux[:,:]), u, neqs, npoin)
+    _WB_REF[] = (params.rhs_el, ref)
+    return nothing
+end
+
+function _well_balanced_subtract!(rhs_el, ref)
+    rhs_el .-= ref
+    return nothing
+end
+
+# ================================================================================
+# :mhd_internal_energy — the energy slot of 2D MHD (CG, TOTAL variables, the nine slots
+# ρ, ρu, ρv, ρE, ρw, Bx, By, Bz, ψ) where the internal energy is a small part of the total.
+#
+# The pressure is a remainder, p = (γ−1)(E − ½|m|²/ρ − ½|B|² − ½ψ²). Its rate is what the
+# divergence of E's flux leaves after the kinetic and magnetic energies have taken their
+# changes: two large terms that cancel in the continuum, and node by node only to the
+# aliasing error of the collocation derivative of products (∂(B²v) against B·∂(vB) and
+# v·∂(B²/2), ...). Where e = p/(γ−1) is a share r = e/E of 10⁻⁵…10⁻⁷ of the total — a
+# drained, strongly magnetized region; problems/MHD/fluxEmergenceLeake2010 at 1955–2530 s,
+# β ~ 10⁻⁵ to 10⁻⁷ — that error is far above p itself: the pressure becomes noise with the
+# pattern of the nodes in an element, negative on some rows of nodes (held at the
+# temperature floor) and hot on others, and the plasma on those rows drains differently.
+#
+# With the option the inviscid element contribution of the energy slot is replaced by
+#
+#     R_E = u·R_m − ½|u|² R_ρ + B·R_B + ψ R_ψ + R_e,
+#     R_e = the element contribution of  −∇·(e u) − p ∇·u + S_e,
+#
+# R_q the element contributions of the other slots as assembled (after the well-balanced
+# subtraction) and S_e the internal energy's part of the case's sources,
+# S_E − u·S_m + ½|u|²S_ρ − B·S_B − ψS_ψ: the work of gravity and of the damping layers
+# reaches the kinetic energy through R_m, and what remains is what the case puts into the
+# internal energy itself (a relaxation; the ψ damping, which heats in the total form and
+# still does). The coefficients u, B, ψ are nodal, so the sum commutes with the assembly
+# (DSS over elements and ranks, the lumped mass): at every node the assembled ∂ₜE is
+# ∂ₜ(½|m|²/ρ + ½|B|² + ½ψ²) + ∂ₜe exactly, and the pressure follows its own equation, all
+# of whose terms are proportional to p. That is the energy equation of Lare, the code of
+# the Leake papers (the specific internal energy, with the shock heating added explicitly;
+# here the DynSGS energy slot, :dsgs_thermal_energy, whose work term is this same chain
+# rule). Total energy is not conserved where it acts, by the aliasing error it removes.
+#
+# "lowbeta": blended, R_E ← (1−θ)R_E + θ(the above), θ = 1 for r ≤ r_on, 0 for r ≥ r_off,
+# log-linear in between (:mhd_internal_energy_fraction = (r_on, r_off), (1e-3, 1e-2) by
+# default: off in a plasma of β ≳ 0.01). θ is nodal, so the blend commutes with the
+# assembly as well. "all": θ = 1 everywhere.
+#
+# With :lwell_balanced the reference's contributions have been subtracted from every slot.
+# R_m, R_B, ... above are those differences; from R_e the reference's own is subtracted,
+# which is its energy slot's contribution when the reference is at rest with ψ = 0 (checked
+# once): its fluxes of E then vanish, and so do ∇·(e u) and p∇·u.
+# ================================================================================
+const _MHD_EINT_CHECKED = Ref{Bool}(false)
+
+function _mhd_internal_energy_2d!(params, lwb::Bool, lsource::Bool)
+    inputs = params.inputs
+    mode   = inputs[:mhd_internal_energy]::String
+    ron, roff = inputs[:mhd_internal_energy_fraction]
+    if !_MHD_EINT_CHECKED[]
+        params.SOL_VARS_TYPE == TOTAL() ||
+            error(" :mhd_internal_energy needs :SOL_VARS_TYPE => TOTAL().")
+        params.AD == ContGal() ||
+            error(" :mhd_internal_energy: CG only.")
+        params.neqs == 9 ||
+            error(" :mhd_internal_energy: the nine slots of MHD (ρ, ρu, ρv, ρE, ρw, Bx, By, Bz, ψ), got neqs = ", params.neqs, ".")
+        (0 < ron < roff) ||
+            error(" :mhd_internal_energy_fraction must be (r_on, r_off) with 0 < r_on < r_off (got ", (ron, roff), ").")
+        if lwb
+            qe = params.qp.qe
+            s  = maximum(abs, @view(qe[:, 4]))
+            for k in (2, 3, 5, 9)
+                maximum(abs, @view(qe[:, k])) <= 1.0e-12*max(s, 1.0) ||
+                    error(" :mhd_internal_energy with :lwell_balanced needs a reference at rest with ψ = 0 (slot ", k, " of qe is not zero).")
+            end
+        end
+        _MHD_EINT_CHECKED[] = true
+    end
+    ref = lwb ? _WB_REF[][2] : params.rhs_el
+    _mhd_internal_energy_2d_kernel!(params.rhs_el, ref, lwb, params.uaux, params.qp.qe,
+                                    params.mesh.connijk, params.mesh.coords, params.basis.dψ, params.ω,
+                                    params.metrics.Je, params.metrics.dξdx, params.metrics.dξdy,
+                                    params.metrics.dηdx, params.metrics.dηdy,
+                                    Int(params.mesh.nelem), Int(params.mesh.ngl), params.mesh.npoin,
+                                    Float64(inputs[:dsgs_gamma]), mode == "all", Float64(ron), Float64(roff),
+                                    lsource, params.CL, params.SOL_VARS_TYPE, params.ymax)
+    return nothing
+end
+
+function _mhd_internal_energy_2d_kernel!(rhs_el::AbstractArray{TT,4}, ref::AbstractArray{TT,4}, lwb::Bool,
+                                         uaux::AbstractMatrix{TT}, qe::AbstractMatrix,
+                                         connijk::AbstractArray{<:Integer,4}, coords::AbstractMatrix,
+                                         dψ::AbstractMatrix, ω::AbstractVector,
+                                         Je::AbstractArray, dξdx::AbstractArray, dξdy::AbstractArray,
+                                         dηdx::AbstractArray, dηdy::AbstractArray,
+                                         nelem::Int, ngl::Int, npoin, γ::Float64, lall::Bool,
+                                         ron::Float64, roff::Float64, lsource::Bool, CL, SVT, ymax) where {TT}
+    γm1  = TT(γ - 1.0)
+    lon  = log(ron); loff = log(roff)
+    Fe = zeros(TT, ngl, ngl); Ge = zeros(TT, ngl, ngl)
+    U  = zeros(TT, ngl, ngl); V  = zeros(TT, ngl, ngl)
+    P  = zeros(TT, ngl, ngl); Θ  = zeros(TT, ngl, ngl)
+    S  = zeros(TT, 9)
+    @inbounds for iel = 1:nelem
+        act = false
+        for j = 1:ngl, i = 1:ngl
+            ip = connijk[iel,i,j,1]
+            ρ  = uaux[ip,1]; u = uaux[ip,2]/ρ; v = uaux[ip,3]/ρ; w = uaux[ip,5]/ρ
+            E  = uaux[ip,4]
+            Bx = uaux[ip,6]; By = uaux[ip,7]; Bz = uaux[ip,8]; ψ = uaux[ip,9]
+            e  = E - TT(0.5)*(ρ*(u*u + v*v + w*w) + Bx*Bx + By*By + Bz*Bz + ψ*ψ)
+            θ  = one(TT)
+            if !lall
+                r = e/E
+                θ = r <= ron ? one(TT) : r >= roff ? zero(TT) : TT((loff - log(r))/(loff - lon))
+            end
+            U[i,j] = u; V[i,j] = v; P[i,j] = γm1*e
+            Fe[i,j] = e*u; Ge[i,j] = e*v; Θ[i,j] = θ
+            act |= θ > 0
+        end
+        act || continue
+        for j = 1:ngl, i = 1:ngl
+            θ = Θ[i,j]
+            θ > 0 || continue
+            ip = connijk[iel,i,j,1]
+            dFξ = zero(TT); dFη = zero(TT); dGξ = zero(TT); dGη = zero(TT)
+            dUξ = zero(TT); dUη = zero(TT); dVξ = zero(TT); dVη = zero(TT)
+            for k = 1:ngl
+                a = dψ[k,i]; b = dψ[k,j]
+                dFξ += a*Fe[k,j]; dFη += b*Fe[i,k]
+                dGξ += a*Ge[k,j]; dGη += b*Ge[i,k]
+                dUξ += a*U[k,j];  dUη += b*U[i,k]
+                dVξ += a*V[k,j];  dVη += b*V[i,k]
+            end
+            ξx = dξdx[iel,i,j]; ξy = dξdy[iel,i,j]; ηx = dηdx[iel,i,j]; ηy = dηdy[iel,i,j]
+            div_eu = dFξ*ξx + dFη*ηx + dGξ*ξy + dGη*ηy
+            divu   = dUξ*ξx + dUη*ηx + dVξ*ξy + dVη*ηy
+            ρ  = uaux[ip,1]; u = U[i,j]; v = V[i,j]; w = uaux[ip,5]/ρ
+            Bx = uaux[ip,6]; By = uaux[ip,7]; Bz = uaux[ip,8]; ψ = uaux[ip,9]
+            u2 = u*u + v*v + w*w
+            Se = zero(TT)
+            if lsource
+                user_source!(S, @view(uaux[ip,:]), @view(qe[ip,:]), npoin, CL, SVT;
+                             neqs = 9, x = coords[1,ip], y = coords[2,ip], ymax = ymax)
+                Se = S[4] - (u*S[2] + v*S[3] + w*S[5]) + TT(0.5)*u2*S[1] -
+                     (Bx*S[6] + By*S[7] + Bz*S[8]) - ψ*S[9]
+            end
+            ωJ = ω[i]*ω[j]*Je[iel,i,j]
+            Re = -ωJ*(div_eu + P[i,j]*divu - Se)
+            chain = -TT(0.5)*u2*rhs_el[iel,i,j,1] + u*rhs_el[iel,i,j,2] + v*rhs_el[iel,i,j,3] +
+                     w*rhs_el[iel,i,j,5] + Bx*rhs_el[iel,i,j,6] + By*rhs_el[iel,i,j,7] +
+                     Bz*rhs_el[iel,i,j,8] + ψ*rhs_el[iel,i,j,9]
+            new4 = chain + Re - (lwb ? ref[iel,i,j,4] : zero(TT))
+            rhs_el[iel,i,j,4] = (one(TT) - θ)*rhs_el[iel,i,j,4] + θ*new4
+        end
+    end
+    return nothing
+end
+
+# The time step in use: the fixed params.Δt, or the step that a CFL-following run (:cfl_dt,
+# TimeIntegrators.jl, cfl_rate in soundSpeed.jl) set last. The DynSGS reads it where it reads Δt: the gate of
+# its history rotation, the stage stencil's h and the stability cap μ ≤ stab·Δx²/Δt, which must follow the step
+# actually taken (a cap computed for a smaller step would let the diffusion past the explicit limit).
+const _DT_NOW = Ref{Float64}(0.0)
+@inline _dt_now(params) = (d = _DT_NOW[]; d > 0.0 ? oftype(params.Δt, d) : params.Δt)
+
 function _build_rhs!(RHS, u, params, time)
 
     T       = Float64
@@ -884,8 +1150,20 @@ function _build_rhs!(RHS, u, params, time)
     end
 
      
+    lwb = get(params.inputs, :lwell_balanced, false)::Bool
+    lwb && _well_balanced_reference!(u, params, lsource, SD)
+
     @timeit_debug JEXPRESSO_TIMER "inviscid_rhs_el" inviscid_rhs_el!(u, params, params.mesh.connijk, params.qp.qe, params.mesh.coords, lsource, 
                      params.mp.S_micro, params.mp.qn, params.mp.flux_lw, params.mp.flux_sw, SD)
+
+    lwb && _well_balanced_subtract!(params.rhs_el, _WB_REF[][2])
+
+    # :mhd_internal_energy: the energy slot as the chain rule of the others plus the internal
+    # energy's own equation, where the internal energy is a small share of the total (above)
+    if params.inputs[:mhd_internal_energy]::String != "off"
+        SD == NSD_2D() || error(" :mhd_internal_energy is implemented in 2D only.")
+        @timeit_debug JEXPRESSO_TIMER "mhd_internal_energy" _mhd_internal_energy_2d!(params, lwb, lsource)
+    end
 
     if inputs[:ladapt] == true
         DSS_nc_gather_rhs!(params.RHS, SD, QT, params.rhs_el,
@@ -912,7 +1190,8 @@ function _build_rhs!(RHS, u, params, time)
     @timeit_debug JEXPRESSO_TIMER "DSS_rhs" DSS_rhs!(params.RHS, params.rhs_el, params.mesh.connijk, nelem, ngl, neqs, SD, AD)
 
     #-----------------------------------------------------------------------------------
-    # DynSGS-MHD: advance the step-cadenced BDF2 history.
+    # DynSGS-MHD: advance the step-cadenced BDF2 history (BDF-k with
+    # :dsgs_bdf_order = k, whose older states sit in params.dsgs_qhist).
     #
     # params.qp.qnm1/qnm2 below are advanced on every RK *stage*, so a BDF2
     # stencil built on them is not an approximation of ∂q/∂t at all. DynSGS
@@ -928,9 +1207,27 @@ function _build_rhs!(RHS, u, params, time)
     # broadcast npoin×neqs into the 1×1 dummies and die with
     # DimensionMismatch on the first RHS call. Keep this condition in step
     # with the allocation condition in params_setup.jl.
+    lag   = nothing     # :dsgs_stages (_visc_lag below), whether its step clock covers this call,
+    lagc  = false       # and whether this is a stage of the list after the first
+    lagre = false
     if params.inputs[:lvisc] == true &&
         (params.VT == DSGS_MHD() || params.VT == DSGS() || params.VT == DSGS_SW())
-        if time - params.dsgs_thist[] >= 0.999*params.Δt
+        lag  = _visc_lag(params)
+        lagc = lag !== nothing && _visc_lag_clock(lag, time, _dt_now(params))::Bool
+        (lag !== nothing && !lagc) && _visc_lag_lost(lag, time, _dt_now(params))
+        # A new step: `time` has moved a full Δt past the last rotation or, with :dsgs_stages, sits
+        # on the step start that the time loop's callback stamped. The first is one stage of every
+        # step: the first stage until a step is shortened to land on an output time, some other
+        # stage after it. The second is the first stage always, which a coefficient computed once
+        # per step needs.
+        if (lagc ? _visc_lag_newstep(lag, time, params.dsgs_thist[], _dt_now(params))::Bool :
+                   time - params.dsgs_thist[] >= 0.999*_dt_now(params))
+            # BDF-k, k > 2 (:dsgs_bdf_order): qⁿ⁻³ … qⁿ⁻ᵏ first, oldest out
+            qh = params.dsgs_qhist
+            for j = length(qh):-1:2
+                qh[j] .= qh[j-1]
+            end
+            isempty(qh) || (qh[1] .= params.dsgs_qnm2)
             params.dsgs_qnm2 .= params.dsgs_qnm1
             params.dsgs_qnm1 .= params.dsgs_qn
             params.dsgs_qn   .= params.uaux
@@ -940,8 +1237,16 @@ function _build_rhs!(RHS, u, params, time)
         # Stage-consistent time-derivative stencil for the residual (see
         # _dsgs_stencil): the weights depend on the stage time τ = t − tⁿ.
         τ = time - params.dsgs_thist[]
-        h = params.Δt
+        h = _dt_now(params)
+        # :dsgs_freeze_stage (SGS.jl, _DSGS_FROZEN; see below): at a stage
+        # after tⁿ the coefficient of the step is kept, once the history holds
+        # the k+1 distinct states BDF-k needs (3 for BDF2, as it always was).
+        frozen = get(params.inputs, :dsgs_freeze_stage, false) &&
+                 params.dsgs_nhist[] >= params.dsgs_bdf_order + 1 && τ > 1.0e-8*h
         if params.dsgs_nhist[] < _dsgs_hold_steps(params)
+            # (a warm-up that ran past the hold and restored nhist can leave
+            # the BDF-k stencil switched on: off again for the hold)
+            params.dsgs_hcomb_on[] = false
             # The history is still seeded from the initial condition, so the
             # BDF2 is not a time derivative yet: 0 on the first step, 1.5·∂ₜq
             # on the second. Left alone it makes the residual the WHOLE flux
@@ -960,6 +1265,10 @@ function _build_rhs!(RHS, u, params, time)
             # τ = Δt (−∂ₜq/2 at τ = 0), against the assembled RHS
             params.dsgs_stage[] = true
             params.dsgs_wt[]    = (1.5/h, -2.0/h, 0.5/h)
+        elseif params.dsgs_bdf_order != 2
+            # BDF-k (:dsgs_bdf_order). At a frozen stage the coefficient is
+            # not recomputed, so neither is the stencil: what tⁿ left is kept.
+            frozen || _dsgs_bdf_combine!(params, τ, h)
         elseif τ <= 1.0e-8*h
             params.dsgs_stage[] = false
             params.dsgs_wt[]    = (1.5/h, -2.0/h, 0.5/h)
@@ -974,15 +1283,23 @@ function _build_rhs!(RHS, u, params, time)
         # stage, whose own error is O(Δt) — so the residual, and with it ν,
         # stalls at O(Δt) however well resolved the solution is. At τ = 0 the
         # three values are step-level states and the residual is the BDF2
-        # truncation error, O(Δt²).
-        _DSGS_FROZEN[] = get(params.inputs, :dsgs_freeze_stage, false) &&
-                         params.dsgs_nhist[] >= 3 && τ > 1.0e-8*h
+        # truncation error, O(Δt²) — O(Δtᵏ) with :dsgs_bdf_order = k.
+        _DSGS_FROZEN[] = frozen
+        # :dsgs_stages: count the stage; at a listed stage after the first the operators are applied
+        # again with the coefficient of the step (frozen), and the sensor is not evaluated
+        lagre = lagc && _visc_lag_stage!(lag, time, params.dsgs_thist[], _dt_now(params))::Bool
+        lagre && (_DSGS_FROZEN[] = true)
+        _DSGS_HELD[] = lagre
     end
 
     #-----------------------------------------------------------------------------------
     # Viscous rhs:
     #-----------------------------------------------------------------------------------
-    if (params.inputs[:lvisc] == true)
+    if (params.inputs[:lvisc] == true) && lagc && !lagre && _visc_lag_held(lag, time, params.dsgs_thist[], _dt_now(params))::Bool
+        # :dsgs_stages, a stage that is not listed: the viscous right-hand side of the last listed
+        # stage, with the energy slot's work term taken again on this stage's state
+        @timeit_debug JEXPRESSO_TIMER "visc_held" _visc_lag_apply!(params.RHS, lag, params.uaux, Int(npoin), Int(neqs))
+    elseif (params.inputs[:lvisc] == true)
 
         @timeit_debug JEXPRESSO_TIMER "resetRHS_visc" resetRHSToZero_viscous!(params, SD)
         
@@ -1000,6 +1317,8 @@ function _build_rhs!(RHS, u, params, time)
         
         @timeit_debug JEXPRESSO_TIMER "DSS_rhs_visc" DSS_rhs!(params.RHS_visc, params.rhs_diff_el, params.mesh.connijk, nelem, ngl, neqs, SD, AD)
         params.RHS[:,:] .= @view(params.RHS[:,:]) .+ @view(params.RHS_visc[:,:])
+        lagc && _visc_lag_store!(lag, params.RHS_visc, params.uaux, Int(npoin), params.dsgs_thist[],
+                                 params.VT == DSGS_MHD() && dsgs_thermal_energy[])
     end
     @timeit_debug JEXPRESSO_TIMER "BC_neumann" apply_boundary_conditions_neumann!(u, params.uaux, time, params.qp.qe,
                                        params.mesh.coords,
@@ -1046,6 +1365,153 @@ function _build_rhs!(RHS, u, params, time)
     end
 end
 # end
+
+# ================================================================================
+# :dsgs_stages — the RK stages at which the DynSGS block is evaluated.
+#
+# By default the viscous right-hand side of a DynSGS model (sensor, coefficient, diffusion
+# operator, curl-form resistivity, energy slot) is computed at every stage. It is two thirds of a
+# stage of a DynSGS-MHD run (problems/MHD/fluxEmergenceLeake2010, REF 4: 229 of 344 ms).
+# :dsgs_stages => (1, 5), a list of stage numbers that starts with 1, computes
+#   *  the sensor and the coefficient at the first stage of the step only, at tⁿ;
+#   *  the operators at the listed stages, on the stage's state, with that coefficient;
+#   *  nothing at the other stages: the right-hand side of the last listed stage is held.
+# The DynSGS is a regularization: first-order accuracy in time of ITS term costs nothing that its
+# coefficient does not already cost.
+#
+# What is held is the rank-local assembled RHS_visc, added to RHS before the global assembly as
+# it always was. The energy slot of the energy-consistent DynSGS-MHD (:dsgs_thermal_energy,
+# SGS.jl) is the exception. Of its three parts — the diffusion of the internal energy, the heat Q
+# and the work
+#     W = u·R_ρu − ½|u|²R_ρ + B·R_B + ψR_ψ
+# that the other slots' terms do on the kinetic, magnetic and ψ energies — the first two are held
+# and W is taken again at every stage from the held rates R and the stage's own u, B, ψ. W is a
+# nodal product (u, B, ψ are nodal), so this costs a loop over the nodes and is exact: at every
+# stage the pressure sees nothing of the momentum and field diffusion, as it does when the block
+# is recomputed. With W held too it would see (u − uⁿ)·R, which is not small against p at low β.
+#
+# Stability (linear, degree-4 elements in 2D, CarpenterKennedy2N54; the viscous number is
+# μΔt/Δx² on the smallest gap between two nodes). Every stage: 0.42 up to a fast CFL number of
+# 1.2, 0.2 at 1.4. (1,): the diffusion is integrated by forward Euler, 0.18 (0.15 at CFL 1, 0.13
+# at 1.4). (1, 5): the amplification factor of the diffusion is 1 + z + b₅c₅z², b₅c₅ = 0.147,
+# close to the two-stage Chebyshev polynomial 1 + z + z²/8, and stable on the real axis to
+# |z| = 6.8 where the scheme itself reaches 4.7: 0.6 at every fast CFL number up to 1.6. Of the
+# pairs, (1, 5) is the widest ((1, 2): 0.59 to CFL 0.5, 0.27 at 1; (1, 3): 0.37; (1, 4): 0.23).
+# :dsgs_stab_cap must be set below these numbers.
+#
+# The sensor. The "legacy" sensor reads |R| = 1.5(1 − cᵢ)|∂ₜq| at stage i: 1.5|∂ₜq| at the first
+# stage, Σbᵢ·1.5(1 − cᵢ) = 0.75|∂ₜq| in the stage mean of any scheme of order ≥ 2 (Σbᵢcᵢ = ½).
+# The same coefficient needs :dsgs_C1 halved (the "residual" sensor, a residual at tⁿ, does not).
+# That is the leading order: R = −1.5(1 − cᵢ)∂ₜq + V with V the viscous tendency, which weighs
+# more at the later stages, so where the DynSGS is at work the five-stage mean is nearer 0.9
+# (problems/MHD/fluxEmergenceLeake2010/README.md: 0.6 C_1 reproduces the five-stage run best).
+#
+# The step clock. "The first stage of a step" cannot be read off `time` alone: the time loop
+# shortens a step to land on an output time, and the grid of the steps after it is shifted. The
+# time loop therefore stamps every step start (_visc_lag_step!, a callback added when the option
+# is on), and the DynSGS history is rotated there too. Where no stamp covers `time` — the
+# precompile warm-up, which runs without callbacks — the block is computed at every stage.
+# ================================================================================
+mutable struct ViscLag{TT}
+    owner::Any            # the params.RHS_visc it belongs to
+    R::Matrix{TT}         # the held right-hand side (energy slot without the work term)
+    stages::Vector{Int}   # :dsgs_stages
+    k::Int                # the stage of the step in progress
+    tstep::Float64        # start of the step in progress, stamped by the time loop (NaN: none)
+    theld::Float64        # start of the step R belongs to (NaN: none)
+    lwork::Bool           # the energy slot's work term is taken at every stage
+end
+const _VISC_LAG = Ref{Any}(nothing)
+
+function _visc_lag(params)
+    st = get(params.inputs, :dsgs_stages, nothing)
+    st === nothing && return nothing
+    c = _VISC_LAG[]
+    (c !== nothing && c.owner === params.RHS_visc) && return c
+    (params.VT == DSGS_MHD() && params.SD == NSD_2D()) ||
+        error(" :dsgs_stages is implemented for the 2D DSGS_MHD model only.")
+    params.RHS_visc isa Matrix ||
+        error(" :dsgs_stages is implemented for the CPU backend only.")
+    get(params.inputs, :ladapt, false) == true &&
+        error(" :dsgs_stages is not implemented with mesh adaptation (:ladapt).")
+    stages = try collect(Int, st) catch; Int[] end
+    (!isempty(stages) && stages[1] == 1 && all(diff(stages) .> 0)) ||
+        error(" :dsgs_stages must be a list of increasing stage numbers that starts with 1, e.g. (1, 5) (got ", st, ").")
+    c = ViscLag(params.RHS_visc, zeros(eltype(params.RHS_visc), size(params.RHS_visc)), stages, 0, NaN, NaN, false)
+    _VISC_LAG[] = c
+    return c
+end
+
+# The time loop's callback (TimeIntegrators.jl): a step starts at t.
+function _visc_lag_step!(params, t)
+    get(params.inputs, :lvisc, false) == true || return nothing
+    c = _visc_lag(params)
+    c === nothing || (c.tstep = Float64(t))
+    return nothing
+end
+
+# `time` is a stage of the step that was stamped (c_i ∈ [0, 1], and a step is never longer than Δt)
+_visc_lag_clock(c::ViscLag, time, Δt) = (time - c.tstep >= -1.0e-9*Δt) && (time - c.tstep <= 1.0001*Δt)
+# ... its first stage, with the DynSGS history not yet rotated there
+_visc_lag_newstep(c::ViscLag, time, thist, Δt) = (time - c.tstep <= 1.0e-9*Δt) && abs(time - thist) > 1.0e-9*Δt
+# ... a later stage, with a right-hand side of this step in store
+_visc_lag_held(c::ViscLag, time, thist, Δt) = (time - c.tstep > 1.0e-9*Δt) && c.theld == thist
+
+# A call past the stamped step (not before it: a new solve starts there), after the time loop has
+# begun to stamp: the block is computed at every stage, with the coefficient of the stage list.
+# Said once.
+const _VISC_LAG_WARNED = Ref{Bool}(false)
+function _visc_lag_lost(c::ViscLag, time, Δt)
+    (isnan(c.tstep) || time - c.tstep <= 1.0001*Δt || _VISC_LAG_WARNED[]) && return nothing
+    _VISC_LAG_WARNED[] = true
+    MPI.Comm_rank(MPI.COMM_WORLD) == 0 &&
+        @warn " :dsgs_stages: right-hand side called at t = $(time), outside the step the time loop stamped (from t = $(c.tstep)); the DynSGS block is computed at every stage there."
+    return nothing
+end
+
+# Count the stage (one right-hand side call per stage); true at a listed stage after the first.
+function _visc_lag_stage!(c::ViscLag, time, thist, Δt)
+    if time - c.tstep <= 1.0e-9*Δt
+        c.k = 1
+        return false
+    end
+    c.k += 1
+    return c.theld == thist && (c.k in c.stages)
+end
+
+@inline function _visc_lag_work(R::AbstractMatrix{TT}, q::AbstractMatrix, ip::Int) where {TT}
+    ρ = q[ip,1]; u = q[ip,2]/ρ; v = q[ip,3]/ρ; w = q[ip,5]/ρ
+    return u*R[ip,2] + v*R[ip,3] + w*R[ip,5] - TT(0.5)*(u*u + v*v + w*w)*R[ip,1] +
+           q[ip,6]*R[ip,6] + q[ip,7]*R[ip,7] + q[ip,8]*R[ip,8] + q[ip,9]*R[ip,9]
+end
+
+function _visc_lag_store!(c::ViscLag{TT}, RHS_visc::AbstractMatrix, q::AbstractMatrix, npoin::Int, thist, lwork::Bool) where {TT}
+    R = c.R
+    copyto!(R, RHS_visc)
+    c.lwork = lwork && size(R, 2) >= 9
+    if c.lwork
+        @inbounds for ip = 1:npoin
+            R[ip,4] -= _visc_lag_work(R, q, ip)      # the energy slot without the work term
+        end
+    end
+    c.theld = Float64(thist)
+    return nothing
+end
+
+function _visc_lag_apply!(RHS::AbstractMatrix, c::ViscLag{TT}, q::AbstractMatrix, npoin::Int, neqs::Int) where {TT}
+    R = c.R
+    @inbounds for ieq = 1:neqs
+        @simd for ip = 1:npoin
+            RHS[ip,ieq] += R[ip,ieq]
+        end
+    end
+    if c.lwork
+        @inbounds for ip = 1:npoin
+            RHS[ip,4] += _visc_lag_work(R, q, ip)    # ... and the work of the held rates on this stage's state
+        end
+    end
+    return nothing
+end
 
 function inviscid_rhs_el!(u, params,
                           connijk::Array{Int64,4},
@@ -1388,7 +1854,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                 dsgs_wt,
                                 params.mesh.connijk, params.mesh.Δx,
                                 Int(nelem), Int(ngl);
-                                CR   = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_CR,   1.0)),
+                                C1   = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_C1,   1.0)),
                                 Cmax = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_Cmax, 0.5)),
                                 Cmin = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_Cmin, 0.0)),
                                 cutoff = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_cutoff, 0.0)),
@@ -1423,7 +1889,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                           params.mesh.connijk, params.mesh.Δx,
                                           TT(get(params.inputs, :dsgs_gamma, 5.0/3.0)),
                                           TT(get(params.inputs, :dsgs_Prt,   0.7)),
-                                          TT(get(params.inputs, :dsgs_CR,    1.0)),
+                                          TT(get(params.inputs, :dsgs_C1,    1.0)),
                                           TT(get(params.inputs, :dsgs_Cmax,    0.5)),
                                           TT(get(params.inputs, :dsgs_Cl,    0.0)),
                                           get_mpi_comm(),
@@ -1443,7 +1909,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                     params.mesh.connijk, params.mesh.Δx,
                                     TT(get(params.inputs, :dsgs_gamma, 5.0/3.0)),
                                     TT(get(params.inputs, :dsgs_Prt,   0.7)),
-                                    TT(get(params.inputs, :dsgs_CR,    1.0)),
+                                    TT(get(params.inputs, :dsgs_C1,    1.0)),
                                     TT(get(params.inputs, :dsgs_Cmax,    0.5)),
                                     get_mpi_comm(),
                                     Int(nelem), Int(ngl);
@@ -1454,7 +1920,9 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                     lconserved    = get(params.inputs, :dsgs_conserved, false),
                                     Cmin            = TT(get(params.inputs, :dsgs_Cmin, 0.0)),
                                     cutoff          = TT(get(params.inputs, :dsgs_cutoff, 0.0)),
-                                    lnazarov_energy = get(params.inputs, :dsgs_nazarov_energy, false))
+                                    lnazarov_energy = get(params.inputs, :dsgs_nazarov_energy, false),
+                                    lfast_floors    = get(params.inputs, :dsgs_fast_floors, false)::Bool,
+                                    lthermal        = get(params.inputs, :dsgs_thermal_residual, false)::Bool)
             broadcast_dsgs_to_nodes!(params.μ_dsgs_pnode, params.μ_dsgs,
                                      params.mesh.connijk,
                                      Int(nelem), Int(ngl), SD)
@@ -1519,15 +1987,10 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
     dsgs_ref_weight[]   = false
     dsgs_nodal_rho[]    = false
     dsgs_split_energy[] = false
+    dsgs_thermal_energy[] = false
 
     if params.VT == DSGS_MHD()
         TT = eltype(params.μ_dsgs)
-        # TEMPORARY EXPERIMENT (JEXPRESSO_DSGS_FREEZE=1): evaluate the
-        # coefficient ONCE per step, at the step start (τ = 0, where the
-        # residual's time derivative is the BDF2 of committed states), and
-        # hold it through the RK stages. Not for commit.
-        _dsgs_recompute = !(get(ENV, "JEXPRESSO_DSGS_FREEZE", "") == "1" && params.dsgs_stage[])
-
         # Nodal-density scaling of the momentum/energy coefficients, read by
         # SGS_diffusion(::DSGS_MHD) inside the assembly below.
         dsgs_nodal_rho[] = get(params.inputs, :dsgs_nodal_rho, false) && !get(params.inputs, :dsgs_conserved, false)
@@ -1541,9 +2004,32 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
             (get(params.inputs, :dsgs_nazarov_energy, false) || get(params.inputs, :dsgs_conserved_prandtl, false))
 
         lnodal_mhd2d = get(params.inputs, :ldsgs_nodal, false)
-        if _dsgs_recompute
+        (lnodal_mhd2d && (get(params.inputs, :mhd_dissipation, nothing) !== nothing ||
+                          get(params.inputs, :mhd_anomalous_eta, nothing) !== nothing)) &&
+            error(" :mhd_dissipation and :mhd_anomalous_eta are implemented for the element form of DSGS_MHD only (not :ldsgs_nodal).")
+        # Energy-consistent DynSGS (SGS.jl, dsgs_thermal_energy): the case's user_primitives!
+        # reads the Ref to put the thermal departure in slot 4; _dsgs_energy_consistent_2d!
+        # below adds the work of the other slots and the dissipated heat.
+        dsgs_thermal_energy[] = get(params.inputs, :dsgs_thermal_energy, false)::Bool
+        let h = get(params.inputs, :dsgs_heating, 1.0)
+            dsgs_heat_shock[]   = h isa AbstractString && lowercase(h) == "shock"
+            dsgs_heat_viscous[] = h isa AbstractString && lowercase(h) == "viscous"
+            dsgs_heat_factor[]  = h isa Number ? Float64(h) : 1.0
+            (h isa Number || dsgs_heat_shock[] || dsgs_heat_viscous[]) ||
+                error(" :dsgs_heating must be a number (the fraction of the dissipated heat kept), \"shock\" or \"viscous\" (got ", h, ").")
+        end
+        dsgs_thermal_energy[] && (lnodal_mhd2d || dsgs_split_energy[] || !get(params.inputs, :dsgs_conserved, false)) &&
+            error(" :dsgs_thermal_energy needs the conserved element form of DSGS_MHD (:dsgs_conserved => true, ",
+                  ":ldsgs_nodal => false) without the split energy flux (:dsgs_nazarov_energy => false).")
         dsgs_qA, dsgs_qB, dsgs_wt = _dsgs_stencil(params, TT)
-        dsgs_rhs = _dsgs_residual_rhs!(u, params, SD)
+        # :dsgs_stages, a listed stage after the first (rhs!): the coefficient of the step is kept
+        # (the kernel returns at once, _DSGS_FROZEN), so its sensor is not evaluated, and the
+        # explicit ν, η are the step's, which that coefficient contains
+        lheld = _DSGS_HELD[]
+        # (the sections below are timed with JEXPRESSO_ALLOC_SUMMARY=1, under viscous_rhs_el)
+        dsgs_rhs = lheld ? params.dsgs_rhs_res :
+                   @timeit_debug JEXPRESSO_TIMER "dsgs: residual rhs" _dsgs_residual_rhs!(u, params, SD)
+        νphys2d = nothing; ηphys2d = nothing     # the explicit ν, η of the element form (below)
         if lnodal_mhd2d
             # Nodal (Dao & Nazarov) form: ν at every node (SGS.jl); the
             # element loop interpolates it, no broadcast.
@@ -1558,7 +2044,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                           params.mesh.connijk, params.mesh.Δelem,
                                           TT(get(params.inputs, :dsgs_gamma, 5.0/3.0)),
                                           TT(get(params.inputs, :dsgs_Prt,   0.7)),
-                                          TT(get(params.inputs, :dsgs_CR,    1.0)),
+                                          TT(get(params.inputs, :dsgs_C1,    1.0)),
                                           TT(get(params.inputs, :dsgs_Cmax,    0.5)),
                                           TT(get(params.inputs, :dsgs_Cl,    0.0)),
                                           get_mpi_comm(),
@@ -1570,7 +2056,8 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                           lnazarov_energy = get(params.inputs, :dsgs_nazarov_energy, false) ||
                                                             get(params.inputs, :dsgs_conserved_prandtl, false))
         else
-            compute_dsgs_viscosity!(params.μ_dsgs, DSGS_MHD(), SD,
+            νphys2d, ηphys2d = @timeit_debug JEXPRESSO_TIMER "dsgs: explicit nu, eta" _mhd_dissipation_2d(params, TT; held = lheld)
+            @timeit_debug JEXPRESSO_TIMER "dsgs: coefficient" compute_dsgs_viscosity!(params.μ_dsgs, DSGS_MHD(), SD,
                                     params.uaux, dsgs_qA, dsgs_qB,
                                     dsgs_rhs, params.ω, params.metrics.Je, params.visc_coeff,
                                     params.dsgs_avg, params.dsgs_denom,
@@ -1579,7 +2066,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                     params.mesh.connijk, params.mesh.Δelem,
                                     TT(get(params.inputs, :dsgs_gamma, 5.0/3.0)),
                                     TT(get(params.inputs, :dsgs_Prt,   0.7)),
-                                    TT(get(params.inputs, :dsgs_CR,    1.0)),
+                                    TT(get(params.inputs, :dsgs_C1,    1.0)),
                                     TT(get(params.inputs, :dsgs_Cmax,    0.5)),
                                     get_mpi_comm(),
                                     Int(params.mesh.nelem), Int(params.mesh.ngl);
@@ -1591,15 +2078,40 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                     Cmin            = TT(get(params.inputs, :dsgs_Cmin, 0.0)),
                                     cutoff          = TT(get(params.inputs, :dsgs_cutoff, 0.0)),
                                     lnazarov_energy = get(params.inputs, :dsgs_nazarov_energy, false) ||
-                                                      get(params.inputs, :dsgs_conserved_prandtl, false))
+                                                      get(params.inputs, :dsgs_conserved_prandtl, false),
+                                    lfast_floors    = get(params.inputs, :dsgs_fast_floors, false)::Bool,
+                                    lthermal        = get(params.inputs, :dsgs_thermal_residual, false)::Bool,
+                                    linduction      = get(params.inputs, :dsgs_induction_sensor, false)::Bool,
+                                    lflowcap        = get(params.inputs, :dsgs_eta_flow_cap, false)::Bool,
+                                    stab            = TT(get(params.inputs, :dsgs_stab_cap, 0.0)),
+                                    Δgap            = get(params.inputs, :dsgs_stab_cap, 0.0) > 0 ? _dsgs_elem_gap(params.mesh, TT) : nothing,
+                                    Δt              = TT(_dt_now(params)),
+                                    νphys = νphys2d, ηphys = ηphys2d,
+                                    rhosens = _dsgs_rho_sensor(params.inputs, TT),
+                                    qref    = dsgs_ref_weight[] ? qe : nothing)
             broadcast_dsgs_to_nodes!(params.μ_dsgs_pnode, params.μ_dsgs,
                                      params.mesh.connijk,
                                      Int(params.mesh.nelem),
                                      Int(params.mesh.ngl), SD)
         end
-        end
 
-        _viscous_rhs_el_2d_dsgs!(params.uaux, qe, params.uprimitive,
+        # :dsgs_curl_resistivity: the in-plane field is diffused by the
+        # divergence-preserving curl form (SGS.jl, _dsgs_curl_resistive_2d!)
+        # instead of the component Laplacian, whose coefficient is set aside here
+        # and restored after the assembly.
+        lcurlB = get(params.inputs, :dsgs_curl_resistivity, false)::Bool
+        lcurlB && lnodal_mhd2d &&
+            error(" :dsgs_curl_resistivity needs the element form of DSGS_MHD (:ldsgs_nodal => false).")
+        nelemB = Int(params.mesh.nelem)
+        ηcurl  = lcurlB ? _dsgs_curl_buffer(TT, nelemB) : _DSGS_CURL_EMPTY
+        if lcurlB
+            for ie = 1:nelemB
+                ηcurl[ie] = params.μ_dsgs[ie,6]
+                params.μ_dsgs[ie,6] = zero(TT)
+                params.μ_dsgs[ie,7] = zero(TT)
+            end
+        end
+        @timeit_debug JEXPRESSO_TIMER "dsgs: diffusion operator" _viscous_rhs_el_2d_dsgs!(params.uaux, qe, params.uprimitive,
                                  params.rhs_diffξ_el, params.rhs_diffη_el,
                                  params.rhs_diff_el,
                                  params.visc_coeff_dsgs, params.μ_dsgs,
@@ -1615,6 +2127,72 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                  DSGS_MHD();
                                  μ_pnode = lnodal_mhd2d ? params.μ_dsgs_pnode : nothing,
                                  μloc    = params.dsgs_μloc)
+        # :dsgs_velocity_viscosity: the contributions of ρu, ρv, ρw are replaced by those of a
+        # viscosity on the velocity and of the momentum the mass diffusion carries (SGS.jl,
+        # _dsgs_velocity_viscosity_2d!); the energy slot below returns what that stress dissipates
+        lvelvisc = get(params.inputs, :dsgs_velocity_viscosity, false)::Bool
+        # :dsgs_velocity_weight => "node": the stress weighs each node with its own density, up to what the
+        # element's lightest node can take at the stability limit of :dsgs_stab_cap (SGS.jl, _dsgs_scap)
+        μstab_el = nothing
+        if lvelvisc && get(params.inputs, :dsgs_velocity_weight, "smin")::String == "node"
+            stabv = TT(get(params.inputs, :dsgs_stab_cap, 0.0))
+            (stabv > zero(TT) && _dt_now(params) > 0) ||
+                error(" :dsgs_velocity_weight => \"node\" needs :dsgs_stab_cap > 0 (the stability limit it holds the lightest node to).")
+            μstab_el = _dsgs_elem_mustab(params.mesh, TT, stabv, TT(_dt_now(params)))
+        end
+        if lvelvisc
+            (lnodal_mhd2d || !dsgs_ref_weight[] || !dsgs_thermal_energy[]) &&
+                error(" :dsgs_velocity_viscosity needs the reference-weighted conserved element form of DSGS_MHD with the ",
+                      "energy-consistent slot (:dsgs_conserved, :dsgs_ref_weight, :dsgs_thermal_energy => true; :ldsgs_nodal => false).")
+            lchk = !_DSGS_VELVISC_CHECKED[]
+            verr, vref, serr, sref = @timeit_debug JEXPRESSO_TIMER "dsgs: velocity viscosity" _dsgs_velocity_viscosity_2d!(params.rhs_diff_el, params.μ_dsgs, params.uaux, qe,
+                                        params.mesh.connijk, params.ω, params.basis.dψ, params.metrics.Je,
+                                        params.metrics.dξdx, params.metrics.dξdy,
+                                        params.metrics.dηdx, params.metrics.dηdy,
+                                        nelemB, Int(params.mesh.ngl); check = lchk, μstab = μstab_el)
+            if lchk && vref > 0
+                verr <= 1.0e-9*vref ||
+                    error(" :dsgs_velocity_viscosity: the mass flux rebuilt from the state differs from the one assembled (", verr,
+                          " against ", vref, "): the case's user_primitives! is not the reference-weighted (q − q_e)/ρ_e this option assumes.")
+                serr <= 1.0e-9*sref ||
+                    error(" :dsgs_velocity_viscosity: where ρ/ρ_e is uniform the stress on the velocity differs from the diffusion of ρv/ρ_e it replaces (",
+                          serr, " against ", sref, ").")
+                _DSGS_VELVISC_CHECKED[] = true
+                MPI.Comm_rank(get_mpi_comm()) == 0 &&
+                    println(" # DynSGS viscosity on the velocity (:dsgs_velocity_viscosity), rank 0: the mass slot's flux is reproduced to ",
+                            round(Float64(verr/vref), sigdigits = 2), " of its largest contribution",
+                            μstab_el === nothing ? "" : "; node weight (:dsgs_velocity_weight)", "; where ρ/ρ_e is uniform the stress ",
+                            sref > 0 ? string("equals the one it replaces to ", round(Float64(serr/sref), sigdigits = 2)) :
+                                       "could not be compared (no such element with a flow)")
+            elseif lchk
+                # (a rank whose mass slot has no flux yet: try again at the next call, 200 times at most)
+                _DSGS_VELVISC_TRIES[] += 1
+                _DSGS_VELVISC_TRIES[] >= 200 && (_DSGS_VELVISC_CHECKED[] = true)
+            end
+        end
+        if lcurlB
+            # restore the coefficient of the in-plane field (output, and a
+            # coefficient held by :dsgs_freeze_stage), then add the curl term
+            for ie = 1:nelemB
+                params.μ_dsgs[ie,6] = ηcurl[ie]
+                params.μ_dsgs[ie,7] = ηcurl[ie]
+            end
+            @timeit_debug JEXPRESSO_TIMER "dsgs: curl resistivity" _dsgs_curl_resistive_2d!(params.rhs_diff_el, params.RHS_visc, ηcurl, params.uaux, qe,
+                                     params.mesh.connijk, params.ω, params.basis.dψ, params.metrics.Je,
+                                     params.metrics.dξdx, params.metrics.dξdy,
+                                     params.metrics.dηdx, params.metrics.dηdy,
+                                     params.g_dss_cache, Int(params.neqs), nelemB,
+                                     Int(params.mesh.ngl), Int(params.mesh.npoin),
+                                     _dsgs_curl_wall_mask(params.mesh))
+        end
+        if dsgs_thermal_energy[]
+            @timeit_debug JEXPRESSO_TIMER "dsgs: energy slot" _dsgs_energy_consistent_2d!(params.rhs_diff_el, params.μ_dsgs, params.uaux, qe,
+                                        params.mesh.connijk, params.ω, params.basis.dψ, params.metrics.Je,
+                                        params.metrics.dξdx, params.metrics.dξdy,
+                                        params.metrics.dηdx, params.metrics.dηdy,
+                                        nelemB, Int(params.mesh.ngl), lcurlB;
+                                        νphys = νphys2d, ηphys = ηphys2d, lvel = lvelvisc, μstab = μstab_el)
+        end
         return
     end
 
@@ -1642,7 +2220,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                           dsgs_wt,
                                           params.mesh.connijk, params.mesh.Δelem,
                                           g_TT, hmin_TT,
-                                          TT(get(params.inputs, :dsgs_CR,   1.0)),
+                                          TT(get(params.inputs, :dsgs_C1,   1.0)),
                                           TT(get(params.inputs, :dsgs_Cmax, 0.5)),
                                           TT(get(params.inputs, :dsgs_Cl,   0.0)),
                                           get_mpi_comm(),
@@ -1658,7 +2236,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                     dsgs_wt,
                                     params.mesh.connijk, params.mesh.Δelem,
                                     g_TT, hmin_TT,
-                                    TT(get(params.inputs, :dsgs_CR,   1.0)),
+                                    TT(get(params.inputs, :dsgs_C1,   1.0)),
                                     TT(get(params.inputs, :dsgs_Cmax, 0.5)),
                                     get_mpi_comm(),
                                     Int(params.mesh.nelem), Int(params.mesh.ngl);
@@ -1714,7 +2292,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                           dsgs_wt,
                                           params.mesh.connijk, params.mesh.Δelem,
                                           PHYS_CONST, Pr_TT,
-                                          TT(get(params.inputs, :dsgs_CR, 1.0)),
+                                          TT(get(params.inputs, :dsgs_C1, 1.0)),
                                           TT(get(params.inputs, :dsgs_Cmax, 0.5)),
                                           TT(get(params.inputs, :dsgs_Cl, 0.0)),
                                           get_mpi_comm(),
@@ -1732,7 +2310,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                     params.mesh.connijk, params.mesh.Δelem,
                                     PHYS_CONST, Pr_TT,
                                     Int(params.mesh.nelem), Int(params.mesh.ngl);
-                                    CR   = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_CR,   1.0)),
+                                    C1   = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_C1,   1.0)),
                                     Cmax = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_Cmax, 0.5)),
                                     Cmin = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_Cmin, 0.0)),
                                     cutoff = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_cutoff, 0.0)),
@@ -2088,6 +2666,108 @@ end
 
 
 function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}, SD::NSD_3D)
+    # 3D GLM-MHD DynSGS (compute_dsgs_viscosity!(::DSGS_MHD, ::NSD_3D) in
+    # SGS.jl): element form, conserved variables, plus the case's explicit
+    # kinematic viscosity and magnetic diffusivity (:mhd_dissipation, a
+    # function (x, y, z) -> (ν, η) evaluated once at the element centroids).
+    # Assembled through the same Laplacian-per-slot barrier as the θ kernel.
+    #
+    # Reference-weighted operator (:dsgs_ref_weight, SGS.jl; conserved form only): slots
+    # 1-5 diffused as ∇·(μ ρ_e ∇((q − q_e)/ρ_e)), the weight ρ_e read by the 3D
+    # _expansion_visc! from the spare slot neqs+1 of uprimitive, where the case's
+    # user_primitives! puts it. Set on every call, for every 3D viscous path: a 2D case
+    # run earlier in the same session may have left the Ref on.
+    dsgs_ref_weight[] = params.VT == DSGS_MHD() && get(params.inputs, :dsgs_ref_weight, false) &&
+                        get(params.inputs, :dsgs_conserved, false)
+    # Split energy flux (:dsgs_nazarov_energy, SGS.jl dsgs_split_energy; conserved form only),
+    # as 2D: the case's user_primitives! puts the non-thermal energy departure in slot 4 and
+    # the thermal one in the spare slot neqs+2; the 3D _expansion_visc! diffuses the first
+    # with the ρu slot's coefficient (so that the kinetic and magnetic energy fluxes of E are
+    # those of the ρv and B Laplacians) and the second with slot 4's (γ(γ−1)/Pr_t on the
+    # residual viscosity, compute_dsgs_viscosity!(::DSGS_MHD, ::NSD_3D)).
+    lsplit3d = params.VT == DSGS_MHD() && get(params.inputs, :dsgs_conserved, false) &&
+               (get(params.inputs, :dsgs_nazarov_energy, false) || get(params.inputs, :dsgs_conserved_prandtl, false))
+    dsgs_split_energy[] = lsplit3d
+    if params.VT == DSGS_MHD()
+        TT = eltype(params.μ_dsgs)
+        # the 2D-only nodal-ρ switch read by the MHD user_primitives! must stay off
+        dsgs_nodal_rho[]    = false
+        # Energy-consistent DynSGS (:dsgs_thermal_energy, as 2D: the case's user_primitives! puts the
+        # thermal departure in slot 4, _dsgs_energy_consistent_3d! below adds the work of the other
+        # slots and the heat): the conserved form with the reference weight, without the split flux.
+        dsgs_thermal_energy[] = get(params.inputs, :dsgs_thermal_energy, false)::Bool
+        if dsgs_thermal_energy[]
+            (dsgs_ref_weight[] && !lsplit3d) ||
+                error(" :dsgs_thermal_energy in 3D needs the reference-weighted conserved form (:dsgs_conserved, ",
+                      ":dsgs_ref_weight => true) without the split energy flux (:dsgs_nazarov_energy => false).")
+            let h = get(params.inputs, :dsgs_heating, 1.0)
+                dsgs_heat_shock[]   = h isa AbstractString && lowercase(h) == "shock"
+                dsgs_heat_viscous[] = h isa AbstractString && lowercase(h) == "viscous"
+                dsgs_heat_factor[]  = h isa Number ? Float64(h) : 1.0
+                (h isa Number || dsgs_heat_shock[] || dsgs_heat_viscous[]) ||
+                    error(" :dsgs_heating must be a number (the fraction of the dissipated heat kept), \"shock\" or \"viscous\" (got ", h, ").")
+            end
+        end
+        dsgs_qA, dsgs_qB, dsgs_wt = _dsgs_stencil(params, TT)
+        dsgs_rhs = _dsgs_residual_rhs!(u, params, SD)
+        νphys, ηphys = _mhd_dissipation_3d(params, TT)
+        lstab3d = get(params.inputs, :dsgs_stab_cap, 0.0) > 0
+        compute_dsgs_viscosity!(params.μ_dsgs, DSGS_MHD(), SD,
+                                params.uaux, dsgs_qA, dsgs_qB,
+                                dsgs_rhs, params.ω, params.metrics.Je, params.visc_coeff,
+                                params.dsgs_avg, params.dsgs_denom,
+                                params.dsgs_avg_e, params.dsgs_den_e,
+                                dsgs_wt,
+                                params.mesh.connijk, params.mesh.Δelem,
+                                TT(get(params.inputs, :dsgs_gamma, 5.0/3.0)),
+                                TT(get(params.inputs, :dsgs_Cmax,  0.5)),
+                                get_mpi_comm(),
+                                Int(params.mesh.nelem), Int(params.mesh.ngl);
+                                C1            = TT(get(params.inputs, :dsgs_C1, 1.0)),
+                                lglobal_norms = params.dsgs_global_norms,
+                                llocal_norms  = params.dsgs_local_norms,
+                                local_rel     = TT(get(params.inputs, :dsgs_local_rel, 1.0)),
+                                lconserved    = get(params.inputs, :dsgs_conserved, false),
+                                Cmin          = TT(get(params.inputs, :dsgs_Cmin, 0.0)),
+                                cutoff        = TT(get(params.inputs, :dsgs_cutoff, 0.0)),
+                                lfast_floors  = get(params.inputs, :dsgs_fast_floors, false)::Bool,
+                                lthermal      = get(params.inputs, :dsgs_thermal_residual, false)::Bool,
+                                linduction    = get(params.inputs, :dsgs_induction_sensor, false)::Bool,
+                                stab          = TT(get(params.inputs, :dsgs_stab_cap, 0.0)),
+                                Δgap          = lstab3d ? _dsgs_elem_gap(params.mesh, TT) : nothing,
+                                Δt            = TT(_dt_now(params)),
+                                lnazarov_energy = lsplit3d,
+                                Pr_t          = TT(get(params.inputs, :dsgs_Prt, 0.7)),
+                                νphys = νphys, ηphys = ηphys)
+        broadcast_dsgs_to_nodes!(params.μ_dsgs_pnode, params.μ_dsgs,
+                                 params.mesh.connijk,
+                                 Int(params.mesh.nelem),
+                                 Int(params.mesh.ngl), SD)
+        _viscous_rhs_el_3d_dsgs!(params.uaux, qe, params.uprimitive,
+                                 params.rhs_diffξ_el, params.rhs_diffη_el, params.rhs_diffζ_el,
+                                 params.rhs_diff_el,
+                                 params.visc_coeff_dsgs, params.μ_dsgs, params.ω,
+                                 Int64(params.mesh.ngl), params.basis.dψ, params.metrics.Je,
+                                 params.metrics.dξdx, params.metrics.dξdy, params.metrics.dξdz,
+                                 params.metrics.dηdx, params.metrics.dηdy, params.metrics.dηdz,
+                                 params.metrics.dζdx, params.metrics.dζdy, params.metrics.dζdz,
+                                 params.rhs_el, params.mesh.connijk,
+                                 params.mesh.coords, params.mesh.poin_in_bdy_face,
+                                 params.mesh.elem_to_face, params.mesh.bdy_face_type,
+                                 Int64(params.mesh.nelem), Int64(params.neqs),
+                                 connijk, params.QT, params.AD, params.SOL_VARS_TYPE)
+        if dsgs_thermal_energy[]
+            _dsgs_energy_consistent_3d!(params.rhs_diff_el, params.μ_dsgs, params.uaux, qe,
+                                        params.mesh.connijk, params.ω, params.basis.dψ, params.metrics.Je,
+                                        params.metrics.dξdx, params.metrics.dξdy, params.metrics.dξdz,
+                                        params.metrics.dηdx, params.metrics.dηdy, params.metrics.dηdz,
+                                        params.metrics.dζdx, params.metrics.dζdy, params.metrics.dζdz,
+                                        Int(params.mesh.nelem), Int(params.mesh.ngl);
+                                        νphys = νphys, ηphys = ηphys)
+        end
+        return
+    end
+
     # Marras-style Dynamic SGS in 3D. Same three steps as the 2D branch of
     # viscous_rhs_el!(NSD_2D): fill the per-element, per-equation μ_dsgs
     # from the element residual, broadcast it to the nodes for the output,
@@ -2113,7 +2793,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                 params.mesh.connijk, params.mesh.Δelem,
                                 PHYS_CONST, Pr_TT,
                                 Int(params.mesh.nelem), Int(params.mesh.ngl);
-                                CR   = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_CR,   1.0)),
+                                C1   = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_C1,   1.0)),
                                 Cmax = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_Cmax, 0.5)),
                                 Cmin = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_Cmin, 0.0)),
                                 cutoff = eltype(params.μ_dsgs)(get(params.inputs, :dsgs_cutoff, 0.0)),
@@ -2162,6 +2842,192 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                         params.mesh.ad_lvl, connijk, Float64(params.mesh.Δeffective_l),
                         params.QT, params.VT, SD, params.AD, params.SOL_VARS_TYPE,
                         params.sgs, params.mp)
+end
+
+# Per-element explicit (ν, η) of a visco-resistive 3D MHD case, from its
+# :mhd_dissipation function (x, y, z) -> (ν, η) at the element centroids,
+# built once per mesh and cached (the coefficients are static). Returns
+# (nothing, nothing) when the deck has no :mhd_dissipation.
+const _MHD_DISS_CACHE = Ref{Any}(nothing)
+function _mhd_dissipation_3d(params, ::Type{TT}) where {TT}
+    f = get(params.inputs, :mhd_dissipation, nothing)
+    f === nothing && return nothing, nothing
+    c = _MHD_DISS_CACHE[]
+    nelem = Int(params.mesh.nelem)
+    if c === nothing || c[1] !== params.mesh || length(c[2]) != nelem
+        ngl = Int(params.mesh.ngl)
+        νe = zeros(TT, nelem); ηe = zeros(TT, nelem)
+        _mhd_fill_dissipation!(νe, ηe, f, params.mesh.connijk, params.mesh.coords, nelem, ngl)
+        c = (params.mesh, νe, ηe)
+        _MHD_DISS_CACHE[] = c
+    end
+    return c[2], c[3]
+end
+
+# The wall nodes of the curl-form resistivity (E = 0 there; SGS.jl, _dsgs_curl_resistive_2d!):
+# the nodes of the non-periodic boundary edges of this rank's mesh, cached per mesh.
+# :dsgs_stab_cap: the smallest gap between two adjacent LGL nodes of each element, the length of
+# the explicit diffusion limit μ Δt/Δx² (cached per mesh).
+const _DSGS_ELEM_GAP = Ref{Any}(nothing)
+# :dsgs_rho_sensor => (a₀, a₁, C) or nothing (SGS.jl): the tuple in the kernel's float type
+@inline function _dsgs_rho_sensor(inputs, ::Type{TT}) where {TT}
+    r = get(inputs, :dsgs_rho_sensor, nothing)
+    r === nothing && return nothing
+    return (TT(r[1]), TT(r[2]), TT(r[3]))
+end
+# stab·Δx²/Δt per element, Δx its smallest LGL gap: the diffusivity :dsgs_stab_cap holds the DynSGS
+# coefficient to (SGS.jl), for :dsgs_velocity_weight => "node". Kept between calls.
+const _DSGS_ELEM_MUSTAB = Ref{Any}(nothing)
+function _dsgs_elem_mustab(mesh, ::Type{TT}, stab::TT, Δt::TT) where {TT}
+    c = _DSGS_ELEM_MUSTAB[]
+    (c !== nothing && c[1] === mesh && c[2] == stab && c[3] == Δt && length(c[4]) == Int(mesh.nelem)) && return c[4]::Vector{TT}
+    g = _dsgs_elem_gap(mesh, TT)
+    m = Vector{TT}(undef, length(g))
+    @inbounds for ie in eachindex(g)
+        m[ie] = stab*g[ie]*g[ie]/Δt
+    end
+    _DSGS_ELEM_MUSTAB[] = (mesh, stab, Δt, m)
+    return m
+end
+function _dsgs_elem_gap(mesh, ::Type{TT}) where {TT}
+    c = _DSGS_ELEM_GAP[]
+    nelem = Int(mesh.nelem)
+    (c !== nothing && c[1] === mesh && length(c[2]) == nelem) && return c[2]::Vector{TT}
+    g = size(mesh.connijk, 4) > 1 ? _dsgs_fill_elem_gap_3d(mesh.connijk, mesh.coords, nelem, Int(mesh.ngl), TT) :
+                                     _dsgs_fill_elem_gap(mesh.connijk, mesh.coords, nelem, Int(mesh.ngl), TT)
+    _DSGS_ELEM_GAP[] = (mesh, g)
+    return g
+end
+function _dsgs_fill_elem_gap_3d(connijk, coords, nelem::Int, ngl::Int, ::Type{TT}) where {TT}
+    g = fill(TT(Inf), nelem)
+    dist(a, b) = TT(sqrt((coords[1,b] - coords[1,a])^2 + (coords[2,b] - coords[2,a])^2 + (coords[3,b] - coords[3,a])^2))
+    @inbounds for ie = 1:nelem, k = 1:ngl, j = 1:ngl, i = 1:ngl
+        ip = connijk[ie,i,j,k]
+        i < ngl && (g[ie] = min(g[ie], dist(ip, connijk[ie,i+1,j,k])))
+        j < ngl && (g[ie] = min(g[ie], dist(ip, connijk[ie,i,j+1,k])))
+        k < ngl && (g[ie] = min(g[ie], dist(ip, connijk[ie,i,j,k+1])))
+    end
+    return g
+end
+function _dsgs_fill_elem_gap(connijk, coords, nelem::Int, ngl::Int, ::Type{TT}) where {TT}
+    g = fill(TT(Inf), nelem)
+    @inbounds for ie = 1:nelem, j = 1:ngl, i = 1:ngl
+        ip = connijk[ie,i,j,1]
+        if i < ngl
+            iq = connijk[ie,i+1,j,1]
+            g[ie] = min(g[ie], TT(hypot(coords[1,iq] - coords[1,ip], coords[2,iq] - coords[2,ip])))
+        end
+        if j < ngl
+            iq = connijk[ie,i,j+1,1]
+            g[ie] = min(g[ie], TT(hypot(coords[1,iq] - coords[1,ip], coords[2,iq] - coords[2,ip])))
+        end
+    end
+    return g
+end
+
+const _DSGS_CURL_WALL = Ref{Any}(nothing)
+function _dsgs_curl_wall_mask(mesh)
+    c = _DSGS_CURL_WALL[]
+    npoin = Int(mesh.npoin)
+    (c !== nothing && c[1] === mesh && length(c[2]) == npoin) && return c[2]::Vector{Bool}
+    wall = falses(npoin)
+    nb = mesh.nedges_bdy
+    if !(nb === missing) && nb > 0 && size(mesh.poin_in_bdy_edge, 1) >= nb
+        for iedge = 1:Int(nb)
+            startswith(String(mesh.bdy_edge_type[iedge]), "periodic") && continue
+            for igl = 1:Int(mesh.ngl)
+                ip = Int(mesh.poin_in_bdy_edge[iedge, igl])
+                1 <= ip <= npoin && (wall[ip] = true)
+            end
+        end
+    end
+    m = Vector{Bool}(wall)
+    _DSGS_CURL_WALL[] = (mesh, m)
+    nall = MPI.Allreduce(count(m), +, MPI.COMM_WORLD)      # every rank builds its mask in the same RHS call
+    if MPI.Comm_rank(MPI.COMM_WORLD) == 0
+        println(" # :dsgs_curl_resistivity: resistive E = 0 on ", nall, " wall nodes (summed over ranks)")
+        flush(stdout)
+    end
+    return m
+end
+
+# Per-element coefficient of the in-plane field set aside by :dsgs_curl_resistivity
+# (viscous_rhs_el!, NSD_2D), one buffer reused across calls.
+const _DSGS_CURL_BUF   = Ref{Any}(nothing)
+const _DSGS_CURL_EMPTY = Float64[]
+function _dsgs_curl_buffer(::Type{TT}, n::Int) where {TT}
+    b = _DSGS_CURL_BUF[]
+    if !(b isa Vector{TT}) || length(b) != n
+        b = zeros(TT, n)
+        _DSGS_CURL_BUF[] = b
+    end
+    return b::Vector{TT}
+end
+
+# 2D counterpart: the static (ν, η) of :mhd_dissipation, a function (x, y) -> (ν, η)
+# evaluated once at the element centroids and cached, plus, with
+# :mhd_anomalous_eta => (η₀, j_crit), the current-dependent anomalous diffusivity
+# η₀ max(0, |∇×B|/j_crit − 1) of the present state (SGS.jl, _mhd_anomalous_eta_2d!),
+# re-evaluated at every call. (nothing, nothing) when the deck sets neither.
+const _MHD_DISS2D_CACHE = Ref{Any}(nothing)
+const _MHD_ANOM_REPORTED = Ref{Bool}(false)
+function _mhd_dissipation_2d(params, ::Type{TT}; held::Bool=false) where {TT}
+    f  = get(params.inputs, :mhd_dissipation, nothing)
+    an = get(params.inputs, :mhd_anomalous_eta, nothing)
+    f === nothing && an === nothing && return nothing, nothing
+    nelem = Int(params.mesh.nelem)
+    ngl   = Int(params.mesh.ngl)
+    c = _MHD_DISS2D_CACHE[]
+    # held (:dsgs_stages, a listed stage after the first): what the last call returned
+    (held && c !== nothing && c[1] === params.mesh && length(c[2]) == nelem) &&
+        return c[2], (an === nothing ? c[3] : c[4])
+    if c === nothing || c[1] !== params.mesh || length(c[2]) != nelem
+        νe = zeros(TT, nelem); ηe = zeros(TT, nelem)
+        f === nothing || _mhd_fill_dissipation_2d!(νe, ηe, f, params.mesh.connijk, params.mesh.coords, nelem, ngl)
+        c = (params.mesh, νe, ηe, zeros(TT, nelem))
+        _MHD_DISS2D_CACHE[] = c
+        _MHD_ANOM_REPORTED[] = false
+    end
+    an === nothing && return c[2], c[3]
+    ηw = c[4]
+    copyto!(ηw, c[3])
+    nact = _mhd_anomalous_eta_2d!(ηw, params.uaux, params.mesh.connijk, params.basis.dψ,
+                                  params.metrics.dξdx, params.metrics.dξdy,
+                                  params.metrics.dηdx, params.metrics.dηdy,
+                                  nelem, ngl, TT(an[1]), TT(an[2]))
+    if nact > 0 && !_MHD_ANOM_REPORTED[]
+        _MHD_ANOM_REPORTED[] = true
+        println(" # anomalous resistivity (:mhd_anomalous_eta) active in ", nact, " element(s) on rank ",
+                MPI.Comm_rank(MPI.COMM_WORLD), " (first time; |∇×B| > j_crit = ", an[2], ")")
+        flush(stdout)
+    end
+    return c[2], ηw
+end
+
+function _mhd_fill_dissipation_2d!(νe, ηe, f, connijk, coords, nelem, ngl)
+    for ie = 1:nelem
+        xc = 0.0; yc = 0.0
+        for (i, j) in ((1,1), (ngl,1), (1,ngl), (ngl,ngl))
+            ip = connijk[ie,i,j,1]
+            xc += coords[1,ip]; yc += coords[2,ip]
+        end
+        ν, η = f(xc/4, yc/4)
+        νe[ie] = ν; ηe[ie] = η
+    end
+    return nothing
+end
+
+function _mhd_fill_dissipation!(νe, ηe, f, connijk, coords, nelem, ngl)
+    for ie = 1:nelem
+        xc = 0.0; yc = 0.0; zc = 0.0
+        for (i, j, k) in ((1,1,1), (ngl,1,1), (1,ngl,1), (ngl,ngl,1), (1,1,ngl), (ngl,1,ngl), (1,ngl,ngl), (ngl,ngl,ngl))
+            ip = connijk[ie,i,j,k]
+            xc += coords[1,ip]; yc += coords[2,ip]; zc += coords[3,ip]
+        end
+        ν, η = f(xc/8, yc/8, zc/8)
+        νe[ie] = ν; ηe[ie] = η
+    end
+    return nothing
 end
 
 function _viscous_rhs_el_3d!(uaux, qe, uprimitive,
@@ -2990,13 +3856,14 @@ function _expansion_visc!(rhs_diffξ_el, rhs_diffη_el,
     Δ2    = Δ^2
     micro = size(Tabs, 1)
 
-    # Determine if this is a momentum equation
-    is_u_momentum  = (ieq == 2)
-    is_v_momentum  = (ieq == 3)
+    # Conserved-form DynSGS: momentum takes the same ν∇q flux as every other slot.
+    lcons = get(inputs, :dsgs_conserved, false)::Bool
+    is_u_momentum  = (ieq == 2) && !lcons
+    is_v_momentum  = (ieq == 3) && !lcons
     is_temperature = (ieq == 4)
     # hoisted out of the point loop: a Dict lookup per quadrature point
     # boxes its result and allocates
-    add_tau_u = is_temperature && (inputs[:energy_equation] != "theta") && !get(inputs, :dsgs_conserved, false)
+    add_tau_u = is_temperature && (inputs[:energy_equation] != "theta") && !lcons
     
     for l = 1:ngl
         ωl = ω[l]
@@ -3803,6 +4670,22 @@ function _expansion_visc!(rhs_diffξ_el, rhs_diffη_el, rhs_diffζ_el,
                         dqdη += dψ[ii,l]*uprimitiveieq[k,ii,m,ieq]
                         dqdζ += dψ[ii,m]*uprimitiveieq[k,l,ii,ieq]
                     end
+                    # Split energy (dsgs_split_energy, set by the 3D viscous_rhs_el!): slot 4
+                    # holds the non-thermal energy departure, diffused with the ρu slot's
+                    # coefficient; the spare slot neqs+2 (the last) the thermal one, diffused
+                    # with slot 4's. Both carry the reference weight when it is on.
+                    lsplit = dsgs_split_energy[] && ieq == 4
+                    nth = size(uprimitiveieq, 4)            # neqs+2 (@turbo cannot index with `end`)
+                    dtdξ = 0.0
+                    dtdη = 0.0
+                    dtdζ = 0.0
+                    if lsplit
+                        @turbo for ii = 1:ngl
+                            dtdξ += dψ[ii,k]*uprimitiveieq[ii,l,m,nth]
+                            dtdη += dψ[ii,l]*uprimitiveieq[k,ii,m,nth]
+                            dtdζ += dψ[ii,m]*uprimitiveieq[k,l,ii,nth]
+                        end
+                    end
                     dξdx_klm = dξdx[iel,k,l,m]
                     dξdy_klm = dξdy[iel,k,l,m]
                     dξdz_klm = dξdz[iel,k,l,m]
@@ -3815,14 +4698,21 @@ function _expansion_visc!(rhs_diffξ_el, rhs_diffη_el, rhs_diffζ_el,
                     dζdy_klm = dζdy[iel,k,l,m]
                     dζdz_klm = dζdz[iel,k,l,m]
 
+                    # DynSGS-MHD reference weight (SGS.jl, dsgs_ref_weight; set by the 3D
+                    # viscous_rhs_el!): the case stores ρ_e in the spare slot neqs+1 of
+                    # uprimitive and slots 1-5 hold (q − q_e)/ρ_e, so the flux is μρ_e∇(…).
+                    wgt = (dsgs_ref_weight[] && ieq <= 5) ? uprimitiveieq[k,l,m,nth-1] : 1.0   # slot neqs+1
+                    μw  = lsplit ? visc_coeffieq[2]*wgt : visc_coeffieq[ieq]*wgt
+                    μt  = lsplit ? visc_coeffieq[4]*wgt : 0.0
+
                     auxi = dqdξ*dξdx_klm + dqdη*dηdx_klm + dqdζ*dζdx_klm
-                    dqdx = visc_coeffieq[ieq]*auxi
+                    dqdx = μw*auxi + μt*(dtdξ*dξdx_klm + dtdη*dηdx_klm + dtdζ*dζdx_klm)
 
                     auxi = dqdξ*dξdy_klm + dqdη*dηdy_klm + dqdζ*dζdy_klm
-                    dqdy = visc_coeffieq[ieq]*auxi
+                    dqdy = μw*auxi + μt*(dtdξ*dξdy_klm + dtdη*dηdy_klm + dtdζ*dζdy_klm)
 
                     auxi = dqdξ*dξdz_klm + dqdη*dηdz_klm + dqdζ*dζdz_klm
-                    dqdz = visc_coeffieq[ieq]*auxi
+                    dqdz = μw*auxi + μt*(dtdξ*dξdz_klm + dtdη*dηdz_klm + dtdζ*dζdz_klm)
 
                     ∇ξ∇u_klm = (dξdx_klm*dqdx + dξdy_klm*dqdy + dξdz_klm*dqdz)*ωJac
                     ∇η∇u_klm = (dηdx_klm*dqdx + dηdy_klm*dqdy + dηdz_klm*dqdz)*ωJac
