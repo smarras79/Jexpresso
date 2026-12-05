@@ -2,7 +2,7 @@ function user_inputs()
 
     day = 86400.0 # seconds in a day
     year = 360.0 * day # seconds in a 360-day model year
-    lvl = 1 #initial mesh refinement. lvl=1 means it will be split once. etc.
+    lvl = 0 #initial mesh refinement. lvl=1 means it will be split once. etc.
     
     inputs = Dict(
         #-----------------------------------------------------------------------
