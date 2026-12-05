@@ -45,7 +45,7 @@ function user_inputs()
         :seasonal_wind_density        => 1000.0,
         :seasonal_wind_month_days     => 30.0,
         :seasonal_wind_time_origin    => 0.0,
-        :seasonal_wind_wet_depth      => 50.0,
+        :seasonal_wind_wet_depth      => 150.0,
         :seasonal_wind_dry_relaxation => 0.25 / 1200.0,
 
         #-----------------------------------------------------------------------
