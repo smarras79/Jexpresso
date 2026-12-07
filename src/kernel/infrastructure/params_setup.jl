@@ -35,6 +35,18 @@ function params_setup(sem,
                              T, backend;
                              neqs=qp.neqs)
 
+    # Fields the source term differentiates, and their derivatives
+    # (:lsource_derivatives; see _source_field_gradient! in operators.jl)
+    nsource_fields = Int64(get(inputs, :nsource_fields, 0))
+    source_fields  = allocate_source_fields(sem.mesh.SD,
+                                            sem.mesh.ngl,
+                                            T, backend;
+                                            nfields=nsource_fields)
+    Sf    = source_fields.f
+    dSfdx = source_fields.dfdx
+    dSfdy = source_fields.dfdy
+    dSfdz = source_fields.dfdz
+
     fijk   = allocate_fijk(sem.mesh.SD,
                            sem.mesh.ngl,
                            T, backend;
@@ -477,6 +489,7 @@ function params_setup(sem,
         inputs[:llaguerre_1d_right] || inputs[:llaguerre_1d_left])
         g_dss_cache = setup_assembler(sem.mesh.SD, RHS, sem.mesh.ip2gip, sem.mesh.gip2owner)
         params = (backend, T, F, G, H, S,
+                  Sf, dSfdx, dSfdy, dSfdz, nsource_fields,
                   uaux, vaux, utmp, fluxaux,
                   ubdy, gradu, bdy_flux, #for B.C.
                   rhs_el, rhs_diff_el, rhs_el_tmp,
@@ -532,6 +545,7 @@ function params_setup(sem,
                   rhs_diffξ_el, rhs_diffη_el, rhs_diffζ_el, μ_max,
                   uprimitive,
                   F, G, H, S,
+                  Sf, dSfdx, dSfdy, dSfdz, nsource_fields,
                   F_surf, S_face, S_flux, M_surf_inv = sem.matrix.M_surf_inv, M_edge_inv = sem.matrix.M_edge_inv,
                   flux_gpu, source_gpu, qbdy_gpu,
                   flux_micro, source_micro, adjusted, Pm,

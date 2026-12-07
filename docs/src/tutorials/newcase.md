@@ -195,6 +195,42 @@ Notice how there are no loops and the `F` and `G` are exactly defined as you'd w
 ### Add the sources:
 Similarly, you handle the source through [user_source.jl](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/user_source.jl).
 
+#### Sources that contain derivatives
+`user_source!` is called node by node, so by itself it cannot take a spatial derivative.
+If your source needs one (a gradient, a divergence, a curl), switch it on in `user_inputs.jl`:
+```
+:lsource             => true,
+:lsource_derivatives => true,
+:nsource_fields      => 2,     # how many fields you want differentiated
+```
+and add two functions to `user_source.jl`. The first defines, at one node, the fields to differentiate;
+they can be any function of the state, the reference state and the coordinates:
+```
+function user_source_fields!(f, q, qe, ::CL, ::TOTAL; neqs=1, x=0.0, y=0.0, z=0.0, ip=1)
+    f[1] = q[2]/q[1]    # u
+    f[2] = q[3]/q[1]    # v
+end
+```
+The second is a method of `user_source!` with extra arguments: the fields at the node and their derivatives there.
+```
+# 2D: f, dfdx, dfdy
+function user_source!(S, q, qe, f, dfdx, dfdy, npoin, ::CL, ::TOTAL; neqs=1, kwargs...)
+    S[1] = 0.0
+    S[2] = 0.0
+    S[3] = 0.0
+    S[4] = -q[4]*(dfdx[1] + dfdy[2])    # e.g. -ρθ ∇·u
+end
+
+# 3D and spherical shell: f, dfdx, dfdy, dfdz
+function user_source!(S, q, qe, f, dfdx, dfdy, dfdz, npoin, ::CL, ::TOTAL; neqs=1, kwargs...)
+```
+`f`, `dfdx`, `dfdy`, `dfdz` have length `:nsource_fields`, and the keyword arguments are the same ones the ordinary `user_source!` receives.
+The derivatives are taken inside each element with the same basis and metric terms used for the flux divergence.
+On the spherical shell they are the Cartesian components of the surface gradient.
+As everywhere in the user functions, write to the entries directly (`f[1] = ...`) and do not create arrays or tuples inside them: these functions are called at every node of every element at every stage.
+
+This is available in 2D, 3D and on the spherical shell, on the CPU, with inexact integration.
+
 ### Outouts:
 By default, the output is written for the solution variables. 
 Follow the output tutorial [here](./define_output_variables.md)

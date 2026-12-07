@@ -85,6 +85,19 @@ mutable struct St_sphere_params{TFloat, TDSS, TDSS1}
     gη   ::Array{TFloat, 3}    # ngl × ngl × neqs  ν ∇ₛq · a²
 
     #
+    # SOURCES THAT CONTAIN DERIVATIVES (:lsource_derivatives => true). One
+    # element's worth of the case's fields (user_source_fields!) and of their
+    # surface gradient ∇ₛf, Cartesian components, at the LGL nodes. Overwritten
+    # element by element; see _source_field_surface_gradient! in operators.jl.
+    #
+    Sf    ::Array{TFloat, 3}   # ngl × ngl × nsf
+    dSfdx ::Array{TFloat, 3}
+    dSfdy ::Array{TFloat, 3}
+    dSfdz ::Array{TFloat, 3}
+    nsf     ::Int              # number of fields (:nsource_fields)
+    lsrcder ::Bool
+
+    #
     # PARALLEL DIRECT STIFFNESS SUMMATION. `nothing` on one rank; on more, the
     # assembler caches of src/kernel/mpi/mpi_communications.jl, built once here
     # and reused by every stage of every step. Two of them because the cache is
@@ -121,6 +134,14 @@ function build_sphere_params(mesh::St_mesh, metrics::St_sphere_metrics, inputs;
     μ     = build_sphere_viscosity(inputs, neqs, TF)
     lvisc = any(>(zero(TF)), μ)
 
+    # Sources that contain derivatives. One slot is kept when the feature is
+    # off so that no array is empty; the kernel never reads it.
+    lsrcder = get(inputs, :lsource_derivatives, false) == true
+    nsf     = lsrcder ? Int(get(inputs, :nsource_fields, 0)) : 0
+    lsrcder && nsf < 1 &&
+        error(" # ERROR sphere_rhs.jl: :lsource_derivatives => true needs :nsource_fields >= 1, the number of fields user_source_fields! defines.")
+    nsfa    = max(nsf, 1)
+
     # setup_assembler is COLLECTIVE (Alltoall + Barrier), so it is called on
     # every rank or on none — never inside a branch that only some ranks take.
     npoin  = Int(mesh.npoin)
@@ -145,6 +166,11 @@ function build_sphere_params(mesh::St_mesh, metrics::St_sphere_metrics, inputs;
                             lvisc,
                             zeros(TF, ngl, ngl, neqs),
                             zeros(TF, ngl, ngl, neqs),
+                            zeros(TF, ngl, ngl, nsfa),
+                            zeros(TF, ngl, ngl, nsfa),
+                            zeros(TF, ngl, ngl, nsfa),
+                            zeros(TF, ngl, ngl, nsfa),
+                            nsf, lsrcder,
                             dss, dss1)
 end
 
@@ -271,7 +297,9 @@ function sphere_rhs!(RHS, q, qe,
                         metrics.dηdx, metrics.dηdy, metrics.dηdz,
                         metrics.dψ, metrics.ω,
                         sp.F, sp.G, sp.H, sp.S, Int(sp.neqs), SVT,
-                        sp.lvisc, sp.μ, sp.gξ, sp.gη, ds)
+                        sp.lvisc, sp.μ, sp.gξ, sp.gη,
+                        sp.Sf, sp.dSfdx, sp.dSfdy, sp.dSfdz, sp.nsf, sp.lsrcder,
+                        ds)
 
     # cross-rank DSS (a no-op on one rank), then M⁻¹
     _sphere_dss_scale!(RHS, metrics.Minv, Int(mesh.npoin), Int(sp.neqs), sp.dss)
@@ -289,6 +317,7 @@ function _sphere_rhs_kernel!(RHS::AbstractMatrix{TF}, q, qe,
                              dψ, ω,
                              F, G, H, S, neqs::Int, SVT,
                              lvisc::Bool, μ::AbstractVector{TF}, gξ, gη,
+                             Sf, dSfdx, dSfdy, dSfdz, nsf::Int, lsrcder::Bool,
                              ds = nothing) where {TF}
 
     fill!(RHS, zero(TF))
@@ -299,6 +328,23 @@ function _sphere_rhs_kernel!(RHS::AbstractMatrix{TF}, q, qe,
 
     @inbounds for iel = 1:nelem
 
+        #--- sources that contain derivatives (:lsource_derivatives): the
+        #    case's fields at the element's nodes, then their surface gradient
+        if lsrcder
+            for j = 1:ngl, i = 1:ngl
+                ip = connijk[iel,i,j]
+                user_source_fields!(@view(Sf[i,j,:]), @view(q[ip,:]), @view(qe[ip,:]),
+                                    CL(), SVT;
+                                    neqs = neqs,
+                                    x = crd[1, ip], y = crd[2, ip], z = crd[3, ip],
+                                    ip = ip)
+            end
+            _source_field_surface_gradient!(dSfdx, dSfdy, dSfdz, Sf, dψ,
+                                            dξdx, dξdy, dξdz,
+                                            dηdx, dηdy, dηdz,
+                                            iel, ngl, nsf)
+        end
+
         #--- fluxes and sources at the element's LGL nodes
         for j = 1:ngl, i = 1:ngl
             ip = connijk[iel,i,j]
@@ -307,10 +353,19 @@ function _sphere_rhs_kernel!(RHS::AbstractMatrix{TF}, q, qe,
                        SD, @view(q[ip,:]), @view(qe[ip,:]),
                        mesh, CL(), SVT; neqs = neqs, ip = ip)
 
-            user_source!(@view(S[i,j,:]), @view(q[ip,:]), @view(qe[ip,:]),
-                         npoin, CL(), SVT;
-                         neqs = neqs,
-                         x = crd[1, ip], y = crd[2, ip], z = crd[3, ip])
+            if lsrcder
+                user_source!(@view(S[i,j,:]), @view(q[ip,:]), @view(qe[ip,:]),
+                             @view(Sf[i,j,:]),
+                             @view(dSfdx[i,j,:]), @view(dSfdy[i,j,:]), @view(dSfdz[i,j,:]),
+                             npoin, CL(), SVT;
+                             neqs = neqs,
+                             x = crd[1, ip], y = crd[2, ip], z = crd[3, ip])
+            else
+                user_source!(@view(S[i,j,:]), @view(q[ip,:]), @view(qe[ip,:]),
+                             npoin, CL(), SVT;
+                             neqs = neqs,
+                             x = crd[1, ip], y = crd[2, ip], z = crd[3, ip])
+            end
         end
 
         #--- surface divergence + direct stiffness summation

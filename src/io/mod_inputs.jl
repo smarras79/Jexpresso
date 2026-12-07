@@ -1915,6 +1915,40 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if(!haskey(inputs, :lsource))
         inputs[:lsource] = false
     end
+    #
+    # Sources that contain derivative operators.
+    #   :lsource_derivatives => true   the case defines user_source_fields! (the
+    #                                  fields to differentiate at a node) and the
+    #                                  derivative-aware method of user_source!
+    #   :nsource_fields      => n      how many fields user_source_fields! defines
+    # See _source_field_gradient! in src/kernel/operators/operators.jl.
+    #
+    if(!haskey(inputs, :lsource_derivatives))
+        inputs[:lsource_derivatives] = false
+    end
+    if(!haskey(inputs, :nsource_fields))
+        inputs[:nsource_fields] = 0
+    end
+    if inputs[:lsource_derivatives] == true
+        inputs[:lsource] == true ||
+            @mystop(" :lsource_derivatives => true needs :lsource => true.")
+        (inputs[:nsource_fields] isa Integer && inputs[:nsource_fields] >= 1) ||
+            @mystop(" :lsource_derivatives => true needs :nsource_fields => n with n >= 1, the number of fields user_source_fields! defines.")
+        inputs[:backend] == CPU() ||
+            @mystop(" :lsource_derivatives => true is implemented on the CPU backend only.")
+        get(inputs, :nsd, 0) == 1 &&
+            @mystop(" :lsource_derivatives => true is implemented in 2D, 3D and on the sphere shell, not in 1D.")
+        get(inputs, :lexact_integration, false) == true &&
+            @mystop(" :lsource_derivatives => true needs inexact integration (:lexact_integration => false): the derivatives are taken at the LGL nodes.")
+        (get(inputs, :llaguerre_bc, false) == true ||
+         get(inputs, :llaguerre_1d_right, false) == true ||
+         get(inputs, :llaguerre_1d_left, false) == true) &&
+            @mystop(" :lsource_derivatives => true is not implemented for Laguerre semi-infinite elements.")
+        get(inputs, :mhd_internal_energy, "off") == "off" ||
+            @mystop(" :lsource_derivatives => true is not implemented with :mhd_internal_energy.")
+    else
+        inputs[:nsource_fields] = 0
+    end
     if(!haskey(inputs, :luser_function))
         inputs[:luser_function] = false
     end

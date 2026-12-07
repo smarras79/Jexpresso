@@ -1563,6 +1563,74 @@ function inviscid_rhs_el!(u, params,
     end
 end
 
+#
+# Sources that contain derivatives (:lsource_derivatives => true), one element.
+#
+#   1. user_source_fields! fills the case's fields f[1:nsf] at every LGL node of
+#      element iel;
+#   2. _source_field_gradient! (operators.jl) differentiates them in place.
+#
+# On return Sf, dSfdx, dSfdy (, dSfdz) hold this element's fields and their
+# physical-space derivatives, ready for the derivative-aware user_source!.
+#
+# TYPED FUNCTION BARRIER, like _inviscid_rhs_el_3d!: every array is a positional
+# argument, so nothing in here reads params/mesh/metrics and the loops are
+# allocation-free.
+#
+function _source_fields_el!(Sf, dSfdx, dSfdy,
+                            uaux, qe, connijk, coords,
+                            dψ,
+                            dξdx, dξdy,
+                            dηdx, dηdy,
+                            iel::Int, ngl::Int, nsf::Int, neqs::Int,
+                            CL, SOL_VARS_TYPE, SD::NSD_2D)
+
+    @inbounds for j = 1:ngl, i = 1:ngl
+        ip = connijk[iel,i,j]
+        user_source_fields!(@view(Sf[i,j,:]),
+                            @view(uaux[ip,:]),
+                            @view(qe[ip,:]),
+                            CL, SOL_VARS_TYPE;
+                            neqs=neqs,
+                            x=coords[1, ip], y=coords[2, ip], z=zero(eltype(coords)),
+                            ip=ip)
+    end
+
+    _source_field_gradient!(dSfdx, dSfdy, Sf, dψ,
+                            dξdx, dξdy,
+                            dηdx, dηdy,
+                            iel, ngl, nsf, SD)
+    return nothing
+end
+
+function _source_fields_el!(Sf, dSfdx, dSfdy, dSfdz,
+                            uaux, qe, connijk, coords,
+                            dψ,
+                            dξdx, dξdy, dξdz,
+                            dηdx, dηdy, dηdz,
+                            dζdx, dζdy, dζdz,
+                            iel::Int, ngl::Int, nsf::Int, neqs::Int,
+                            CL, SOL_VARS_TYPE, SD::NSD_3D)
+
+    @inbounds for k = 1:ngl, j = 1:ngl, i = 1:ngl
+        ip = connijk[iel,i,j,k]
+        user_source_fields!(@view(Sf[i,j,k,:]),
+                            @view(uaux[ip,:]),
+                            @view(qe[ip,:]),
+                            CL, SOL_VARS_TYPE;
+                            neqs=neqs,
+                            x=coords[1, ip], y=coords[2, ip], z=coords[3, ip],
+                            ip=ip)
+    end
+
+    _source_field_gradient!(dSfdx, dSfdy, dSfdz, Sf, dψ,
+                            dξdx, dξdy, dξdz,
+                            dηdx, dηdy, dηdz,
+                            dζdx, dζdy, dζdz,
+                            iel, ngl, nsf, SD)
+    return nothing
+end
+
 function inviscid_rhs_el!(u, params,
                           connijk::Array{Int64,4},
                           qe::Matrix{Float64},
@@ -1587,7 +1655,41 @@ function inviscid_rhs_el!(u, params,
     # _expansion_inviscid_KEP!.
     lkep = params.inputs[:lkep]::Bool
 
+    # Sources that contain derivatives (:lsource_derivatives): the case's fields
+    # are evaluated at the element's nodes and differentiated BEFORE the node
+    # loop below, which then hands each node its f, ∂f/∂x, ∂f/∂y.
+    #
+    # params.basis and params.metrics have untyped fields, so reading them at
+    # the call below would make it a dynamic call that boxes `iel` — 16 bytes
+    # per element. Hoist them here, once, with their concrete types (this
+    # method is already the Float64/CPU one: see qe and connijk above); the
+    # call to the typed barrier _source_fields_el! is then static and
+    # allocation-free.
+    lsrcder = lsource && params.inputs[:lsource_derivatives]::Bool
+    if lsrcder
+        TQ       = eltype(qe)
+        src_dψ   = params.basis.dψ::Matrix{TQ}
+        src_dξdx = params.metrics.dξdx::Array{TQ,4}
+        src_dξdy = params.metrics.dξdy::Array{TQ,4}
+        src_dηdx = params.metrics.dηdx::Array{TQ,4}
+        src_dηdy = params.metrics.dηdy::Array{TQ,4}
+        src_ngl  = Int64(ngl)
+        src_nsf  = Int64(params.nsource_fields)
+        src_neqs = Int64(params.neqs)
+    end
+
     for iel = 1:nelem
+
+        if lsrcder
+            _source_fields_el!(params.Sf, params.dSfdx, params.dSfdy,
+                               params.uaux, qe, connijk, coords,
+                               src_dψ,
+                               src_dξdx, src_dξdy,
+                               src_dηdx, src_dηdy,
+                               iel, src_ngl, src_nsf, src_neqs,
+                               params.CL, params.SOL_VARS_TYPE, SD)
+        end
+
         for j = 1:ngl, i=1:ngl
 
             ip = connijk[iel,i,j]
@@ -1607,12 +1709,24 @@ function inviscid_rhs_el!(u, params,
             end
 
             if lsource
-                user_source!(@view(params.S[i,j,:]),
-                             @view(params.uaux[ip,:]),
-                             @view(qe[ip,:]),
-                             params.mesh.npoin, params.CL, params.SOL_VARS_TYPE;
-                             neqs=params.neqs,
-                             x=coords[1, ip], y=coords[2, ip], ymax=ymax, ymin=ymin, xmax=xmax, xmin=xmin)
+                if lsrcder
+                    user_source!(@view(params.S[i,j,:]),
+                                 @view(params.uaux[ip,:]),
+                                 @view(qe[ip,:]),
+                                 @view(params.Sf[i,j,:]),
+                                 @view(params.dSfdx[i,j,:]),
+                                 @view(params.dSfdy[i,j,:]),
+                                 params.mesh.npoin, params.CL, params.SOL_VARS_TYPE;
+                                 neqs=params.neqs,
+                                 x=coords[1, ip], y=coords[2, ip], ymax=ymax, ymin=ymin, xmax=xmax, xmin=xmin)
+                else
+                    user_source!(@view(params.S[i,j,:]),
+                                 @view(params.uaux[ip,:]),
+                                 @view(qe[ip,:]),
+                                 params.mesh.npoin, params.CL, params.SOL_VARS_TYPE;
+                                 neqs=params.neqs,
+                                 x=coords[1, ip], y=coords[2, ip], ymax=ymax, ymin=ymin, xmax=xmax, xmin=xmin)
+                end
 
                 if (params.inputs[:lmoist])
                     S_micro::Float64 = @inbounds S_micro_vec[ip]
@@ -1685,7 +1799,10 @@ function inviscid_rhs_el!(u, params,
                          S_micro_vec, qn_vec, flux_lw_vec, flux_sw_vec,
                          params.mesh.connijk, params.mesh.poin_in_bdy_face,
                          params.mesh.elem_to_face, params.mesh.bdy_face_type,
-                         Float64(params.xmin), Float64(params.xmax), Float64(params.zmax))
+                         Float64(params.xmin), Float64(params.xmax), Float64(params.zmax),
+                         params.Sf, params.dSfdx, params.dSfdy, params.dSfdz,
+                         Int64(params.nsource_fields),
+                         lsource && params.inputs[:lsource_derivatives]::Bool)
 end
 
 function _inviscid_rhs_el_3d!(u, uaux, qe,
@@ -1702,8 +1819,24 @@ function _inviscid_rhs_el_3d!(u, uaux, qe,
                               S_micro_vec, qn_vec, flux_lw_vec, flux_sw_vec,
                               connijk_mesh, poin_in_bdy_face,
                               elem_to_face, bdy_face_type,
-                              xmin, xmax, zmax)
+                              xmin, xmax, zmax,
+                              Sf, dSfdx, dSfdy, dSfdz, nsf, lsrcder)
     for iel = 1:nelem
+
+        # Sources that contain derivatives (:lsource_derivatives): evaluate the
+        # case's fields at the element's nodes and differentiate them before
+        # the node loop, which hands each node its f, ∂f/∂x, ∂f/∂y, ∂f/∂z.
+        if lsrcder
+            _source_fields_el!(Sf, dSfdx, dSfdy, dSfdz,
+                               uaux, qe, connijk, coords,
+                               dψ,
+                               dξdx, dξdy, dξdz,
+                               dηdx, dηdy, dηdz,
+                               dζdx, dζdy, dζdz,
+                               iel, ngl, nsf, neqs,
+                               CL, SOL_VARS_TYPE, SD)
+        end
+
         for k = 1:ngl, j = 1:ngl, i=1:ngl
 
             ip = connijk[iel,i,j,k]
@@ -1718,14 +1851,29 @@ function _inviscid_rhs_el_3d!(u, uaux, qe,
                        neqs=neqs, ip=ip)
 
             if lsource
-                user_source!(@view(S[i,j,k,:]),
-                             @view(uaux[ip,:]),
-                             @view(qe[ip,:]),
-                             npoin,
-                             CL, SOL_VARS_TYPE;
-                             neqs=neqs,
-                             x=coords[1, ip], y=coords[2, ip], z=coords[3, ip],
-                             xmax=xmax, xmin=xmin, zmax=zmax)
+                if lsrcder
+                    user_source!(@view(S[i,j,k,:]),
+                                 @view(uaux[ip,:]),
+                                 @view(qe[ip,:]),
+                                 @view(Sf[i,j,k,:]),
+                                 @view(dSfdx[i,j,k,:]),
+                                 @view(dSfdy[i,j,k,:]),
+                                 @view(dSfdz[i,j,k,:]),
+                                 npoin,
+                                 CL, SOL_VARS_TYPE;
+                                 neqs=neqs,
+                                 x=coords[1, ip], y=coords[2, ip], z=coords[3, ip],
+                                 xmax=xmax, xmin=xmin, zmax=zmax)
+                else
+                    user_source!(@view(S[i,j,k,:]),
+                                 @view(uaux[ip,:]),
+                                 @view(qe[ip,:]),
+                                 npoin,
+                                 CL, SOL_VARS_TYPE;
+                                 neqs=neqs,
+                                 x=coords[1, ip], y=coords[2, ip], z=coords[3, ip],
+                                 xmax=xmax, xmin=xmin, zmax=zmax)
+                end
 
                 if (lmoist)
                     S_micro::Float64 = @inbounds S_micro_vec[ip]

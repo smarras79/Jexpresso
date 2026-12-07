@@ -161,6 +161,45 @@ function allocate_fluxes(SD, npoin, ngl, T, backend; neqs=1)
     return fluxes
 end
 #-------------------------------------------------------------------------------------------
+# Source fields and their derivatives (:lsource_derivatives => true)
+#
+# Element-local scratch, like F, G, H, S above: one element's worth, overwritten
+# element by element and allocated once here.
+#
+#   f      the user's fields at the element's LGL nodes (user_source_fields!)
+#   dfdx…  their physical-space derivatives at the same nodes
+#
+# nfields = 0 (the feature is off) still allocates one slot so that no array is
+# empty on any backend; the RHS never reads it.
+#-------------------------------------------------------------------------------------------
+Base.@kwdef mutable struct St_source_fields{T <: AbstractFloat, backend, Arr1}
+
+    # array shapes (fields, not type parameters: see the top of src/kernel/globalStructs.jl)
+    dims1
+
+    f::Arr1    = KernelAbstractions.zeros(backend,  T, dims1)
+    dfdx::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
+    dfdy::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
+    dfdz::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
+end
+function allocate_source_fields(SD, ngl, T, backend; nfields=0)
+
+    nf = max(Int64(nfields), 1)
+    if SD == NSD_1D()
+        dims1 = (Int64(ngl), nf)
+    elseif SD == NSD_2D()
+        dims1 = (Int64(ngl), Int64(ngl), nf)
+    elseif SD == NSD_3D()
+        dims1 = (Int64(ngl), Int64(ngl), Int64(ngl), nf)
+    end
+
+    Arr1 = typeof(KernelAbstractions.zeros(backend,  T, dims1))
+    source_fields = St_source_fields{T, backend, Arr1}(; dims1)
+
+    return source_fields
+end
+
+#-------------------------------------------------------------------------------------------
 # Boundary Fluxes
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_bdy_fluxes{T <: AbstractFloat, backend, Arr1, Arr2, Arr3}

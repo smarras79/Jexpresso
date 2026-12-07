@@ -18,6 +18,127 @@ function interpolate!(qh, qj, ψ)
     return qh
 end
 
+#-------------------------------------------------------------------------------------------
+# Derivatives of user-defined fields for the source term (:lsource_derivatives => true)
+#
+# A case that needs a spatial derivative inside its source (∇·(h u), a curl, a
+# gradient forcing, ...) defines the fields to differentiate at each node with
+# user_source_fields!, and receives them back, with their derivatives at that node,
+# in the derivative-aware method of user_source!.
+#
+# The routines below are the operator in between. They take ONE element's nodal
+# values f[i,j(,k),n] and return the strong-form collocation derivative in
+# physical space at the same LGL nodes,
+#
+#   ∂f/∂ξ|ᵢⱼ = ∑ₖ dψ[k,i] f[k,j]        ∂f/∂x = ∂f/∂ξ ∂ξ/∂x + ∂f/∂η ∂η/∂x  (+ ζ in 3D)
+#
+# i.e. the same basis derivative and metric terms that _expansion_inviscid! applies
+# to the fluxes. There is NO quadrature weight here: the source is multiplied by
+# ω·Je when it is integrated, like every other source.
+#
+# The derivative is element-local: at a node shared by several elements each
+# element uses its own one-sided value, and the direct stiffness summation of the
+# integrated source does the averaging. That is exactly how the flux divergence
+# is treated.
+#
+# PERFORMANCE. These are called once per element from the RHS, so they follow the
+# rules of the element loops in rhs.jl / sphere_rhs.jl: every array arrives as a
+# concretely-typed positional argument (never read from params/mesh/metrics in
+# here), the accumulators are scalars, and nothing is allocated.
+#-------------------------------------------------------------------------------------------
+function _source_field_gradient!(dfdx::AbstractArray{TF,3}, dfdy::AbstractArray{TF,3},
+                                 f::AbstractArray{TF,3},
+                                 dψ,
+                                 dξdx, dξdy,
+                                 dηdx, dηdy,
+                                 iel::Int, ngl::Int, nf::Int,
+                                 ::NSD_2D) where {TF}
+
+    @inbounds for n = 1:nf
+        for j = 1:ngl, i = 1:ngl
+
+            dfdξ = zero(TF)
+            dfdη = zero(TF)
+            for k = 1:ngl
+                dfdξ += dψ[k,i]*f[k,j,n]
+                dfdη += dψ[k,j]*f[i,k,n]
+            end
+
+            dfdx[i,j,n] = dfdξ*dξdx[iel,i,j] + dfdη*dηdx[iel,i,j]
+            dfdy[i,j,n] = dfdξ*dξdy[iel,i,j] + dfdη*dηdy[iel,i,j]
+        end
+    end
+
+    return nothing
+end
+
+function _source_field_gradient!(dfdx::AbstractArray{TF,4}, dfdy::AbstractArray{TF,4},
+                                 dfdz::AbstractArray{TF,4},
+                                 f::AbstractArray{TF,4},
+                                 dψ,
+                                 dξdx, dξdy, dξdz,
+                                 dηdx, dηdy, dηdz,
+                                 dζdx, dζdy, dζdz,
+                                 iel::Int, ngl::Int, nf::Int,
+                                 ::NSD_3D) where {TF}
+
+    @inbounds for n = 1:nf
+        for k = 1:ngl, j = 1:ngl, i = 1:ngl
+
+            dfdξ = zero(TF)
+            dfdη = zero(TF)
+            dfdζ = zero(TF)
+            for l = 1:ngl
+                dfdξ += dψ[l,i]*f[l,j,k,n]
+                dfdη += dψ[l,j]*f[i,l,k,n]
+                dfdζ += dψ[l,k]*f[i,j,l,n]
+            end
+
+            dfdx[i,j,k,n] = dfdξ*dξdx[iel,i,j,k] + dfdη*dηdx[iel,i,j,k] + dfdζ*dζdx[iel,i,j,k]
+            dfdy[i,j,k,n] = dfdξ*dξdy[iel,i,j,k] + dfdη*dηdy[iel,i,j,k] + dfdζ*dζdy[iel,i,j,k]
+            dfdz[i,j,k,n] = dfdξ*dξdz[iel,i,j,k] + dfdη*dηdz[iel,i,j,k] + dfdζ*dζdz[iel,i,j,k]
+        end
+    end
+
+    return nothing
+end
+
+#
+# The shell. A 2D manifold in 3D: two reference coordinates, three Cartesian
+# components, built from the 3×2 manifold metrics of sphere_rhs.jl
+#
+#   ∇ₛf = a¹ ∂f/∂ξ + a² ∂f/∂η ,   a¹ = (dξdx,dξdy,dξdz) , a² = (dηdx,dηdy,dηdz)
+#
+# so (dfdx, dfdy, dfdz) is the SURFACE gradient: it is tangent to the shell and
+# carries no radial component.
+#
+function _source_field_surface_gradient!(dfdx::AbstractArray{TF,3}, dfdy::AbstractArray{TF,3},
+                                         dfdz::AbstractArray{TF,3},
+                                         f::AbstractArray{TF,3},
+                                         dψ,
+                                         dξdx, dξdy, dξdz,
+                                         dηdx, dηdy, dηdz,
+                                         iel::Int, ngl::Int, nf::Int) where {TF}
+
+    @inbounds for n = 1:nf
+        for j = 1:ngl, i = 1:ngl
+
+            dfdξ = zero(TF)
+            dfdη = zero(TF)
+            for k = 1:ngl
+                dfdξ += dψ[k,i]*f[k,j,n]
+                dfdη += dψ[k,j]*f[i,k,n]
+            end
+
+            dfdx[i,j,n] = dfdξ*dξdx[iel,i,j] + dfdη*dηdx[iel,i,j]
+            dfdy[i,j,n] = dfdξ*dξdy[iel,i,j] + dfdη*dηdy[iel,i,j]
+            dfdz[i,j,n] = dfdξ*dξdz[iel,i,j] + dfdη*dηdz[iel,i,j]
+        end
+    end
+
+    return nothing
+end
+
 function build_gradient(SD::NSD_2D, QT::Inexact, qp, ψ, dψ, ω, mesh::St_mesh, metrics::St_metrics,gradq,nvars)
     for iel = 1:mesh.nelem
         for j = 1:mesh.ngl, i = 1:mesh.ngl
