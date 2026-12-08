@@ -1,8 +1,7 @@
-# Standalone check of the operators behind :lsource_derivatives => true, the
-# derivatives a case can use inside user_source! (src/kernel/operators/operators.jl):
-#
-#   _source_field_gradient!          planar 2D and 3D
-#   _source_field_surface_gradient!  the sphere shell
+# Standalone check of build_gradient_el!, the SEM nodal gradient of one element
+# (src/kernel/operators/operators.jl). It is the operator behind build_gradient
+# and behind :lsource_derivatives => true, the derivatives a case can use inside
+# user_source!. Methods: 1D, planar 2D and 3D, and the sphere shell.
 #
 # Each is checked for (1) exactness against analytic derivatives on a deformed
 # element and (2) zero allocations after compilation.
@@ -31,9 +30,10 @@ dξ(a, i, j, l) = sum(dψ[k,i]*a[k,j,l] for k = 1:NGL)
 dη(a, i, j, l) = sum(dψ[k,j]*a[i,k,l] for k = 1:NGL)
 dζ(a, i, j, l) = sum(dψ[k,l]*a[i,j,k] for k = 1:NGL)
 
-alloc2d(a...) = @allocated J._source_field_gradient!(a...)
-alloc3d(a...) = @allocated J._source_field_gradient!(a...)
-allocsh(a...) = @allocated J._source_field_surface_gradient!(a...)
+alloc1d(a...) = @allocated J.build_gradient_el!(a...)
+alloc2d(a...) = @allocated J.build_gradient_el!(a...)
+alloc3d(a...) = @allocated J.build_gradient_el!(a...)
+allocsh(a...) = @allocated J.build_gradient_el!(a...)
 
 # The element index is deliberately not 1: the metrics are element-indexed and
 # the fields are not, and the operator must pick the right element.
@@ -41,6 +41,26 @@ const NELEM = 3
 const IEL   = 2
 
 @testset "source-term derivatives" begin
+
+    @testset "1D: quartics on a stretched element" begin
+        x = @. 1.5 + 0.7*ξ                      # affine map, dx/dξ = 0.7
+        dξdx = zeros(NELEM, NGL, 1, 1)
+        dξdx[IEL,:,1,1] .= 1/0.7
+
+        nf = 2
+        f  = zeros(NGL, nf)
+        f[:,1] .= @. x^4 - 2x^3 + x
+        f[:,2] .= @. -3x^2 + 4x - 1
+        dfdx = fill(NaN, NGL, nf)
+
+        args = (dfdx, f, dψ, dξdx, IEL, NGL, nf, J.NSD_1D())
+        J.build_gradient_el!(args...)
+
+        @test dfdx[:,1] ≈ @.(4x^3 - 6x^2 + 1)  atol = TOL
+        @test dfdx[:,2] ≈ @.(-6x + 4)          atol = TOL
+
+        @test alloc1d(args...) == 0
+    end
 
     @testset "2D: quadratics on a bilinear (non-affine) quadrilateral" begin
         # corners of a skewed quadrilateral, counter-clockwise
@@ -67,7 +87,7 @@ const IEL   = 2
         dfdx = fill(NaN, NGL, NGL, nf); dfdy = fill(NaN, NGL, NGL, nf)
 
         args = (dfdx, dfdy, f, dψ, dξdx, dξdy, dηdx, dηdy, IEL, NGL, nf, J.NSD_2D())
-        J._source_field_gradient!(args...)
+        J.build_gradient_el!(args...)
 
         @test dfdx[:,:,1] ≈ @.(4x + 3y + 5)   atol = TOL
         @test dfdy[:,:,1] ≈ @.(3x - 8y - 2)   atol = TOL
@@ -116,7 +136,7 @@ const IEL   = 2
         args = (dfdx, dfdy, dfdz, f, dψ,
                 dξdx, dξdy, dξdz, dηdx, dηdy, dηdz, dζdx, dζdy, dζdz,
                 IEL, NGL, nf, J.NSD_3D())
-        J._source_field_gradient!(args...)
+        J.build_gradient_el!(args...)
 
         @test all(v -> isapprox(v,  2.0; atol = TOL), dfdx[:,:,:,1])
         @test all(v -> isapprox(v, -3.0; atol = TOL), dfdy[:,:,:,1])
@@ -158,7 +178,7 @@ const IEL   = 2
         dfdx = nan(); dfdy = nan(); dfdz = nan()
 
         args = (dfdx, dfdy, dfdz, f, dψ, dξdx, dξdy, dξdz, dηdx, dηdy, dηdz, IEL, NGL, nf)
-        J._source_field_surface_gradient!(args...)
+        J.build_gradient_el!(args...)
 
         err = 0.0
         tan = 0.0

@@ -88,7 +88,7 @@ mutable struct St_sphere_params{TFloat, TDSS, TDSS1}
     # SOURCES THAT CONTAIN DERIVATIVES (:lsource_derivatives => true). One
     # element's worth of the case's fields (user_source_fields!) and of their
     # surface gradient ∇ₛf, Cartesian components, at the LGL nodes. Overwritten
-    # element by element; see _source_field_surface_gradient! in operators.jl.
+    # element by element; see build_gradient_el! in operators.jl.
     #
     Sf    ::Array{TFloat, 3}   # ngl × ngl × nsf
     dSfdx ::Array{TFloat, 3}
@@ -339,7 +339,7 @@ function _sphere_rhs_kernel!(RHS::AbstractMatrix{TF}, q, qe,
                                     x = crd[1, ip], y = crd[2, ip], z = crd[3, ip],
                                     ip = ip)
             end
-            _source_field_surface_gradient!(dSfdx, dSfdy, dSfdz, Sf, dψ,
+            build_gradient_el!(dSfdx, dSfdy, dSfdz, Sf, dψ,
                                             dξdx, dξdy, dξdz,
                                             dηdx, dηdy, dηdz,
                                             iel, ngl, nsf)

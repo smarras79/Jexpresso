@@ -1921,7 +1921,7 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     #                                  fields to differentiate at a node) and the
     #                                  derivative-aware method of user_source!
     #   :nsource_fields      => n      how many fields user_source_fields! defines
-    # See _source_field_gradient! in src/kernel/operators/operators.jl.
+    # See build_gradient_el! in src/kernel/operators/operators.jl.
     #
     if(!haskey(inputs, :lsource_derivatives))
         inputs[:lsource_derivatives] = false

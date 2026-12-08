@@ -1568,7 +1568,7 @@ end
 #
 #   1. user_source_fields! fills the case's fields f[1:nsf] at every LGL node of
 #      element iel;
-#   2. _source_field_gradient! (operators.jl) differentiates them in place.
+#   2. build_gradient_el! (operators.jl) differentiates them in place.
 #
 # On return Sf, dSfdx, dSfdy (, dSfdz) hold this element's fields and their
 # physical-space derivatives, ready for the derivative-aware user_source!.
@@ -1596,7 +1596,7 @@ function _source_fields_el!(Sf, dSfdx, dSfdy,
                             ip=ip)
     end
 
-    _source_field_gradient!(dSfdx, dSfdy, Sf, dψ,
+    build_gradient_el!(dSfdx, dSfdy, Sf, dψ,
                             dξdx, dξdy,
                             dηdx, dηdy,
                             iel, ngl, nsf, SD)
@@ -1623,7 +1623,7 @@ function _source_fields_el!(Sf, dSfdx, dSfdy, dSfdz,
                             ip=ip)
     end
 
-    _source_field_gradient!(dSfdx, dSfdy, dSfdz, Sf, dψ,
+    build_gradient_el!(dSfdx, dSfdy, dSfdz, Sf, dψ,
                             dξdx, dξdy, dξdz,
                             dηdx, dηdy, dηdz,
                             dζdx, dζdy, dζdz,

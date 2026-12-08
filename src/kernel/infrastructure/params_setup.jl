@@ -36,7 +36,7 @@ function params_setup(sem,
                              neqs=qp.neqs)
 
     # Fields the source term differentiates, and their derivatives
-    # (:lsource_derivatives; see _source_field_gradient! in operators.jl)
+    # (:lsource_derivatives; see build_gradient_el! in operators.jl)
     nsource_fields = Int64(get(inputs, :nsource_fields, 0))
     source_fields  = allocate_source_fields(sem.mesh.SD,
                                             sem.mesh.ngl,
