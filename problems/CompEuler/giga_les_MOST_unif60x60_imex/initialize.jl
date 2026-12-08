@@ -465,7 +465,13 @@ function user_get_adapt_flags!(adapt_flags, inputs, old_ad_lvl, q, qe,
         # @info q[ips,4] - qe[ips,4]
         qn_el      = qn[ips]
         z_el       = z[ips]
-        if any(qn_el .> tol) && (old_ad_lvl[iel] < max_level) && all(z_el .< GIGALES_AMR_ZTOP)
+        # Element-centre height. The region tests below used to be `all(z_el .< 6000)`
+        # and `all(z_el .>= 6000)`: an element whose nodes straddle a threshold
+        # satisfied NEITHER, so once a cloud had refined it, no branch could ever
+        # coarsen it -- a thin refined line left at the threshold for the rest of
+        # the run. A single centre height makes the two regions exhaustive.
+        zc         = sum(z_el) / length(z_el)
+        if any(qn_el .> tol) && (old_ad_lvl[iel] < max_level) && (zc < GIGALES_AMR_ZTOP)
             adapt_flags[iel] = refine_flag
         end
         # DBG_AMR_FORCE=1 (test): refine x < 0, z < 6 km to max_level at the first AMR call, keep it
@@ -490,9 +496,9 @@ function user_get_adapt_flags!(adapt_flags, inputs, old_ad_lvl, q, qe,
             plv = GIGALES_PRE_Z2 > 0.0 ? 1 : preadapt_max_lvl
             if GIGALES_PRE_Z2 > 0.0 && all(z_el .<= GIGALES_PRE_Z2 + 1.0)
                 adapt_flags[iel] = old_ad_lvl[iel] < 2 ? refine_flag : nothing_flag
-            elseif all(z_el .< 6000.0) && old_ad_lvl[iel] > plv
+            elseif zc < 6000.0 && old_ad_lvl[iel] > plv
                 adapt_flags[iel] = coarsen_flag
-            elseif all(z_el .< max(14000.0, GIGALES_AMR_ZTOP)) && all(z_el .>= 6000.0) &&
+            elseif zc < max(14000.0, GIGALES_AMR_ZTOP) && zc >= 6000.0 &&
                    old_ad_lvl[iel] > max(plv - 1, GIGALES_AMR_MIN_LVL)
                 # 2026-11-05: the floor is max(plv-1, DBG_AMR_MIN_LVL). With the default DBG_AMR_MIN_LVL=1 this
                 # branch now coarsens to L1 only (same as the z < 6 km branch), so nothing ever reaches L0.
