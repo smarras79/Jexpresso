@@ -1050,13 +1050,13 @@ function inviscid_rhs_el!(u, params,
 
     xmin = params.xmin; xmax = params.xmax; ymax = params.ymax
 
-    # Kinetic-energy/entropy preserving flux differencing (M. Artiano,
+    # Flux differencing (M. Artiano,
     # ported from ma/ab_dev): instead of the pointwise flux F,G we
     # precompute per-node auxiliary states (primitive variables plus the
     # log/power terms needed by the non-linear means) in params.fluxaux
     # and assemble the RHS from symmetric two-point volume fluxes in
-    # _expansion_inviscid_KEP!.
-    lkep = params.inputs[:lkep]::Bool
+    # _expansion_inviscid_flux_differencing!.
+    flux_differencing = params.inputs[:flux_differencing]::Bool
     fluxaux_floor = params.inputs[:fluxaux_floor]::Float64
 
     for iel = 1:nelem
@@ -1064,7 +1064,7 @@ function inviscid_rhs_el!(u, params,
 
             ip = connijk[iel,i,j]
 
-            if lkep
+            if flux_differencing
                 user_fluxaux!(@view(params.fluxaux[ip,:]), SD,
                               @view(params.uaux[ip,:]),
                               params.SOL_VARS_TYPE,
@@ -1100,8 +1100,8 @@ function inviscid_rhs_el!(u, params,
             end
         end
 
-        if lkep
-            _expansion_inviscid_KEP!(u,
+        if flux_differencing
+            _expansion_inviscid_flux_differencing!(u,
                                      params.neqs, params.mesh.ngl,
                                      params.basis.dψ, params.ω,
                                      params.S,
@@ -1158,7 +1158,7 @@ function inviscid_rhs_el!(u, params,
                          params.mesh.connijk, params.mesh.poin_in_bdy_face,
                          params.mesh.elem_to_face, params.mesh.bdy_face_type,
                          Float64(params.xmin), Float64(params.xmax), Float64(params.zmax),
-                         params.inputs[:lkep]::Bool, params.fluxaux, params.volume_flux,
+                         params.inputs[:flux_differencing]::Bool, params.fluxaux, params.volume_flux,
                          params.inputs[:fluxaux_floor]::Float64)
 end
 
@@ -1177,13 +1177,13 @@ function _inviscid_rhs_el_3d!(u, uaux, qe,
                               connijk_mesh, poin_in_bdy_face,
                               elem_to_face, bdy_face_type,
                               xmin, xmax, zmax,
-                              lkep, fluxaux, volume_flux, fluxaux_floor)
+                              flux_differencing, fluxaux, volume_flux, fluxaux_floor)
     for iel = 1:nelem
         for k = 1:ngl, j = 1:ngl, i=1:ngl
 
             ip = connijk[iel,i,j,k]
 
-            if lkep
+            if flux_differencing
                 user_fluxaux!(@view(fluxaux[ip,:]), SD,
                               @view(uaux[ip,:]),
                               SOL_VARS_TYPE, volume_flux, fluxaux_floor)
@@ -1231,8 +1231,8 @@ function _inviscid_rhs_el_3d!(u, uaux, qe,
             end
         end
 
-        if lkep
-            _expansion_inviscid_KEP!(u, neqs, ngl, dψ, ω,
+        if flux_differencing
+            _expansion_inviscid_flux_differencing!(u, neqs, ngl, dψ, ω,
                                      S, Je,
                                      dξdx, dξdy, dξdz,
                                      dηdx, dηdy, dηdz,
@@ -2397,7 +2397,7 @@ function _expansion_inviscid!(u, neqs, ngl, dψ, ω,
 end
 
 #
-# Kinetic-energy/entropy preserving (KEP) flux-differencing expansion
+# Flux-differencing volume expansion
 # (M. Artiano, ported from ma/ab_dev).
 #
 # fluxaux[ip,:] holds the per-node auxiliary state written by
@@ -2412,7 +2412,7 @@ end
 # arrays (dFdξ/dFdη/...) of the original ma/ab_dev implementation are
 # not needed here.
 #
-function _expansion_inviscid_KEP!(u, neqs, ngl, dψ, ω,
+function _expansion_inviscid_flux_differencing!(u, neqs, ngl, dψ, ω,
                                   S,
                                   Je,
                                   dξdx, dξdy,
@@ -2468,7 +2468,7 @@ function _expansion_inviscid_KEP!(u, neqs, ngl, dψ, ω,
     end
 end
 
-function _expansion_inviscid_KEP!(u, neqs, ngl, dψ, ω,
+function _expansion_inviscid_flux_differencing!(u, neqs, ngl, dψ, ω,
                                   S,
                                   Je,
                                   dξdx, dξdy, dξdz,

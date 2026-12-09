@@ -202,7 +202,7 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
     comm = MPI.COMM_WORLD
     rank = MPI.Comm_rank(comm)
     if rank == 0
-        @printf(" Initialize fields for 2D CompEuler (rampCaoEtAl2021_M7: Mach-%.1f 15-deg compression ramp, KEP + positivity) ... \n", RAMP_MACH)
+        @printf(" Initialize fields for 2D CompEuler (rampCaoEtAl2021_M7: Mach-%.1f 15-deg compression ramp, flux differencing + positivity) ... \n", RAMP_MACH)
     end
 
     #---------------------------------------------------------------------------------
@@ -265,7 +265,7 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
     #
     # Two defects met in that one cell, and both are in this starting field
     # rather than in the scheme (the inviscid operator, the metrics, the
-    # outflow and the KEP flux differencing were all cleared to machine zero
+    # outflow and the flux differencing were all cleared to machine zero
     # by problems/CompEuler/rampFreeStreamTest):
     #
     # (1) THE max() WAS A KINK. delta = max(delta_floor, delta_ref*sqrt(s/sref))

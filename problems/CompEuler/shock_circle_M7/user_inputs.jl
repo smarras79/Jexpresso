@@ -40,7 +40,7 @@ function user_inputs()
         # same aliasing error buys four times the pressure error, the pressure
         # drives the momentum flux, and the loop closes everywhere at once.
         #
-        # THE STABILISING CHOICE IS THEREFORE :lkep, NOT MORE VISCOSITY, and
+        # THE STABILISING CHOICE IS THEREFORE :flux_differencing, NOT MORE VISCOSITY, and
         # it is set in this deck rather than left to an environment variable
         # because it is the deck's answer, not a sweep.
         #---------------------------------------------------------------------------
@@ -122,9 +122,9 @@ function user_inputs()
         # THE STABILISATION. Flux differencing with an entropy-conservative
         # two-point volume flux.
         #
-        # With :lkep the inviscid RHS is not assembled from the pointwise flux
+        # With :flux_differencing the inviscid RHS is not assembled from the pointwise flux
         # but from symmetric two-point volume fluxes
-        # (_expansion_inviscid_KEP! in rhs.jl), fed by the user_fluxaux!
+        # (_expansion_inviscid_flux_differencing! in rhs.jl), fed by the user_fluxaux!
         # methods in src/kernel/operators/volume_fluxes_2d.jl. That
         # construction removes the
         # aliasing-driven transfer into the grid-scale modes by construction —
@@ -139,7 +139,7 @@ function user_inputs()
         # this case behaves identically under central_euler(), the two-point
         # machinery is not what is helping.
         #---------------------------------------------------------------------------
-        :lkep                 => true,
+        :flux_differencing    => true,
         :volume_flux          => ranocha(),
         # Floor on ρ and p in the flux-differencing aux state (see
         # volume_fluxes_2d.jl). ranocha() takes log(ρ) and log(p), so a single
@@ -190,7 +190,7 @@ function user_inputs()
         # NO :dsgs_Cmin. A background floor is the obvious lever for the
         # free-stream checkerboard, but it is a viscosity applied everywhere
         # including inside the boundary layer, and it would corrupt the wall
-        # heat flux this case exists to measure. :lkep is meant to make it
+        # heat flux this case exists to measure. :flux_differencing is meant to make it
         # unnecessary. If the free stream still quilts, :dsgs_Cmin => 0.01 is
         # the first thing to try, and the heat flux must then be re-checked.
         #---------------------------------------------------------------------------
