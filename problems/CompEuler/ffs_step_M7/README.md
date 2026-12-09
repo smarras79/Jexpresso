@@ -240,9 +240,8 @@ symmetric two-point volume fluxes (`_expansion_inviscid_KEP!`) instead of the
 pointwise flux — `ranocha()` (entropy conservative), `kennedy_gruber()`, or
 `central_euler()` as the control. This removes the aliasing-driven transfer by
 construction, which is exactly the term the argument above is made of. The
-`user_fluxaux!` methods it needs are in `user_flux.jl`, copied from
-`CompEuler/kelvinHelmholtzChan2022` where this path is exercised for the same
-2D total-energy system.
+`user_fluxaux!` methods and two-point fluxes it needs are in
+`src/kernel/operators/volume_fluxes_2d.jl`.
 
 ```bash
 JEXPRESSO_M7_KEP=ranocha JEXPRESSO_M7_TEND=1.5e-3 $J

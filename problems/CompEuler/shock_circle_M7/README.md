@@ -173,8 +173,8 @@ across the layer, density following from `p∞` and the blended `T`. The wall no
 then starts at `ρE = 12.55`, which is what the BC would set it to anyway — no
 jump. The real boundary layer grows out of it.
 
-Separately, `user_flux.jl` now floors `ρ` and `p` at `FLUXAUX_FLOOR = 1e-14`
-before `ranocha()` takes their logarithms. A single node at `p ≤ 0` was not
+Separately, `:fluxaux_floor => 1.0e-14` floors `ρ` and `p` before `ranocha()`
+takes their logarithms. A single node at `p ≤ 0` was not
 degrading the answer, it was throwing `DomainError` out of `log` and killing the
 run from inside the RHS. **If that floor engages anywhere but the first few
 steps the run is wrong** — it is a guard, not a fix.

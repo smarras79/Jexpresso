@@ -125,7 +125,8 @@ function user_inputs()
         # With :lkep the inviscid RHS is not assembled from the pointwise flux
         # but from symmetric two-point volume fluxes
         # (_expansion_inviscid_KEP! in rhs.jl), fed by the user_fluxaux!
-        # methods in user_flux.jl. That construction removes the
+        # methods in src/kernel/operators/volume_fluxes_2d.jl. That
+        # construction removes the
         # aliasing-driven transfer into the grid-scale modes by construction —
         # it is aimed at the exact term the header argues is killing these
         # runs, and unlike a filter or a viscosity floor it costs nothing in
@@ -140,6 +141,13 @@ function user_inputs()
         #---------------------------------------------------------------------------
         :lkep                 => true,
         :volume_flux          => ranocha(),
+        # Floor on ρ and p in the flux-differencing aux state (see
+        # volume_fluxes_2d.jl). ranocha() takes log(ρ) and log(p), so a single
+        # node at p <= 0 in the startup transient (p = -0.296 Pa against 5 Pa,
+        # measured on shock_circle_M7) throws a DomainError inside the RHS.
+        # 1e-14 is far below any physical ρ or p here, so it only acts on
+        # states that have already left the realizable set.
+        :fluxaux_floor        => 1.0e-14,
         #---------------------------------------------------------------------------
         # Molecular viscosity: Sutherland, standard air constants. μ(125 K) =
         # 8.656e-6 Pa·s, which with the free stream of initialize.jl gives
