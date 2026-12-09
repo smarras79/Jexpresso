@@ -233,6 +233,8 @@ include(joinpath( "kernel", "operators", "operators.jl"))
 
 include(joinpath( "kernel", "operators", "dg_fluxes.jl"))
 
+include(joinpath( "kernel", "operators", "volume_fluxes.jl"))
+
 include(joinpath( "kernel", "operators", "rhs.jl"))
 
 # SEM right-hand side on the spherical shell (+ the modal filter).

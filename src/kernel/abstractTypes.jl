@@ -89,6 +89,8 @@ struct artiano_ec <: AbstractVolumeFlux end
 struct artiano_etec <: AbstractVolumeFlux end
 struct artiano_tec <: AbstractVolumeFlux end
 struct kennedy_gruber <: AbstractVolumeFlux end
+struct shima_et_al <: AbstractVolumeFlux end
+struct chandrashekar <: AbstractVolumeFlux end
 struct central_euler <: AbstractVolumeFlux end
 struct central_theta <: AbstractVolumeFlux end
 

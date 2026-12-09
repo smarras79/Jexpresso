@@ -1156,7 +1156,8 @@ function inviscid_rhs_el!(u, params,
                          S_micro_vec, qn_vec, flux_lw_vec, flux_sw_vec,
                          params.mesh.connijk, params.mesh.poin_in_bdy_face,
                          params.mesh.elem_to_face, params.mesh.bdy_face_type,
-                         Float64(params.xmin), Float64(params.xmax), Float64(params.zmax))
+                         Float64(params.xmin), Float64(params.xmax), Float64(params.zmax),
+                         params.inputs[:lkep]::Bool, params.fluxaux, params.volume_flux)
 end
 
 function _inviscid_rhs_el_3d!(u, uaux, qe,
@@ -1173,20 +1174,27 @@ function _inviscid_rhs_el_3d!(u, uaux, qe,
                               S_micro_vec, qn_vec, flux_lw_vec, flux_sw_vec,
                               connijk_mesh, poin_in_bdy_face,
                               elem_to_face, bdy_face_type,
-                              xmin, xmax, zmax)
+                              xmin, xmax, zmax,
+                              lkep, fluxaux, volume_flux)
     for iel = 1:nelem
         for k = 1:ngl, j = 1:ngl, i=1:ngl
 
             ip = connijk[iel,i,j,k]
 
-            user_flux!(@view(F[i,j,k,:]),
-                       @view(G[i,j,k,:]),
-                       @view(H[i,j,k,:]),
-                       @view(uaux[ip,:]),
-                       @view(qe[ip,:]),
-                       mesh,
-                       CL, SOL_VARS_TYPE;
-                       neqs=neqs, ip=ip)
+            if lkep
+                user_fluxaux!(@view(fluxaux[ip,:]), SD,
+                              @view(uaux[ip,:]),
+                              SOL_VARS_TYPE, volume_flux)
+            else
+                user_flux!(@view(F[i,j,k,:]),
+                           @view(G[i,j,k,:]),
+                           @view(H[i,j,k,:]),
+                           @view(uaux[ip,:]),
+                           @view(qe[ip,:]),
+                           mesh,
+                           CL, SOL_VARS_TYPE;
+                           neqs=neqs, ip=ip)
+            end
 
             if lsource
                 user_source!(@view(S[i,j,k,:]),
@@ -1221,21 +1229,33 @@ function _inviscid_rhs_el_3d!(u, uaux, qe,
             end
         end
 
-        _expansion_inviscid!(u,
-                             neqs, ngl,
-                             dψ, ω,
-                             F, G, H, S,
-                             Je,
-                             dξdx, dξdy, dξdz,
-                             dηdx, dηdy, dηdz,
-                             dζdx, dζdy, dζdz,
-                             rhs_el, iel,
-                             connijk_mesh,
-                             coords,
-                             poin_in_bdy_face,
-                             elem_to_face,
-                             bdy_face_type,
-                             CL, QT, SD, AD)
+        if lkep
+            _expansion_inviscid_KEP!(u, neqs, ngl, dψ, ω,
+                                     S, Je,
+                                     dξdx, dξdy, dξdz,
+                                     dηdx, dηdy, dηdz,
+                                     dζdx, dζdy, dζdz,
+                                     rhs_el, iel,
+                                     fluxaux, connijk,
+                                     volume_flux,
+                                     CL, QT, SD, AD)
+        else
+            _expansion_inviscid!(u,
+                                 neqs, ngl,
+                                 dψ, ω,
+                                 F, G, H, S,
+                                 Je,
+                                 dξdx, dξdy, dξdz,
+                                 dηdx, dηdy, dηdz,
+                                 dζdx, dζdy, dζdz,
+                                 rhs_el, iel,
+                                 connijk_mesh,
+                                 coords,
+                                 poin_in_bdy_face,
+                                 elem_to_face,
+                                 bdy_face_type,
+                                 CL, QT, SD, AD)
+        end
     end
 end
 
@@ -2382,7 +2402,9 @@ end
 # user_fluxaux! (primitive variables plus e.g. log(ρ), log(p), ρθ^(γ-1)
 # whenever the two-point flux needs logarithmic/Stolarsky means), and
 # flux_turbo(aux_l, aux_r, volume_flux_type) evaluates the symmetric
-# two-point volume flux (kennedy_gruber, ranocha, artiano_*, central_*).
+# two-point volume flux (kennedy_gruber, ranocha, shima_et_al, chandrashekar, artiano_*, central_*).
+# The 2D methods are defined in the problem's user_flux.jl; the 3D
+# total-energy methods (flux_turbo(…, ::NSD_3D)) are in volume_fluxes.jl.
 #
 # The accumulators are local SVectors (flux_turbo returns SVectors), so
 # the hot loop is fully type-stable and allocation-free — the scratch
@@ -2438,7 +2460,87 @@ function _expansion_inviscid_KEP!(u, neqs, ngl, dψ, ω,
                 dGdy = dGdξ*dξdy_ij + dGdη*dηdy_ij
 
                 for ieq=1:neqs
-                    rhs_el[iel,i,j,ieq] -= 1.5*ωJac*((dFdx[ieq] + dGdy[ieq]) - S[i,j,ieq])
+                    rhs_el[iel,i,j,ieq] -= ωJac*((dFdx[ieq] + dGdy[ieq]) - S[i,j,ieq])
+                end
+            end
+        end
+    end
+end
+
+function _expansion_inviscid_KEP!(u, neqs, ngl, dψ, ω,
+                                  S,
+                                  Je,
+                                  dξdx, dξdy, dξdz,
+                                  dηdx, dηdy, dηdz,
+                                  dζdx, dζdy, dζdz,
+                                  rhs_el, iel,
+                                  fluxaux, connijk,
+                                  volume_flux_type,
+                                  ::CL, QT::Inexact, SD::NSD_3D, AD::ContGal)
+
+    for k=1:ngl
+        ωk = ω[k]
+        for j=1:ngl
+            ωj = ω[j]
+            for i=1:ngl
+
+                @inbounds begin
+                    ip   = connijk[iel,i,j,k]
+                    ωJac = ω[i]*ωj*ωk*Je[iel,i,j,k]
+
+                    aux_ijk = @view(fluxaux[ip,:])
+
+                    # m = 1 seeds the SVector accumulators, m = 2:ngl accumulates:
+                    mjk = connijk[iel,1,j,k]
+                    imk = connijk[iel,i,1,k]
+                    ijm = connijk[iel,i,j,1]
+                    Fξ, Gξ, Hξ = flux_turbo(aux_ijk, @view(fluxaux[mjk,:]), volume_flux_type, SD)
+                    Fη, Gη, Hη = flux_turbo(aux_ijk, @view(fluxaux[imk,:]), volume_flux_type, SD)
+                    Fζ, Gζ, Hζ = flux_turbo(aux_ijk, @view(fluxaux[ijm,:]), volume_flux_type, SD)
+                    dFdξ = (2.0*dψ[1,i])*Fξ
+                    dGdξ = (2.0*dψ[1,i])*Gξ
+                    dHdξ = (2.0*dψ[1,i])*Hξ
+                    dFdη = (2.0*dψ[1,j])*Fη
+                    dGdη = (2.0*dψ[1,j])*Gη
+                    dHdη = (2.0*dψ[1,j])*Hη
+                    dFdζ = (2.0*dψ[1,k])*Fζ
+                    dGdζ = (2.0*dψ[1,k])*Gζ
+                    dHdζ = (2.0*dψ[1,k])*Hζ
+                    for m = 2:ngl
+                        mjk = connijk[iel,m,j,k]
+                        imk = connijk[iel,i,m,k]
+                        ijm = connijk[iel,i,j,m]
+                        Fξ, Gξ, Hξ = flux_turbo(aux_ijk, @view(fluxaux[mjk,:]), volume_flux_type, SD)
+                        Fη, Gη, Hη = flux_turbo(aux_ijk, @view(fluxaux[imk,:]), volume_flux_type, SD)
+                        Fζ, Gζ, Hζ = flux_turbo(aux_ijk, @view(fluxaux[ijm,:]), volume_flux_type, SD)
+                        dFdξ += (2.0*dψ[m,i])*Fξ
+                        dGdξ += (2.0*dψ[m,i])*Gξ
+                        dHdξ += (2.0*dψ[m,i])*Hξ
+                        dFdη += (2.0*dψ[m,j])*Fη
+                        dGdη += (2.0*dψ[m,j])*Gη
+                        dHdη += (2.0*dψ[m,j])*Hη
+                        dFdζ += (2.0*dψ[m,k])*Fζ
+                        dGdζ += (2.0*dψ[m,k])*Gζ
+                        dHdζ += (2.0*dψ[m,k])*Hζ
+                    end
+
+                    dξdx_ijk = dξdx[iel,i,j,k]
+                    dξdy_ijk = dξdy[iel,i,j,k]
+                    dξdz_ijk = dξdz[iel,i,j,k]
+                    dηdx_ijk = dηdx[iel,i,j,k]
+                    dηdy_ijk = dηdy[iel,i,j,k]
+                    dηdz_ijk = dηdz[iel,i,j,k]
+                    dζdx_ijk = dζdx[iel,i,j,k]
+                    dζdy_ijk = dζdy[iel,i,j,k]
+                    dζdz_ijk = dζdz[iel,i,j,k]
+
+                    dFdx = dFdξ*dξdx_ijk + dFdη*dηdx_ijk + dFdζ*dζdx_ijk
+                    dGdy = dGdξ*dξdy_ijk + dGdη*dηdy_ijk + dGdζ*dζdy_ijk
+                    dHdz = dHdξ*dξdz_ijk + dHdη*dηdz_ijk + dHdζ*dζdz_ijk
+
+                    for ieq=1:neqs
+                        rhs_el[iel,i,j,k,ieq] -= ωJac*((dFdx[ieq] + dGdy[ieq] + dHdz[ieq]) - S[i,j,k,ieq])
+                    end
                 end
             end
         end
