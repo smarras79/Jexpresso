@@ -494,7 +494,8 @@ def main():
     dirs = a.dirs or [os.path.join(a.base, f"output-{r}x{r}") for r in a.res]
     tags = [f"{r}x{r}" for r in a.res] if not a.dirs else \
            [re.sub(r"^output-", "", os.path.basename(os.path.normpath(d))) for d in dirs]
-    labels = a.labels or ([f"{r}" + r"$\times$" + f"{r}" for r in a.res] if not a.dirs else tags)
+    # titles show the number of grid points (elements x 4) per direction, e.g. 512 -> 2048x2048; tags/file names keep R
+    labels = a.labels or ([f"{4 * r}" + r"$\times$" + f"{4 * r}" for r in a.res] if not a.dirs else tags)
     if len(labels) != len(dirs):
         p.error("--labels needs one label per run")
     if a.timegrid:
