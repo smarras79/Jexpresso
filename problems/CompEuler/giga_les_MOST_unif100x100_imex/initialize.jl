@@ -403,6 +403,10 @@ const GIGALES_PRE_ZALL       = parse(Float64, get(ENV, "DBG_PREADAPT_ZALL", "0")
 const GIGALES_ZINV           = parse(Float64, get(ENV, "DBG_ZINV", "2400.0"))
 const GIGALES_ZCONVTOP       = parse(Float64, get(ENV, "DBG_ZCONVTOP", "12000.0"))
 const GIGALES_ZSPONGE        = parse(Float64, get(ENV, "DBG_ZSPONGE", "19000.0"))
+# DBG_ZL0 (m; default 0 = the sponge base): height above which the background drops to L0.
+# V1 uses 15000 -- above the measured cirrus top (nothing above 15 km in the 12 h dump) and
+# above the deep-convection anvil, so the L0 background never touches a cloud layer.
+const GIGALES_ZL0            = parse(Float64, get(ENV, "DBG_ZL0", "0.0"))
 # --- three-tier cloud refinement (entrainment/detrainment study) -------------------------
 # dense cloud / anvil (qn > DBG_AMR_TOL) below DBG_ZCONVTOP          -> level 2 (= paper BASE)
 # thin cirrus (qn > DBG_AMR_CIRRUS_TOL) in [DBG_ZCONVTOP, DBG_AMR_CIRRUS_TOP] -> level 2
@@ -414,7 +418,11 @@ const GIGALES_AMR_CIRRUS_TOL = parse(Float64, get(ENV, "DBG_AMR_CIRRUS_TOL", "1e
 const GIGALES_AMR_CIRRUS_TOP = parse(Float64, get(ENV, "DBG_AMR_CIRRUS_TOP", "15000.0"))
 const GIGALES_AMR_WMIN       = parse(Float64, get(ENV, "DBG_AMR_WMIN", "2.0"))
 # background level of an element from its centre height
-@inline _gigales_bg_level(zc, zsp) = zc < GIGALES_ZINV ? 2 : (zc < zsp ? 1 : 0)
+# Background level of an element from its centre height.  DBG_ZINV=0 disables the
+# shallow-convection L2 background (integer L1 below zsp, L0 above); DBG_ZL0 sets the
+# L1/L0 boundary (default the sponge base).
+@inline _gigales_bg_level(zc, zsp) =
+    (GIGALES_ZINV > 0.0 && zc < GIGALES_ZINV) ? 2 : (zc < zsp ? 1 : 0)
 # reference pressure of the sounding potential temperature (SAM: 1000 hPa); DBG_THETA_P0=101200 = the old, too-cold init
 const GIGALES_THETA_P0       = parse(Float64, get(ENV, "DBG_THETA_P0", "100000"))
 # DBG_HYDRO_P (default true): initial pressure by integrating the hydrostatic equation over the sounding's
@@ -518,7 +526,8 @@ function user_get_adapt_flags!(adapt_flags, inputs, old_ad_lvl, q, qe,
         # deep-convection cap. Cloud-free elements coarsen back to the background when the
         # cloud decays; elements that ended up below the background (e.g. after a
         # balance-driven coarsen) refine back to it.
-        target = _gigales_bg_level(zc, Float64(inputs[:zsponge]))
+        z_l0   = GIGALES_ZL0 > 0.0 ? GIGALES_ZL0 : Float64(inputs[:zsponge])
+        target = _gigales_bg_level(zc, z_l0)
         if zc < GIGALES_ZCONVTOP
             if any(qn_el .> tol)
                 if GIGALES_AMR_WMIN > 0.0 &&
@@ -584,7 +593,8 @@ function user_get_preadapt_flags!(adapt_flags, inputs, mesh, old_ad_lvl, connijk
             zc += mesh.z[connijk[iel, i, j, k]]
         end
         zc /= ngl * ngl * ngl
-        target = _gigales_bg_level(zc, Float64(inputs[:zsponge]))
+        z_l0   = GIGALES_ZL0 > 0.0 ? GIGALES_ZL0 : Float64(inputs[:zsponge])
+        target = _gigales_bg_level(zc, z_l0)
         adapt_flags[iel] = old_ad_lvl[iel] < target ? refine_flag : nothing_flag
     end
     

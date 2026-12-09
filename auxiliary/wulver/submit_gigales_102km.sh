@@ -26,11 +26,17 @@
 # an 80 GB card with room, but if the run OOMs raise --nodes.
 #
 # Deck: problems/CompEuler/giga_les_MOST_unif100x100_imex
-#   preadapt ladder:  L2 below 2.4 km (shallow convection), L1 to the sponge base 19 km,
-#                     L0 in the sponge and above
-#   dynamic:          dense cloud (qn > DBG_AMR_TOL) below 12 km -> L2 (= paper BASE 100 m)
-#                     thin cirrus (qn > 1e-6) 12-15 km      -> L2
-#                     convective core (cloud and |w| > DBG_AMR_WMIN) below 12 km -> L3
+#   Strategy A (default) -- the 24 h production run:
+#     background: uniform L1 below 15 km (DBG_PREADAPT=1, ZALL=15 km), L0 above
+#                 (the 60x60 strategy without the shallow-convection L2 zone);
+#     dynamic:    dense cloud (qn > 1e-4) below 12 km -> L2 (= paper BASE 100 m),
+#                 thin cirrus (qn > 1e-6) 12-15 km    -> L2;
+#                 no L3 in this run (DBG_AMR_WMIN=999, DBG_AMR=2).
+#     budget: ~1.9e8 points, 8 nodes x 4 A100-80GB, dt = 1.0, 86400 steps = 24 h.
+#     The 12 h production (L2 clouds, dt=1.0, vertical 25-50 m nodes) ran at CFL 0.6;
+#     at dt=1.0 our L2 vertical (25 m nodes below 1.2 km) keeps the same margin.
+#     Entrainment/detrainment with |w|>2 cores at L3 is a separate small-domain study
+#     (dt must drop to ~0.5 there; 12.8-25.6 km subdomains restart from these dumps).
 #
 # Restart chaining: the 3-day QoS limit is below the wall time of the 12 h sim, so the
 # script resumes from the last AMR dump when one exists and calls `scontrol requeue`
@@ -66,14 +72,17 @@ export PSM3_NUM_SEND_WQES=1024 PSM3_NUM_RECV_WQES=1024
 
 #--- deck configuration --------------------------------------------------------
 export DBG_TAG=${DBG_TAG:-G100}
-export DBG_TEND=${DBG_TEND:-43200}
-export DBG_DIAG_DT=${DBG_DIAG_DT:-10800}    # 3 h dumps: ~52 GB each at this size
+export DBG_TEND=${DBG_TEND:-86400}
+export DBG_DT=${DBG_DT:-1.0}                  # 60x60 production: dt=1.0 (L2 vertical proved at CFL 0.6)
+export DBG_DIAG_DT=${DBG_DIAG_DT:-21600}    # 6 h dumps: ~40 GB each x4 for the 24 h run
 export DBG_GSTAT_START=0 DBG_GSTAT_DT=60
 export DBG_NOISE=sam0 DBG_SAM_SEED=42
 export DBG_MESH=$MESH
-export DBG_PREADAPT=2 DBG_AMR=3 DBG_AMR_FREQ=100
-export DBG_ZINV=2400 DBG_ZCONVTOP=12000 DBG_ZSPONGE=19000
-export DBG_AMR_WMIN=${DBG_AMR_WMIN:-2.0}
+export DBG_PREADAPT=1 DBG_PREADAPT_ZALL=${DBG_PREADAPT_ZALL:-15000} DBG_AMR=2 DBG_AMR_FREQ=100
+export DBG_ZINV=${DBG_ZINV:-0}                 # 0 = no shallow L2 background (strategy A)
+export DBG_ZL0=${DBG_ZL0:-15000}               # L1/L0 boundary: above the measured cirrus top
+export DBG_AMR_WMIN=${DBG_AMR_WMIN:-999}       # 999 = no L3 in the 24 h run (L3 needs dt~0.5)
+export DBG_ZCONVTOP=12000 DBG_ZSPONGE=19000
 export DBG_AMR_CIRRUS_TOL=1e-6 DBG_AMR_CIRRUS_TOP=15000
 export DBG_AMR_TOL=${DBG_AMR_TOL:-1e-4}
 export DBG_ALLOW_STATIC_AMR=1 JEXPRESSO_FILTER_GPU=1 JEXPRESSO_FILTER_GPU_NCC=1 DBG_W2_BUDGET=false
@@ -94,7 +103,7 @@ export JEXPRESSO_STATE_DEV=1 JEXPRESSO_SCHUR_DEV_SOLVE=1 JEXPRESSO_DEV_STORAGE=1
 export JEXPRESSO_AMR_CACHE_AUDIT=60
 export JEXPRESSO_OUTDIR=${JEXPRESSO_OUTDIR:-/project/smarras/smarras/gigales_out}
 
-OUT=$JEXPRESSO_OUTDIR/${CASE}_imex_dt2.0_${DBG_TAG}/CompEuler/${CASE}/output
+OUT=$JEXPRESSO_OUTDIR/${CASE}_imex_dt${DBG_DT}_${DBG_TAG}/CompEuler/${CASE}/output
 if [ -f "$OUT/simulation.pvd" ]; then
   export DBG_RESTART_AMR=true
   echo "--- restarting from $(tail -3 "$OUT/simulation.pvd" | grep -o 'iter_[0-9]*' | tail -1) ---"
