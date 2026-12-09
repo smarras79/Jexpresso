@@ -1591,8 +1591,31 @@ function read_vtk_restart_gigales!(q, mesh, inputs; output_dir="")
             @info " VTK restart (giga_les): last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
     else
-
-        inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        # iout is already known (typically cached by sem_setup's pvd probe).  Take
+        # the restart time from the timestamp the pvd recorded for THAT dump, not
+        # from the current output schedule: :diagnostics_at_times is built from the
+        # *current* DBG_DIAG_DT, so its iout-th slot equals the dump's time only
+        # when the cadence has not changed since the dump was written (restarting
+        # with a different cadence silently shifted tinit, e.g. 43200 -> 4800).
+        t_pvd = [-1.0]
+        if rank == 0
+            pvd_path = joinpath(vtk_dir, "simulation.pvd")
+            if isfile(pvd_path)
+                for line in eachline(pvd_path)
+                    m = match(r"timestep=\"([0-9eE+\-.]+)\"\s+file=\"iter_(\d+)\.pvtu\"", line)
+                    if m !== nothing && parse(Int, m.captures[2]) == inputs[:restart_vtk_iout]
+                        t_pvd[1] = parse(Float64, m.captures[1])
+                        break
+                    end
+                end
+            end
+        end
+        MPI.Bcast!(t_pvd, 0, comm)
+        if t_pvd[1] >= 0.0
+            inputs[:tinit] = t_pvd[1]
+        else
+            inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        end
         if rank == 0
             @info " VTK restart: snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
@@ -1694,8 +1717,31 @@ function read_vtk_restart!(q, mesh, inputs, PhysConst; output_dir="")
             @info " VTK restart: last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
     else
-
-        inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        # iout is already known (typically cached by sem_setup's pvd probe).  Take
+        # the restart time from the timestamp the pvd recorded for THAT dump, not
+        # from the current output schedule: :diagnostics_at_times is built from the
+        # *current* DBG_DIAG_DT, so its iout-th slot equals the dump's time only
+        # when the cadence has not changed since the dump was written (restarting
+        # with a different cadence silently shifted tinit, e.g. 43200 -> 4800).
+        t_pvd = [-1.0]
+        if rank == 0
+            pvd_path = joinpath(vtk_dir, "simulation.pvd")
+            if isfile(pvd_path)
+                for line in eachline(pvd_path)
+                    m = match(r"timestep=\"([0-9eE+\-.]+)\"\s+file=\"iter_(\d+)\.pvtu\"", line)
+                    if m !== nothing && parse(Int, m.captures[2]) == inputs[:restart_vtk_iout]
+                        t_pvd[1] = parse(Float64, m.captures[1])
+                        break
+                    end
+                end
+            end
+        end
+        MPI.Bcast!(t_pvd, 0, comm)
+        if t_pvd[1] >= 0.0
+            inputs[:tinit] = t_pvd[1]
+        else
+            inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        end
         if rank == 0
             @info " VTK restart: snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
@@ -1819,8 +1865,31 @@ function read_vtk_amr_restart!(q, mesh, inputs; output_dir="",
             @info " VTK restart: last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
     else
-
-        inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        # iout is already known (typically cached by sem_setup's pvd probe).  Take
+        # the restart time from the timestamp the pvd recorded for THAT dump, not
+        # from the current output schedule: :diagnostics_at_times is built from the
+        # *current* DBG_DIAG_DT, so its iout-th slot equals the dump's time only
+        # when the cadence has not changed since the dump was written (restarting
+        # with a different cadence silently shifted tinit, e.g. 43200 -> 4800).
+        t_pvd = [-1.0]
+        if rank == 0
+            pvd_path = joinpath(vtk_dir, "simulation.pvd")
+            if isfile(pvd_path)
+                for line in eachline(pvd_path)
+                    m = match(r"timestep=\"([0-9eE+\-.]+)\"\s+file=\"iter_(\d+)\.pvtu\"", line)
+                    if m !== nothing && parse(Int, m.captures[2]) == inputs[:restart_vtk_iout]
+                        t_pvd[1] = parse(Float64, m.captures[1])
+                        break
+                    end
+                end
+            end
+        end
+        MPI.Bcast!(t_pvd, 0, comm)
+        if t_pvd[1] >= 0.0
+            inputs[:tinit] = t_pvd[1]
+        else
+            inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        end
         if rank == 0
             @info " VTK restart: snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end

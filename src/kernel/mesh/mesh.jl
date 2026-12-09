@@ -5954,6 +5954,19 @@ function load_p4est_checkpoint_model(base_model, forest_file::String)
             connectivity_ref)
     end
 
+    # DBG_FOREST_CMP: compare the connectivity read from the checkpoint file with
+    # the one the base model was built with.  A mismatch means the forest's tree
+    # numbering cannot be reinterpreted with base_model.ptr_pXest_connectivity.
+    if get(ENV, "JEXPRESSO_DBG_FOREST", "0") == "1" && MPI.Comm_rank(get_mpi_comm()) == 0
+        let co_base = base_model.ptr_pXest_connectivity,
+            co_file = connectivity_ref[]
+            nb = co_base[].num_trees
+            nf = co_file[].num_trees
+            println(" # [FOREST-CMP] num_trees: base_connectivity=$nb file_connectivity=$nf")
+            println(" # [FOREST-CMP] num_vertices: base=$(co_base[].num_vertices) file=$(co_file[].num_vertices)")
+        end
+    end
+
     # Ghost layer and lnodes for a non-conforming (AMR) forest
     ptr_ghost  = GridapP4est.setup_pXest_ghost(pXest_type, loaded_ptr_pXest)
     ptr_lnodes = GridapP4est.setup_pXest_lnodes_nonconforming(pXest_type, loaded_ptr_pXest, ptr_ghost)
