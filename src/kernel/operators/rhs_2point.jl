@@ -55,7 +55,7 @@ end
     return ρ, u_vel, v_vel, p
 end
 
-function _expansion_inviscid_KEP_twopoint!(u, uprimitive, 
+function _expansion_inviscid_flux_differencing_twopoint!(u, uprimitive, 
                                            neqs, ngl, dψ, ω,
                                            F, G, S,
                                            Je,

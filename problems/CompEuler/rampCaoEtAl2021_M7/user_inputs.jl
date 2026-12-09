@@ -12,11 +12,11 @@ function user_inputs()
         # and is still the paper-faithful reference; run both if you want
         # the comparison.  What is different here, and nothing else:
         #
-        #   (a) :lkep => true with :volume_flux => ranocha().  The inviscid
+        #   (a) :flux_differencing => true with :volume_flux => ranocha().  The inviscid
         #       volume term becomes entropy-conservative flux differencing
         #       instead of the aliased collocation flux.  This is the
         #       stabilisation aimed at the actual M-squared mechanism --
-        #       see the block at :lkep below.
+        #       see the block at :flux_differencing below.
         #
         #   (b) :lpositivity => true.  A last-resort repair of rho and of
         #       the internal energy, applied to uaux once per RHS call
@@ -245,8 +245,8 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # (a) KINETIC-ENERGY / ENTROPY-CONSERVATIVE FLUX DIFFERENCING.
         #
-        # With :lkep the inviscid volume term is not assembled from the
-        # pointwise flux in user_flux.jl.  _expansion_inviscid_KEP! (rhs.jl)
+        # With :flux_differencing the inviscid volume term is not assembled from the
+        # pointwise flux in user_flux.jl.  _expansion_inviscid_flux_differencing! (rhs.jl)
         # builds it from SYMMETRIC TWO-POINT fluxes instead; the per-node
         # auxiliary state (user_fluxaux!) and the two-point fluxes
         # (flux_turbo) are in src/kernel/operators/volume_fluxes_2d.jl.
@@ -279,7 +279,7 @@ function user_inputs()
         # the same under it as under ranocha(), the two-point machinery is
         # not what is helping and the diagnosis is somewhere else.
         #---------------------------------------------------------------------------
-        :lkep                 => true,
+        :flux_differencing    => true,
         :volume_flux          => ranocha(),
         # Floor on ρ and p in the flux-differencing aux state (see
         # volume_fluxes_2d.jl). ranocha() takes log(ρ) and log(p), so a single

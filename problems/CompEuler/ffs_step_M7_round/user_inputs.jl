@@ -8,7 +8,7 @@
 #   JEXPRESSO_M7_MU       slots 2-4 (μ, κ) multiplier          default 4.0
 #   JEXPRESSO_M7_CMAX     :dsgs_Cmax, the cap constant         default 0.5
 #   JEXPRESSO_M7_CMIN     :dsgs_Cmin, background floor         default 0.0
-#   JEXPRESSO_M7_KEP      "none" | "ranocha" | "kg" | "central" default none
+#   JEXPRESSO_M7_FLUX_DIFFERENCING "none" | "ranocha" | "kg" | "central" default none
 #   JEXPRESSO_M7_MACH     free-stream Mach (initialize.jl)      default 7.0
 #   JEXPRESSO_M7_FILTER   modal-filter blend μ_x, 0 = off      default 0.0
 #   JEXPRESSO_M7_DT       :Δt                                  default 5.0e-8
@@ -21,9 +21,9 @@
 _m7_s(k, d)  = get(ENV, k, d)
 _m7_f(k, d)  = parse(Float64, get(ENV, k, string(d)))
 _m7_i(k, d)  = parse(Int,     get(ENV, k, string(d)))
-# JEXPRESSO_M7_KEP -> (:lkep, :volume_flux). See the note by :lkep below.
-_m7_kep()    = lowercase(get(ENV, "JEXPRESSO_M7_KEP", "none"))
-_m7_vflux()  = (k = _m7_kep();
+# JEXPRESSO_M7_FLUX_DIFFERENCING -> (:flux_differencing, :volume_flux). See the note by :flux_differencing below.
+_m7_flux_differencing() = lowercase(get(ENV, "JEXPRESSO_M7_FLUX_DIFFERENCING", "none"))
+_m7_vflux()  = (k = _m7_flux_differencing();
                 k == "kg"      ? kennedy_gruber() :
                 k == "central" ? central_euler()  : ranocha())
 
@@ -197,8 +197,8 @@ function user_inputs()
         # Physical parameters / constants
         #---------------------------------------------------------------------------
         :energy_equation      => "energy",        # slot 4 is ρE — see note (1)
-        # JEXPRESSO_M7_KEP. Assemble the inviscid RHS by FLUX DIFFERENCING
-        # from symmetric two-point volume fluxes (_expansion_inviscid_KEP! in
+        # JEXPRESSO_M7_FLUX_DIFFERENCING. Assemble the inviscid RHS by FLUX DIFFERENCING
+        # from symmetric two-point volume fluxes (_expansion_inviscid_flux_differencing! in
         # rhs.jl) instead of from the pointwise flux. The aux states and the
         # two-point fluxes it needs are in src/kernel/operators/volume_fluxes_2d.jl.
         #
@@ -216,10 +216,10 @@ function user_inputs()
         #
         # NOTE the DynSGS sensor. :dsgs_sensor => "legacy" reads the ASSEMBLED
         # RHS, which is filled on both paths, so it keeps working. The
-        # "residual" sensor reads params.rhs_el, which the KEP branch may not
-        # fill — check before combining JEXPRESSO_M7_KEP with
+        # "residual" sensor reads params.rhs_el, which the flux-differencing branch may not
+        # fill — check before combining JEXPRESSO_M7_FLUX_DIFFERENCING with
         # JEXPRESSO_M7_SENSOR=residual.
-        :lkep                 => (_m7_kep() != "none"),
+        :flux_differencing    => (_m7_flux_differencing() != "none"),
         :volume_flux          => _m7_vflux(),
         # Floor on ρ and p in the flux-differencing aux state (see
         # volume_fluxes_2d.jl). ranocha() takes log(ρ) and log(p), so a single

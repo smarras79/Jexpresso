@@ -1,6 +1,6 @@
 #
 # volume_fluxes_3d.jl — Two-point volume fluxes for the flux-differencing
-# expansion (:lkep => true), 3D compressible Euler in total energy (ρ, ρu, ρv, ρw, ρE).
+# expansion (:flux_differencing => true), 3D compressible Euler in total energy (ρ, ρu, ρv, ρw, ρE).
 #
 # user_fluxaux!(aux, ::NSD_3D, q, ::TOTAL, volume_flux, fluxaux_floor) fills
 # fluxaux[ip,:] = [ρ, u, v, w, p, ρE] once per node, and

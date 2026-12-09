@@ -134,7 +134,7 @@ JEXPRESSO_M7_MU1=4.0        JEXPRESSO_M7_TEND=1.0e-3 $J   # more β∇ρ density
 | `JEXPRESSO_M7_MU` | 4.0 | slots 2-4, applied *after* the cap |
 | `JEXPRESSO_M7_CMAX` | 0.5 | `μ_cap = Cmax·Δ·ρ_max·(|u|+c)` |
 | `JEXPRESSO_M7_CMIN` | 0.0 | unconditional floor `Cmin·Δ·ρ_max·(|u|+c)`; cell Re = 1/Cmin |
-| `JEXPRESSO_M7_KEP` | `none` | `ranocha` / `kg` / `central`: KEP flux differencing |
+| `JEXPRESSO_M7_FLUX_DIFFERENCING` | `none` | `ranocha` / `kg` / `central`: flux differencing |
 | `JEXPRESSO_M7_MACH` | 7.0 | free-stream Mach number |
 | `JEXPRESSO_M7_FILTER` | 0.0 | Boyd-Vandeven blend μ_x; see below |
 | `JEXPRESSO_M7_DT` / `_TEND` / `_REF` | 5.0e-8 / 3.5e-3 / 0 | |
@@ -235,8 +235,8 @@ with anything geometric, that is the answer. (`|u|+c` only doubles between M3
 and M7 while the amplification quadruples, so the two scalings are
 distinguishable.)
 
-`JEXPRESSO_M7_KEP` assembles the inviscid RHS by **flux differencing** from
-symmetric two-point volume fluxes (`_expansion_inviscid_KEP!`) instead of the
+`JEXPRESSO_M7_FLUX_DIFFERENCING` assembles the inviscid RHS by **flux differencing** from
+symmetric two-point volume fluxes (`_expansion_inviscid_flux_differencing!`) instead of the
 pointwise flux — `ranocha()` (entropy conservative), `kennedy_gruber()`, or
 `central_euler()` as the control. This removes the aliasing-driven transfer by
 construction, which is exactly the term the argument above is made of. The
@@ -244,15 +244,15 @@ construction, which is exactly the term the argument above is made of. The
 `src/kernel/operators/volume_fluxes_2d.jl`.
 
 ```bash
-JEXPRESSO_M7_KEP=ranocha JEXPRESSO_M7_TEND=1.5e-3 $J
+JEXPRESSO_M7_FLUX_DIFFERENCING=ranocha JEXPRESSO_M7_TEND=1.5e-3 $J
 JEXPRESSO_M7_MACH=5.0    JEXPRESSO_M7_TEND=1.5e-3 $J
 JEXPRESSO_M7_MACH=4.0    JEXPRESSO_M7_TEND=1.5e-3 $J
 ```
 
-Caveat to check on the first KEP run: `:dsgs_sensor => "legacy"` reads the
+Caveat to check on the first flux-differencing run: `:dsgs_sensor => "legacy"` reads the
 assembled RHS, which is filled on both paths. The `"residual"` sensor reads
-`params.rhs_el`, which the KEP branch may not fill — don't combine
-`JEXPRESSO_M7_KEP` with `JEXPRESSO_M7_SENSOR=residual` without checking.
+`params.rhs_el`, which the flux-differencing branch may not fill — don't combine
+`JEXPRESSO_M7_FLUX_DIFFERENCING` with `JEXPRESSO_M7_SENSOR=residual` without checking.
 
 ### Why the DynSGS knobs each buy a factor and none of them fixes it
 

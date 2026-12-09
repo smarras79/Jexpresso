@@ -13,7 +13,7 @@ comparison — that is the point of the fork.
 
 | | change | where |
 |---|---|---|
-| **(a)** | `:lkep => true`, `:volume_flux => ranocha()` — entropy-conservative two-point flux differencing replaces the aliased collocation volume term | `user_inputs.jl` (also `:fluxaux_floor`); `user_fluxaux!` / `flux_turbo` in `src/kernel/operators/volume_fluxes_2d.jl` |
+| **(a)** | `:flux_differencing => true`, `:volume_flux => ranocha()` — entropy-conservative two-point flux differencing replaces the aliased collocation volume term | `user_inputs.jl` (also `:fluxaux_floor`); `user_fluxaux!` / `flux_turbo` in `src/kernel/operators/volume_fluxes_2d.jl` |
 | **(b)** | `:lpositivity => true` with floors at 1e-6 of the free stream, plus its self-audit | `user_inputs.jl` |
 | **(c)** | `const RAMP_MACH = 7.7`, read by both the free stream and the recovery temperature of the starting profile (it used to be written twice) | `initialize.jl` |
 
