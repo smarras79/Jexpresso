@@ -226,39 +226,150 @@ the production grid is unchanged to three digits.
 
 ---
 
+## The corner shock in the starting field: TRIED, MEASURED WORSE, REVERTED
+
+This is kept as a record because the diagnosis that motivated it is still good
+and the fix was still wrong.
+
+**The diagnosis.** The `C_max = 0.1` run's first repair was at
+`(0.11635148, 0.00648136)` on RHS call 287 (step 57) — **2.1000 mm above the ramp
+surface** at `s = 117 mm`, where `δ = 2.2835 mm`: the element holding the
+boundary-layer edge, 16 mm along the ramp. The profile has no slope kink at
+`n = δ` (checked: `su → 1` with `d(su)/dn → 0`), so the starting field was clean
+there. What the IC lacked was the **shock**: it carried the undisturbed free stream
+everywhere outside the layer, including over the ramp, where a *horizontal* stream
+is pointed into a 15° wall. Wall-normal velocity in the outer flow at
+`(0.170, 0.020)` was **−446.6 m/s**, the same magnitude as the fix-2 defect at the
+top boundary, over the whole outer region of block B.
+
+**The fix that failed.** The exact weak oblique-shock solution (`β = 21.055°`,
+`M₂ = 4.651`, `p₂/p₁ = 8.762`, `T₂ = 301.8 K`) was painted into the outer flow,
+blended over `2·Δelem_s` normal to the shock, with the layer scaled to the state at
+its **edge**. It drove the outer wall-normal velocity to `+0.0`, every geometric
+and limit test passed, and the case got **worse on every measure**:
+
+| at step 280 | no shock IC | with shock IC |
+|---|---|---|
+| first repair | RHS call 287 (step 57) | **RHS call 217 (step 43)** |
+| node-visits | 1 127 622 | **1 413 150** |
+| `GLOBAL min p` | −179.8 Pa | **−1446.3 Pa** |
+| died at | step 517 | **step 360** |
+| at death | 0.0 % non-finite (localized) | **100 % (field gone)** |
+
+**Why, and why it is not a tuning problem.** The new first repair moved to
+`n = 2.2500 mm` where `δ = 2.2923 mm` — **onto the layer edge**, 0.04 mm below it.
+At that station the shock sits at `n = 1.863 mm` and the blend spans
+`n ∈ [1.260, 2.467] mm`, so **`δ` is inside the blend**. Inside the layer the rule
+was `p = p_edge`, so as the edge crossed the blend the pressure in the *whole*
+layer — down to the wall — ramped `760 → 6659 Pa` over 11.4 mm of arc:
+
+```
+dp/ds = 5.19e5 Pa/m imposed through the boundary layer, at the wall,
+        in exactly the viscous-interaction region
+```
+
+A streamwise shock inside the boundary layer: the thing the design set out to
+avoid, reached by another route. And it cannot be rescued by confining the shock to
+`n > δ`, because then the state is *discontinuous* at the edge — an 8.8× pressure
+jump across one node. **The inviscid oblique shock and the laminar profile are not
+compatible where they overlap, and on this case they overlap over the first ~22 mm
+of ramp, which is the whole region of interest.** Making them compatible is solving
+the viscous interaction, i.e. it is the answer, not an initial condition.
+
+So `initialize.jl` is back to the field that reached step 517. `:dsgs_Cmin` (below)
+was introduced in the same commit and is kept: it is independent of this, and the
+rerun with the IC reverted is the one-variable test that confirms it.
+
+### `:dsgs_Cmin`, and why the startup hold is the wrong way round
+
+`SGS.jl:1500` takes `μ = max(μ_fl, min(μ_cap, μ_res))` with
+`μ_fl = C_min·h·ρ_max·w_max`, so a floor applies **even when the residual sensor
+sees nothing**. That is the gap this case falls into: the sensor is seeded from the
+IC and needs a developed gradient, while a Mach-7.7 stream over a cold wall has its
+most violent steps *first*. `:dsgs_Cmin => 0.01` (a tenth of `C_max`) costs a
+viscous CFL of about 0.002 — negligible against the ~0.4 an explicit 2D step
+carries, but not zero on step one.
+
+The startup hold is **not** the instrument: `rhs.jl:220` holds the coefficient **at
+zero** for its first steps, so turning it up would integrate exactly the steps that
+need dissipation with none at all. `:dsgs_hold_steps` stays `0`.
+
+A time ramp on the inflow is also not the instrument, which is worth recording
+because it is the obvious thing to reach for after the astrophysical jet. The
+starting field already equals the inflow datum on `x = 0` exactly (verified), so the
+inflow was never the discontinuity.
+
+### What the three runs agree on: `Δt`
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| `C_max` | 0.5 | 0.1 | 0.1 + `C_min`, shock IC |
+| viscous CFL at step 300 | — | 0.455 | 0.425 |
+| viscous CFL at step 400 | 0.582 | 0.948 | — |
+| died at step | 597 | 517 | 360 |
+
+Every run crosses the ~0.4 explicit 2D diffusive limit by step 300 and dies shortly
+after, under three different viscosity settings. The quantity none of them varied is
+**`Δt = 4e-9`**. At `Δt = 1e-9` the same `ν` gives a viscous CFL of 0.106–0.237 at
+the same physical time, and the advective CFL drops to 0.04. That is the next
+measurement, and it is the one the `Δt` ladder below has been asking for.
+
+---
+
 ## The `C_max` correction, and what it does to `Δt`
 
 The `Δt` block derives everything from `ν_cap = C_max·Δ_elem·(|u|+c)` and
 concludes that the implied diffusion number is `5.8·C_max` times the advective
 CFL — which is why `:dsgs_Cmax` was lowered to `0.1`.
 
-**That is not what the kernel computes.** `_dsgs_2d_energy!` (`SGS.jl`) caps on
+`_dsgs_2d_energy!` (`SGS.jl`) caps on
 
 ```
-h = Δelem[ie]/ngl          μ_cap = C_max · h · ρ_max · w_max
+h = Δelem[ie]/ngl          μ_cap = C_max · h · ρ_max|K · w_max|K
 ```
 
-i.e. `Δ_elem` **already divided by the polynomial count**, and a *dynamic* cap, so
-`ρ` cancels in the parabolic limit. The kinematic cap is `C_max·(Δelem/5)·(|u|+c)`
-— **five times smaller** than the block assumes. So `5.8` is really `5.8/5 = 1.16`,
-and the table of `Δt` values is 5× too conservative. Measured against the kernel's
-own numbers, uniform grid, `Δt = 1e-9`:
+so `Δ_elem` **is** already divided by the polynomial count, and `h/Δx_min = 1.1583`
+on this grid. That part of the correction stands.
 
-| `C_max` | diffusion number | advective CFL |
+**The rest of it was wrong, and a run proved it.** The claim was that the cap is
+dynamic so `ρ` cancels, giving a kinematic cap `C_max·(Δelem/5)·(|u|+c)` and an
+implied diffusion number of `1.1583·C_max`. Two factors were dropped, and both are
+large precisely because this case has a **cold wall under a hypersonic stream**:
+
+1. `w_max = |u| + √(γT)`, and `T` in that kernel is the cv = 1 **scaled** internal
+   energy `p/((γ−1)ρ)`. So `√(γT) = c/√(γ−1) = 1.581·c`, not `c`. → **1.81×**
+2. `μ_cap` is keyed to `ρ_max` over the element, but the `ν = μ/ρ` the explicit
+   integrator actually feels acts where `ρ` is **smallest**. `ρ` does not cancel; it
+   amplifies by `ρ_max/ρ`, which the wall's 125 K → 1374 K swing makes ≈ 3.5. → **3.54×**
+
+Product **6.39×**, so the real ratio is `1.1583·C_max·6.39 = 7.4·C_max` — close to the
+`5.8·C_max` the original `Δt` block asserted, and nowhere near `1.1583·C_max`.
+
+**Measured, coarse grid, `Δt = 4e-9`, `C_max = 0.5`** (the run that found this):
+
+```
+Advective CFL 0.157   max|u| = 2.034e+03 m/s
+Viscous   CFL 0.582   max ν  = 3.902e-01 m²/s      <- over the ~0.4 explicit 2D limit
+max c = 1.330e+03 m/s at step 500  ->  T = 4401 K   (T_aw = 1374 K)
+died at step 597
+```
+
+| `C_max` | viscous CFL (coarse, `Δt=4e-9`) | |
 |---|---|---|
-| `0.1` | `0.0087` | `0.0755` |
-| `0.5` | `0.0437` | `0.0755` |
+| `0.1` | `0.116` | the value this deck started with |
+| `0.2` | `0.233` | |
+| `0.5` | `0.582` | **unstable — measured** |
 
-`C_max = 0.5` — Nazarov's parameter-free value — costs a diffusion number of
-**0.044**, not the ~2 the old factor implied. It has been restored. The cap was
-given up for nothing, on a case whose difficulty is too *little* dissipation at a
-singularity.
+So `C_max = 0.1` is **restored as the default**, and Nazarov's parameter-free `0.5`
+is not available on a cold-wall hypersonic case with an explicit integrator at this
+`Δt`. `JEXPRESSO_RAMP_CMAX` overrides it. The uniform grid's `Δt/Δx²` is within 0.5 %
+of the coarse grid's, so the same `C_max` should land at a similar viscous CFL there
+— inferred, not measured.
 
-The same correction frees `Δt`. And the measured ladder ("5.0e-9 died at step 3
-and 1.0e-9 ran 304 steps") was taken against a starting field that was illegal at
-the inflow plane — a death at step 3 at CFL 0.19 is not a Courant violation, it is
-that datum — **so it has to be re-measured now.** The per-mesh defaults are
-deliberately conservative so the first run after these fixes tests the fixes.
+The `Δt` ladder ("5.0e-9 died at step 3 and 1.0e-9 ran 304 steps") was still taken
+against a starting field that was illegal at the inflow plane, so a death at step 3
+at CFL 0.19 was that datum, not a Courant violation. That part has to be
+re-measured, now against `C_max = 0.1`.
 
 ---
 
@@ -266,10 +377,14 @@ deliberately conservative so the first run after these fixes tests the fixes.
 
 `JEXPRESSO_RAMP_MESH` selects it, and `Δt` moves **with** it:
 
-| grid | elements | `dy` | LGL gap | `Δt` | CFL | diff. no. (`C_max=0.5`) | steps to `2e-3` |
+| grid | elements | `dy` | LGL gap | `Δt` | adv. CFL | visc. CFL (`C_max=0.1`) | steps to `2e-3` |
 |---|---|---|---|---|---|---|---|
-| `coarse` 135×200 **(default)** | 27 000 | `3.00e-4` | `5.18e-5` | `4e-9` | 0.151 | 0.087 | 500 000 |
-| `uniform` 269×401 | 107 869 | `1.496e-4` | `2.584e-5` | `1e-9` | 0.076 | 0.044 | 2 000 000 |
+| `coarse` 135×200 **(default)** | 27 000 | `3.00e-4` | `5.18e-5` | `4e-9` | 0.157 ᵐ | **0.116** ᵐ | 500 000 |
+| `uniform` 269×401 | 107 869 | `1.496e-4` | `2.584e-5` | `1e-9` | 0.076 | ≈ 0.12 (inferred) | 2 000 000 |
+
+ᵐ measured at step 400 of a live run, not estimated. The earlier `diff. no.`
+column in this table came from the superseded identity and was 6.4× too small; see
+the `C_max` section.
 
 4× fewer elements **and** 4× fewer steps — **16× cheaper per unit physical time**,
 which is what makes this case something one can iterate on. Both grids are
@@ -295,7 +410,9 @@ JEXPRESSO_RAMP_STEPS run this many TIME STEPS, converted with the selected mesh'
                      Δt; wins over _TEND. The one to use for a diagnostic run.
 JEXPRESSO_RAMP_DT    overrides the per-mesh Δt
 JEXPRESSO_RAMP_TEND  final time (default 2e-3, the paper's)
-JEXPRESSO_RAMP_CMAX  DynSGS cap (default 0.5)
+JEXPRESSO_RAMP_CMAX  DynSGS cap (default 0.1; 0.5 measured unstable -- see above)
+JEXPRESSO_RAMP_CMIN  DynSGS background floor (default 0.01 -- see above; this is
+                     the knob the startup hold is NOT)
 JEXPRESSO_RAMP_HOLD  :dsgs_hold_steps (default 0 — ffs_step measures the hold as
                      fatal on an impulsively started wall case)
 ```

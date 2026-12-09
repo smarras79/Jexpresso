@@ -9,8 +9,11 @@
 #   JEXPRESSO_RAMP_STEPS run this many TIME STEPS (converted with the selected
 #                        mesh's Delta_t; the right knob for a diagnostic probe)
 #   JEXPRESSO_RAMP_TEND  final time (default 2e-3, the paper's)
-#   JEXPRESSO_RAMP_CMAX  DynSGS cap coefficient (default 0.5 -- see the note)
-#   JEXPRESSO_RAMP_HOLD  :dsgs_hold_steps (default 0 -- see the note)
+#   JEXPRESSO_RAMP_CMAX  DynSGS cap coefficient (default 0.1 -- 0.5 is MEASURED
+#                        unstable here: viscous CFL 0.582, died at step 597)
+#   JEXPRESSO_RAMP_HOLD  :dsgs_hold_steps (default 0 -- see the note; the hold holds
+#                        nu at ZERO, so it is the wrong way round for this case)
+#   JEXPRESSO_RAMP_CMIN  :dsgs_Cmin background viscosity floor (default 0.01)
 #---------------------------------------------------------------------------------
 _ramp_mesh() = String(lowercase(strip(get(ENV, "JEXPRESSO_RAMP_MESH", "coarse"))))
 # Final time. JEXPRESSO_RAMP_STEPS is the one to reach for on a diagnostic run:
@@ -27,8 +30,9 @@ function _ramp_tend()
     n === nothing || return n*_ramp_dt()
     return something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_TEND", "")), 2.0e-3)
 end
-_ramp_cmax() = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_CMAX", "")), 0.5)
+_ramp_cmax() = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_CMAX", "")), 0.1)
 _ramp_hold() = something(tryparse(Int,     get(ENV, "JEXPRESSO_RAMP_HOLD", "")), 0)
+_ramp_cmin() = something(tryparse(Float64, get(ENV, "JEXPRESSO_RAMP_CMIN", "")), 0.01)
 
 # mesh -> (file, Delta_t). Both grids are UNSTRETCHED (the stretching is what
 # this fork exists to avoid, see the mesh block); they differ by 2x in the
@@ -484,21 +488,35 @@ function user_inputs()
         # 5x in :Δt. It lowers the CAP only -- the residual coefficient
         # itself is untouched, so this is a bound on how much artificial
         # dissipation the sensor may apply, not a change to the sensor.
-        # RESTORED TO NAZAROV'S 0.5. The 0.1 was the answer to a factor 5.8 that
-        # is really 1.16, because the kernel caps on Delem/ngl and not on Delem
-        # (the full correction is in the Delta_t block above, verified against
-        # _dsgs_2d_energy! in SGS.jl). At 0.5 the diffusion number on the uniform
-        # grid at dt = 1e-9 is 0.044, and on the coarse grid at 4e-9 it is 0.087 --
-        # nowhere near the ~0.5 where the explicit step stops carrying the
-        # diffusion. This case is dissipation-starved at a singularity, so giving
-        # up 5x of the cap for nothing was expensive.
+        # IT WAS RAISED TO NAZAROV'S 0.5 AND THAT KILLED THE CASE. Measured on the
+        # coarse grid at dt = 4e-9: viscous CFL 0.582 (max nu = 0.390 m2/s), over
+        # the ~0.4 an explicit 2D step carries, with max c implying T = 4401 K
+        # against T_aw = 1374 K by step 500. It died at step 597.
+        #
+        # The argument for 0.5 held that the kernel caps on Delem/ngl rather than
+        # Delem, so the Delta_t block's factor 5.8 was really 1.16. The Delem/ngl
+        # part is right (h/dx_min = 1.1583 here). What it dropped is that the cap
+        #
+        #     mu_cap = Cmax * h * rho_max|K * w_max|K
+        #
+        # is a DYNAMIC viscosity, and rho does NOT cancel: the nu = mu/rho the
+        # integrator feels acts where rho is SMALLEST, so it is amplified by
+        # rho_max/rho, which this case's 125 K -> 1374 K wall swing makes ~3.5.
+        # And w_max = |u| + sqrt(gamma*T) with T the cv = 1 SCALED internal energy,
+        # so sqrt(gamma*T) = c/sqrt(gamma-1) = 1.581*c, not c. Product 6.39x, which
+        # reproduces the measured ratio exactly. So 5.8*Cmax was close and
+        # 1.1583*Cmax was not.
+        #
+        # Hence 0.1. Nazarov's parameter-free 0.5 is not available on a cold-wall
+        # hypersonic case with an explicit integrator at this dt.
         #
         # JEXPRESSO_RAMP_CMAX overrides. If a run survives and the shocks look
-        # over-damped, lower it; if it dies with max nu AT the cap (compare the
-        # CFL block's "max nu" with Cmax*(Delem/5)*(|u|+c) -- that line is already
-        # MPI-reduced and printed by rank 0, so it needs no debug flag), the cap is
-        # binding and this is the knob. If max nu is BELOW the cap, :dsgs_CR is the
-        # binding one instead and raising this does nothing.
+        # over-damped, lower it. To tell WHICH term binds, compare the CFL block's
+        # "max nu" against Cmax*(Delem/ngl)*(rho_max/rho)*(|u| + 1.581*c) -- NOT
+        # against Cmax*(Delem/ngl)*(|u|+c), which is what the superseded note said
+        # and which reads 6.4x low. That line is already MPI-reduced and printed by
+        # rank 0, so it needs no debug flag. If max nu is BELOW the cap, :dsgs_CR
+        # is the binding one instead and raising this does nothing.
         :dsgs_Cmax            => _ramp_cmax(),
         # STARTUP HOLD OFF, for the reason problems/CompEuler/ffs_step turns it off
         # and measures: that deck "runs this case to t = 8e-3; with the hold on it
@@ -515,6 +533,22 @@ function user_inputs()
         # not what killed it. It is off because it costs nothing and because every
         # measurement on this family says off.
         :dsgs_hold_steps      => _ramp_hold(),
+        #
+        # :dsgs_Cmin -- A BACKGROUND VISCOSITY FLOOR, and the right way round.
+        #
+        # SGS.jl:1500 computes mu_fl = Cmin*h*rho_max*w_max and takes
+        # mu = max(mu_fl, min(mu_cap, mu_res)), so the floor applies even when the
+        # residual sensor sees nothing. That is exactly the gap this case falls
+        # into: the sensor is seeded from the initial condition and needs a
+        # developed gradient before it reports one, while a Mach-7.7 stream over a
+        # cold wall has its most violent steps FIRST. The startup hold is the
+        # opposite instrument -- it holds nu at ZERO (rhs.jl:220) -- which is why
+        # it stays 0 here and why turning it up would make this worse.
+        #
+        # 0.01 is a tenth of :dsgs_Cmax, so the floor costs a viscous CFL of about
+        # 0.002 on the coarse grid at dt = 4e-9: negligible against the ~0.4 an
+        # explicit 2D step carries, but not zero on step one.
+        :dsgs_Cmin            => _ramp_cmin(),
         # Made EXPLICIT here, not because the values change -- both are the
         # kernel defaults -- but because they are the two DynSGS knobs that
         # were got wrong during the Mach-7 debugging and a reader of this
