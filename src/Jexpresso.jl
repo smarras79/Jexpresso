@@ -233,7 +233,9 @@ include(joinpath( "kernel", "operators", "operators.jl"))
 
 include(joinpath( "kernel", "operators", "dg_fluxes.jl"))
 
-include(joinpath( "kernel", "operators", "volume_fluxes.jl"))
+include(joinpath( "kernel", "operators", "volume_fluxes_2d.jl"))
+
+include(joinpath( "kernel", "operators", "volume_fluxes_3d.jl"))
 
 include(joinpath( "kernel", "operators", "rhs.jl"))
 

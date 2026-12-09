@@ -1397,6 +1397,11 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
         inputs[:lkep] = false
     end
         
+    # Lower bound on ρ and p in fluxaux (volume_fluxes_2d.jl); -Inf leaves them unchanged.
+    if(!haskey(inputs, :fluxaux_floor))
+        inputs[:fluxaux_floor] = -Inf
+    end
+
     if inputs[:lkep] == true
         if(!haskey(inputs, :volume_flux))
             inputs[:volume_flux] = ranocha()
