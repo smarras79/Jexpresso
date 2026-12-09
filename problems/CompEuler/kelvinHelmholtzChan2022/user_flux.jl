@@ -140,6 +140,23 @@ function user_fluxaux!(aux, SD::NSD_2D, q, ::TOTAL, ::kennedy_gruber)
     aux[5] = rho_e/rho
 end
 
+function user_fluxaux!(aux, SD::NSD_2D, q, ::TOTAL, ::Union{shima_et_al,chandrashekar})
+    PhysConst = PhysicalConst{Float64}()
+    rho = q[1]
+    rho_u = q[2]
+    rho_v = q[3]
+    rho_e = q[4]
+
+    u = rho_u/rho
+    v = rho_v/rho
+    p = (PhysConst.γ - 1.0) * (rho_e - 0.5*(rho_u*u + rho_v*v))
+
+    aux[1] = rho
+    aux[2] = u
+    aux[3] = v
+    aux[4] = p
+end
+
 function user_fluxaux!(aux, SD::NSD_2D, q, ::TOTAL, ::ranocha)
     
     PhysConst = PhysicalConst{Float64}()
@@ -509,44 +526,64 @@ end
     return SVector(f1, f2, f3, f4), SVector(g1, g2, g3, g4)
 end
 
-@inline function flux_turbo(u_ll, u_rr, sol_type::central_theta)
-	return 0.5f0 .* (flux(u_ll,sol_type) .+ flux(u_rr, sol_type))
+@inline function flux_turbo(u_ll, u_rr, ::shima_et_al)
+    γ = PhysicalConst{Float64}().γ
+    rho_ll, v1_ll, v2_ll, p_ll = u_ll
+    rho_rr, v1_rr, v2_rr, p_rr = u_rr
+
+    rho_avg=0.5*(rho_ll+rho_rr)
+    v1_avg=0.5*(v1_ll+v1_rr)
+    v2_avg=0.5*(v2_ll+v2_rr)
+    p_avg=0.5*(p_ll+p_rr)
+    kin=0.5*(v1_ll*v1_rr+v2_ll*v2_rr)
+
+    inv_gamma_minus_one =1.0/(γ-1.0)
+
+    f1=rho_avg*v1_avg
+    f2=f1*v1_avg+p_avg
+    f3=f1*v2_avg
+    f4=p_avg*v1_avg*inv_gamma_minus_one + f1*kin + 0.5*(p_ll*v1_rr+p_rr*v1_ll)
+
+    g1=rho_avg*v2_avg 
+    g2=g1*v1_avg 
+    g3=g1*v2_avg+p_avg
+    g4=p_avg*v2_avg*inv_gamma_minus_one + g1*kin + 0.5*(p_ll*v2_rr+p_rr*v2_ll)
+
+    return SVector(f1,f2,f3,f4), SVector(g1,g2,g3,g4)
 end
 
-@inline function flux_turbo(u_ll, u_rr, sol_type::central_euler)
-	return 0.5f0 .* (flux(u_ll,sol_type) .+ flux(u_rr, sol_type))
+@inline function flux_turbo(u_ll, u_rr, ::chandrashekar)
+    γ = PhysicalConst{Float64}().γ
+    rho_ll, v1_ll, v2_ll, p_ll = u_ll
+    rho_rr, v1_rr, v2_rr, p_rr = u_rr
+
+    beta_ll=0.5*rho_ll/p_ll
+    beta_rr=0.5*rho_rr/p_rr
+
+    vsq=0.5*(v1_ll^2+v2_ll^2)+0.5*(v1_rr^2+v2_rr^2)
+    rho_avg=0.5*(rho_ll+rho_rr)
+    rho_mean=ln_mean(rho_ll,rho_rr)
+    beta_mean=ln_mean(beta_ll,beta_rr)
+    beta_avg=0.5*(beta_ll+beta_rr)
+    v1_avg=0.5*(v1_ll+v1_rr)
+    v2_avg=0.5*(v2_ll+v2_rr)
+    p_mean=0.5*rho_avg/beta_avg
+    ef=0.5*(1.0/((γ-1.0)*beta_mean)-vsq)
+
+    f1=rho_mean*v1_avg
+    f2=f1*v1_avg+p_mean
+    f3=f1*v2_avg
+    f4 = f1 * ef + f2 * v1_avg + f3*v2_avg
+    
+    g1=rho_mean*v2_avg
+    g2=g1*v1_avg
+    g3=g1*v2_avg+p_mean
+    g4 = g1 * ef + g2 * v1_avg + g3*v2_avg
+    return SVector(f1,f2,f3, f4), SVector(g1,g2,g3,g4)
 end
 
-@inline ln_mean(x::Real, y::Real) = ln_mean(promote(x, y)...)
-
-@inline function ln_mean(x::RealT, y::RealT) where {RealT <: Real}
-    epsilon_f2 = convert(RealT, 1.0e-4)
-    f2 = (x * (x - 2 * y) + y * y) / (x * (x + 2 * y) + y * y) # f2 = f^2
-    if f2 < epsilon_f2
-        return (x + y) / @evalpoly(f2,
-                         2,
-                         convert(RealT, 2 / 3),
-                         convert(RealT, 2 / 5),
-                         convert(RealT, 2 / 7))
-    else
-        return (y - x) / log(y / x)
-    end
-end
-
-@inline inv_ln_mean(x::Real, y::Real) = inv_ln_mean(promote(x, y)...)
-
-@inline function inv_ln_mean(x::RealT, y::RealT) where {RealT <: Real}
-    epsilon_f2 = convert(RealT, 1.0e-4)
-    f2 = (x * (x - 2 * y) + y * y) / (x * (x + 2 * y) + y * y) # f2 = f^2
-    if f2 < epsilon_f2
-        return @evalpoly(f2,
-                         2,
-                         convert(RealT, 2 / 3),
-                         convert(RealT, 2 / 5),
-                         convert(RealT, 2 / 7)) / (x + y)
-    else
-        return log(y / x) / (y - x)
-    end
+@inline function flux_turbo(u_ll, u_rr, sol_type::Union{central_theta,central_euler})
+    return 0.5f0 .* (flux(u_ll,sol_type) .+ flux(u_rr, sol_type))
 end
 
 @inline stolarsky_mean(x::Real, y::Real, gamma::Real) = stolarsky_mean(promote(x, y)...,
