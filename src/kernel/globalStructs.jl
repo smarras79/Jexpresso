@@ -100,6 +100,7 @@ Base.@kwdef mutable struct St_fluxes{T <: AbstractFloat, dims1, dims2, backend, 
     G::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
     H::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
     S::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
+    fd_acc::Arr1 = KernelAbstractions.zeros(backend,  T, dims1) # element accumulator of _expansion_inviscid_flux_differencing!
     uprimitive::Arr2 = KernelAbstractions.zeros(backend,  T, dims2)
 end
 function allocate_fluxes(SD, npoin, ngl, T, backend; neqs=1)
