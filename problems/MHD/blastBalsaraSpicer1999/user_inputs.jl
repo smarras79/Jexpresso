@@ -24,9 +24,9 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # DynSGS in its conserved form: one ν per element and ∇·(ν∇q) on every conserved variable, with the
         # residual sensor (each element's own residual, the coefficient computed once per step) normalized
-        # over the whole domain; ρ or p that still undershoot are fixed by the conservative element limiter.
+        # per element (Table I of the paper); ρ or p that still undershoot are fixed by the conservative element limiter.
         # As problems/MHD/rotorDaoNazarov2022, plus fast-speed floors, the thermal-energy residual and no
-        # startup hold. Until Nov 2026 this deck ran the legacy sensor with element norms (README.md,
+        # startup hold. Until Nov 2026 this deck ran the legacy sensor, with element norms as now (README.md,
         # "Sensor: legacy, not residual", compares the two sensors with element norms).
         #---------------------------------------------------------------------------
         :lvisc                => true,
@@ -37,7 +37,7 @@ function user_inputs()
         :dsgs_fast_floors     => true,     # floors on c_f = √((γp + |B|²)/ρ): ambient β = 2.5e-4, c_f/c = 75
         :dsgs_thermal_residual => true,    # R of ρe: catches the B ripple at the fast front that empties p (README)
         :dsgs_hold_steps      => 0,        # ν from the first step: the initial jump is the most violent instant
-        :dsgs_norms           => "domain",
+        :dsgs_norms           => "element",
         :dsgs_C1              => 1.0,
         :dsgs_Cmax            => 0.5,
         :dsgs_gamma           => 1.4,

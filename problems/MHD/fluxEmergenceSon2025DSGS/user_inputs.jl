@@ -126,16 +126,16 @@ function user_inputs()
         # Pr = 1 as in their runs.
         :dsgs_Prt         => 1.0,
         :dsgs_nazarov_energy => true,
-        # The residual is normalized by the spread over the whole domain. Until
-        # Nov 2026 this deck normalized it per element instead (SGS.jl,
-        # llocal_norms): the domain spread is set by the 10⁸-times denser
-        # photosphere, and with it the sensor was blind to the corona and a
-        # grid-scale sawtooth grew across the transition region (measured with
-        # the setup of that time). The dynamic coefficient of the physical form
-        # would use the nodal density, not the element mean (which
-        # over-diffuses the light side of a stratified element by ρ̄/ρ, up to
-        # 25 at the transition region, past the explicit viscous limit).
-        :dsgs_norms       => "domain",  # residual normalized over the whole domain
+        # The residual is normalized per element (Table I of the paper), not by
+        # the spread over the whole domain: that spread is set by the 10⁸-times
+        # denser photosphere, and with it the sensor was blind to the corona and
+        # a grid-scale sawtooth grew across the transition region (measured with
+        # the legacy sensor). The dynamic coefficient of the physical form would
+        # use the nodal density, not the element mean (which over-diffuses the
+        # light side of a stratified element by ρ̄/ρ, up to 25 at the transition
+        # region, past the explicit viscous limit).
+        :dsgs_norms       => "element",   # residual normalized per element ("domain": the whole domain)
+        :dsgs_local_rel   => 1.0,   # floor of the element spread = the local ρ, ρc, ρc², √ρc themselves (see SGS.jl)
         :dsgs_conserved   => true,  # Laplacian on the conserved variables (user_primitives.jl); implies no nodal-ρ scaling
         :dsgs_ref_weight  => true,  # ... of the RELATIVE departure (q − q_e)/ρ_e, coefficient μ·ρ_e (see top of file)
         :dsgs_nodal_rho   => true,  # (inactive with :dsgs_conserved; kept for the physical-form variant)
