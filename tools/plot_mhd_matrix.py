@@ -54,11 +54,13 @@ LABELS = {"ρ": r"$\rho$", "p": r"$p$", "pmag": r"$|\mathbf{B}|^2/2$", "Mach": r
           "β": r"$\beta$", "ψ": r"$\psi$", "T": r"$T$", "u": r"$u$", "v": r"$v$", "w": r"$w$",
           "Bx": r"$B_x$", "By": r"$B_y$", "Bz": r"$B_z$", "vA": r"$|\mathbf{B}|/\sqrt{\rho}$", "speed": r"$|\mathbf{v}|$",
           "Bmag": r"$|\mathbf{B}|$", "Mach_f": r"$M_f$",
-          "Mach_s": r"$|\mathbf{v} - s\,\mathbf{e}_x|/c$", "Mach_fs": r"$|u - s|/c_{f,x}$", "Blines": "magnetic field lines", "schlieren": "schlieren", "schlieren_grad_rho": r"$|\nabla\rho|$"}
+          "Mach_s": r"$|\mathbf{v} - s\,\mathbf{e}_x|/c$", "Mach_fs": r"$|u - s|/c_{f,x}$",
+          "Mach_j": r"$|\mathbf{v} - u_j\,\mathbf{e}_y|/c$", "Mach_fj": r"$|\mathbf{v} - u_j\,\mathbf{e}_y|/c_f$", "Blines": "magnetic field lines", "schlieren": "schlieren", "schlieren_grad_rho": r"$|\nabla\rho|$"}
 DERIVED = {"vA": ("ρ", "Bx", "By", "Bz"), "speed": ("u", "v", "w"), "Bmag": ("Bx", "By", "Bz"),
            "schlieren": ("ρ",), "schlieren_grad_rho": ("ρ",), "Blines": ("Bx", "By"),
-           "Mach_s": ("ρ", "p", "u", "v", "w"), "Mach_fs": ("ρ", "p", "u", "Bx", "By", "Bz")}
-SHOCK = {"speed": None, "gamma": 5.0 / 3.0}   # --shock-speed (or the run's :sc_problem), --gamma
+           "Mach_s": ("ρ", "p", "u", "v", "w"), "Mach_fs": ("ρ", "p", "u", "Bx", "By", "Bz"),
+           "Mach_j": ("ρ", "p", "u", "v", "w"), "Mach_fj": ("ρ", "p", "u", "v", "w", "Bx", "By", "Bz")}
+SHOCK = {"speed": None, "gamma": 5.0 / 3.0, "jet": 800.0}   # --shock-speed (or the run's :sc_problem), --gamma, --jet-speed
 # shock speed s = (ρ₂u₂ − ρ₁u₁)/(ρ₂ − ρ₁) of the states in problems/MHD/shockCloudDaiWoodward1998/user_flux.jl
 SC_SHOCK_SPEED = {"letters": 3.91109 * 13.8388 / (3.91109 - 1.0), "cloud": 15.2677 / (3.94605 - 1.0)}
 
@@ -99,7 +101,7 @@ def mirror(g):
 # per-variable colormaps (rotor figure style), keyed by greek(name); --cmaps VAR NAME overrides,
 # --cmap / --mu-cmap cover variables not listed here
 VAR_CMAPS = {"ρ": "turbo", "rho": "turbo", "p": "inferno", "pmag": "managua", "Mach": "gist_ncar",
-             "Mach_f": "gist_ncar", "schlieren": "YellowGreyBlue", "schlieren_grad_rho": "YellowGreyBlue_r",
+             "Mach_f": "gist_ncar", "Mach_j": "gist_ncar", "Mach_fj": "gist_ncar", "schlieren": "YellowGreyBlue", "schlieren_grad_rho": "YellowGreyBlue_r",
              "mu_dsgs": "CoolToWarmExtended"}
 
 
@@ -157,6 +159,16 @@ def field(g, v, f):
         bx2 = F["Bx"]**2 / rho
         cf2 = 0.5 * (a2 + b2 + np.sqrt(np.maximum((a2 + b2)**2 - 4.0 * a2 * bx2, 0.0)))
         return np.abs(du) / np.sqrt(np.maximum(cf2, 1e-300))
+    if v in ("Mach_j", "Mach_fj"):
+        # Mach number in the frame moving with the injected beam, u_j e_y (astroJetWuShu2018): 0 in the beam,
+        # u_j/c (or u_j/c_f) in the ambient medium at rest. Mach_fj uses the bound c_f = sqrt((γp + |B|²)/ρ) of Mach_f.
+        uj, gam = SHOCK["jet"], SHOCK["gamma"]
+        rho, p = F["ρ"], np.maximum(F["p"], 0.0)
+        dv = np.sqrt(F["u"]**2 + (F["v"] - uj)**2 + F.get("w", 0.0)**2)
+        c2 = gam * p / rho
+        if v == "Mach_fj":
+            c2 = c2 + (F["Bx"]**2 + F["By"]**2 + F.get("Bz", 0.0)**2) / rho
+        return dv / np.sqrt(np.maximum(c2, 1e-300))
     if v == "Blines":   # drawn as contours of the flux function in main(); no colored field
         return np.zeros(len(g["x"]))
     if v == "Bmag":
@@ -206,7 +218,9 @@ def main():
     p.add_argument("--shock-speed", type=float, default=None,
                    help="speed s of the planar shock along +x for the Mach_s / Mach_fs columns "
                         "(default: from the run's :sc_problem, 18.59 letters, 5.18 cloud)")
-    p.add_argument("--gamma", type=float, default=5.0 / 3.0, help="γ for the sound speed of Mach_s / Mach_fs")
+    p.add_argument("--gamma", type=float, default=5.0 / 3.0, help="γ for the sound speed of Mach_s / Mach_fs / Mach_j / Mach_fj")
+    p.add_argument("--jet-speed", type=float, default=800.0,
+                   help="beam speed u_j along +y for the Mach_j / Mach_fj columns: the Mach number in the frame of the beam")
     p.add_argument("--xlim", nargs=2, type=float, help="x range of every panel (default: the domain)")
     p.add_argument("--ylim", nargs=2, type=float, help="y range of every panel (default: the domain)")
     p.add_argument("--mirror", action="store_true",
@@ -263,6 +277,7 @@ def main():
     lines_on = {greek(v) for v in a.fieldlines_on}
 
     SHOCK["gamma"] = a.gamma
+    SHOCK["jet"] = a.jet_speed
     rows = []
     for d, snaps, t, rlab in items:
         SHOCK["speed"] = a.shock_speed if a.shock_speed is not None else shock_speed_of_run(d)
