@@ -199,8 +199,8 @@ function user_inputs()
         :energy_equation      => "energy",        # slot 4 is ρE — see note (1)
         # JEXPRESSO_M7_KEP. Assemble the inviscid RHS by FLUX DIFFERENCING
         # from symmetric two-point volume fluxes (_expansion_inviscid_KEP! in
-        # rhs.jl) instead of from the pointwise flux. The aux states it needs
-        # are the user_fluxaux! methods added to user_flux.jl.
+        # rhs.jl) instead of from the pointwise flux. The aux states and the
+        # two-point fluxes it needs are in src/kernel/operators/volume_fluxes_2d.jl.
         #
         # This is the lever aimed at the pervasive element-scale checkerboard
         # — the one that is present even in the UNDISTURBED FREE STREAM
@@ -221,6 +221,13 @@ function user_inputs()
         # JEXPRESSO_M7_SENSOR=residual.
         :lkep                 => (_m7_kep() != "none"),
         :volume_flux          => _m7_vflux(),
+        # Floor on ρ and p in the flux-differencing aux state (see
+        # volume_fluxes_2d.jl). ranocha() takes log(ρ) and log(p), so a single
+        # node at p <= 0 in the startup transient (p = -0.296 Pa against 5 Pa,
+        # measured on shock_circle_M7) throws a DomainError inside the RHS.
+        # 1e-14 is far below any physical ρ or p here, so it only acts on
+        # states that have already left the realizable set.
+        :fluxaux_floor        => 1.0e-14,
         :lvisc                => true,
         # DynSGS sensor: "legacy" = the sensor this case was validated with
         # (the assembled RHS against a fixed BDF2 of the stage state, in

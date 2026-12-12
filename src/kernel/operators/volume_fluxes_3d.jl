@@ -1,53 +1,17 @@
 #
-# volume_fluxes.jl — Two-point volume fluxes for the flux-differencing
+# volume_fluxes_3d.jl — Two-point volume fluxes for the flux-differencing
 # expansion (:lkep => true), 3D compressible Euler in total energy (ρ, ρu, ρv, ρw, ρE).
 #
-# user_fluxaux! fills fluxaux[ip,:] = [ρ, u, v, w, p, ρE] once per node, and
+# user_fluxaux!(aux, ::NSD_3D, q, ::TOTAL, volume_flux, fluxaux_floor) fills
+# fluxaux[ip,:] = [ρ, u, v, w, p, ρE] once per node, and
 # flux_turbo(aux_l, aux_r, volume_flux, ::NSD_3D) returns the symmetric
 # two-point fluxes (F, G, H) along x, y, z (Trixi.jl's compressible_euler_3d.jl).
-# The 2D fluxes stay in the problem's user_flux.jl; the NSD_3D argument keeps
-# the 3D methods distinct from those three-argument flux_turbo methods.
+# fluxaux_floor, ln_mean and inv_ln_mean: see volume_fluxes_2d.jl.
 #
-# ln_mean and inv_ln_mean are copied from Trixi.jl (src/auxiliary/math.jl, MIT license,
-# Copyright (c) 2020-present The Trixi.jl Authors). The logarithmic mean follows
-# F. Ismail, P. L. Roe, Affordable, entropy-consistent Euler flux functions II: Entropy
-# production at shocks, J. Comput. Phys. 228 (2009) 5410-5436, doi:10.1016/j.jcp.2009.04.021
-#
-
-@inline ln_mean(x::Real, y::Real) = ln_mean(promote(x, y)...)
-
-@inline function ln_mean(x::RealT, y::RealT) where {RealT <: Real}
-    epsilon_f2 = convert(RealT, 1.0e-4)
-    f2 = (x * (x - 2 * y) + y * y) / (x * (x + 2 * y) + y * y) # f2 = f^2
-    if f2 < epsilon_f2
-        return (x + y) / @evalpoly(f2,
-                         2,
-                         convert(RealT, 2 / 3),
-                         convert(RealT, 2 / 5),
-                         convert(RealT, 2 / 7))
-    else
-        return (y - x) / log(y / x)
-    end
-end
-
-@inline inv_ln_mean(x::Real, y::Real) = inv_ln_mean(promote(x, y)...)
-
-@inline function inv_ln_mean(x::RealT, y::RealT) where {RealT <: Real}
-    epsilon_f2 = convert(RealT, 1.0e-4)
-    f2 = (x * (x - 2 * y) + y * y) / (x * (x + 2 * y) + y * y) # f2 = f^2
-    if f2 < epsilon_f2
-        return @evalpoly(f2,
-                         2,
-                         convert(RealT, 2 / 3),
-                         convert(RealT, 2 / 5),
-                         convert(RealT, 2 / 7)) / (x + y)
-    else
-        return log(y / x) / (y - x)
-    end
-end
 
 @inline function user_fluxaux!(aux, SD::NSD_3D, q, ::TOTAL,
-                               ::Union{ranocha,kennedy_gruber,shima_et_al,chandrashekar})
+                               ::Union{ranocha,kennedy_gruber,shima_et_al,chandrashekar},
+                               fluxaux_floor)
     PhysConst = PhysicalConst{Float64}()
     rho = q[1]
     rho_u = q[2]
@@ -60,11 +24,11 @@ end
     w = rho_w/rho
     p = PhysConst.γm1*(rho_e - 0.5*(rho_u*u + rho_v*v + rho_w*w))
 
-    aux[1] = rho
+    aux[1] = max(rho, fluxaux_floor)
     aux[2] = u
     aux[3] = v
     aux[4] = w
-    aux[5] = p
+    aux[5] = max(p, fluxaux_floor)
     aux[6] = rho_e
 end
 

@@ -109,6 +109,13 @@ function user_inputs()
         :lpositivity          => false,
         :volume_flux          => ranocha(),
         :lkep                 => true,        
+        # Floor on ρ and p in the flux-differencing aux state (see
+        # volume_fluxes_2d.jl). ranocha() takes log(ρ) and log(p), so a single
+        # node at p <= 0 in the startup transient (p = -0.296 Pa against 5 Pa,
+        # measured on shock_circle_M7) throws a DomainError inside the RHS.
+        # 1e-14 is far below any physical ρ or p here, so it only acts on
+        # states that have already left the realizable set.
+        :fluxaux_floor        => 1.0e-14,
         #---------------------------------------------------------------------------
         # The PRODUCTION mesh, read from the production directory. Swap for
         # ramp15.msh to ask the same question of the wall-stretched grid.
@@ -146,11 +153,12 @@ function user_inputs()
     # the pressure is 17.5x. That would be the bug, and it would close the
     # campaign.
     #
-    # user_flux.jl already carries user_fluxaux! and flux_turbo for all three
-    # volume fluxes, so nothing else has to change. central_euler() is the
-    # useful third data point: it is the plain central flux written in
-    # flux-differencing FORM, so if ranocha() breaks FSP and central_euler()
-    # does not, the entropy machinery is at fault rather than the form.
+    # src/kernel/operators/volume_fluxes_2d.jl carries user_fluxaux! and
+    # flux_turbo for all three volume fluxes, so nothing else has to change.
+    # central_euler() is the useful third data point: it is the plain central
+    # flux written in flux-differencing FORM, so if ranocha() breaks FSP and
+    # central_euler() does not, the entropy machinery is at fault rather than
+    # the form.
     # DONE -- these two are now set directly in the base Dict above, so this
     # block is spent. Kept only to name the alternatives: kennedy_gruber() is
     # kinetic-energy preserving only, and central_euler() is the plain central

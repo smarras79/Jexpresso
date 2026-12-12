@@ -1057,6 +1057,7 @@ function inviscid_rhs_el!(u, params,
     # and assemble the RHS from symmetric two-point volume fluxes in
     # _expansion_inviscid_KEP!.
     lkep = params.inputs[:lkep]::Bool
+    fluxaux_floor = params.inputs[:fluxaux_floor]::Float64
 
     for iel = 1:nelem
         for j = 1:ngl, i=1:ngl
@@ -1067,7 +1068,7 @@ function inviscid_rhs_el!(u, params,
                 user_fluxaux!(@view(params.fluxaux[ip,:]), SD,
                               @view(params.uaux[ip,:]),
                               params.SOL_VARS_TYPE,
-                              params.volume_flux)
+                              params.volume_flux, fluxaux_floor)
             else
                 user_flux!(@view(params.F[i,j,:]), @view(params.G[i,j,:]), SD,
                            @view(params.uaux[ip,:]),
@@ -1157,7 +1158,8 @@ function inviscid_rhs_el!(u, params,
                          params.mesh.connijk, params.mesh.poin_in_bdy_face,
                          params.mesh.elem_to_face, params.mesh.bdy_face_type,
                          Float64(params.xmin), Float64(params.xmax), Float64(params.zmax),
-                         params.inputs[:lkep]::Bool, params.fluxaux, params.volume_flux)
+                         params.inputs[:lkep]::Bool, params.fluxaux, params.volume_flux,
+                         params.inputs[:fluxaux_floor]::Float64)
 end
 
 function _inviscid_rhs_el_3d!(u, uaux, qe,
@@ -1175,7 +1177,7 @@ function _inviscid_rhs_el_3d!(u, uaux, qe,
                               connijk_mesh, poin_in_bdy_face,
                               elem_to_face, bdy_face_type,
                               xmin, xmax, zmax,
-                              lkep, fluxaux, volume_flux)
+                              lkep, fluxaux, volume_flux, fluxaux_floor)
     for iel = 1:nelem
         for k = 1:ngl, j = 1:ngl, i=1:ngl
 
@@ -1184,7 +1186,7 @@ function _inviscid_rhs_el_3d!(u, uaux, qe,
             if lkep
                 user_fluxaux!(@view(fluxaux[ip,:]), SD,
                               @view(uaux[ip,:]),
-                              SOL_VARS_TYPE, volume_flux)
+                              SOL_VARS_TYPE, volume_flux, fluxaux_floor)
             else
                 user_flux!(@view(F[i,j,k,:]),
                            @view(G[i,j,k,:]),
@@ -2401,10 +2403,9 @@ end
 # fluxaux[ip,:] holds the per-node auxiliary state written by
 # user_fluxaux! (primitive variables plus e.g. log(ρ), log(p), ρθ^(γ-1)
 # whenever the two-point flux needs logarithmic/Stolarsky means), and
-# flux_turbo(aux_l, aux_r, volume_flux_type) evaluates the symmetric
+# flux_turbo(aux_l, aux_r, volume_flux_type, SD) evaluates the symmetric
 # two-point volume flux (kennedy_gruber, ranocha, shima_et_al, chandrashekar, artiano_*, central_*).
-# The 2D methods are defined in the problem's user_flux.jl; the 3D
-# total-energy methods (flux_turbo(…, ::NSD_3D)) are in volume_fluxes.jl.
+# Both are defined in volume_fluxes_2d.jl and volume_fluxes_3d.jl.
 #
 # The accumulators are local SVectors (flux_turbo returns SVectors), so
 # the hot loop is fully type-stable and allocation-free — the scratch
@@ -2434,8 +2435,8 @@ function _expansion_inviscid_KEP!(u, neqs, ngl, dψ, ω,
                 # k = 1 seeds the SVector accumulators, k = 2:ngl accumulates:
                 kjp = connijk[iel,1,j]
                 ikp = connijk[iel,i,1]
-                F_kj, G_kj = flux_turbo(aux_ij, @view(fluxaux[kjp,:]), volume_flux_type)
-                F_ik, G_ik = flux_turbo(aux_ij, @view(fluxaux[ikp,:]), volume_flux_type)
+                F_kj, G_kj = flux_turbo(aux_ij, @view(fluxaux[kjp,:]), volume_flux_type, SD)
+                F_ik, G_ik = flux_turbo(aux_ij, @view(fluxaux[ikp,:]), volume_flux_type, SD)
                 dFdξ = (2.0*dψ[1,i])*F_kj
                 dGdξ = (2.0*dψ[1,i])*G_kj
                 dFdη = (2.0*dψ[1,j])*F_ik
@@ -2443,8 +2444,8 @@ function _expansion_inviscid_KEP!(u, neqs, ngl, dψ, ω,
                 for k = 2:ngl
                     kjp = connijk[iel,k,j]
                     ikp = connijk[iel,i,k]
-                    F_kj, G_kj = flux_turbo(aux_ij, @view(fluxaux[kjp,:]), volume_flux_type)
-                    F_ik, G_ik = flux_turbo(aux_ij, @view(fluxaux[ikp,:]), volume_flux_type)
+                    F_kj, G_kj = flux_turbo(aux_ij, @view(fluxaux[kjp,:]), volume_flux_type, SD)
+                    F_ik, G_ik = flux_turbo(aux_ij, @view(fluxaux[ikp,:]), volume_flux_type, SD)
                     dFdξ += (2.0*dψ[k,i])*F_kj
                     dGdξ += (2.0*dψ[k,i])*G_kj
                     dFdη += (2.0*dψ[k,j])*F_ik
