@@ -88,7 +88,11 @@ function apply_boundary_conditions_dirichlet!(u, uaux, t, qe,
                                               bdy_edge_in_elem, bdy_edge_type, bdy_face_in_elem, bdy_face_type,
                                               connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                               Tabs, qn,
-                                              ω, neqs, inputs, AD::DiscGal, SD)
+                                              ω, neqs, inputs, AD::DiscGal, SD; bc_cons = nothing)
+    # bc_cons is accepted and unused. The call in _build_rhs! passes it, and a
+    # call with a keyword only considers methods that declare keywords, so
+    # without it here that call would skip this method and run the strong
+    # path above on the DG state.
     nothing
 end
 
