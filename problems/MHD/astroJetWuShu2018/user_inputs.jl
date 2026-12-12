@@ -5,7 +5,10 @@
 #---------------------------------------------------------------------------------
 function user_inputs()
 
-    lvl = 2     # p4est refinement of the mesh; Δt halves with each level (CFL ≈ 0.1 at c_h ≈ 812)
+    # JEXPRESSO_COARSE=1 selects the laptop version of this case (problems/README.md); unset, the paper's run.
+    coarse = get(ENV, "JEXPRESSO_COARSE", "0") == "1"
+    # The paper's run: lvl = 2, 80×240 elements on the half domain (Fig. 19). Coarse: lvl = 0, 20×60.
+    lvl = coarse ? 0 : 2     # p4est refinement of the mesh; Δt halves with each level (CFL ≈ 0.1 at c_h ≈ 812)
 
     inputs = Dict(
         :ode_solver           => CarpenterKennedy2N54(),

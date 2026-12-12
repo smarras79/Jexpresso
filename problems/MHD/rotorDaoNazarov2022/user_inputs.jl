@@ -1,14 +1,17 @@
 #---------------------------------------------------------------------------------
-# MHD rotor (Balsara & Spicer 1999) as in Dao & Nazarov (2022, JSC 92:77, §5.5): P3 on 300×300 nodes, t = 0.15.
-# Here :nop => 3 on the Orszag-Tang 32×32 mesh refined twice by p4est: 128×128 elements, 385×385 nodes.
+# MHD rotor (Balsara & Spicer 1999) as in Dao & Nazarov (2022, JSC 92:77, §5.5), run to t = 0.3.
+# The paper's run: :nop => 4 on the Orszag-Tang 32×32 mesh refined three times by p4est, 256×256 elements, Δt = 6.25e-5.
+# JEXPRESSO_COARSE=1: refined once, 64×64 elements, Δt = 2.5e-4 (the laptop version, problems/README.md).
 #   julia --project=. src/Jexpresso.jl MHD rotorDaoNazarov2022
 #---------------------------------------------------------------------------------
 function user_inputs()
 
+    # JEXPRESSO_COARSE=1 selects the laptop version of this case (problems/README.md); unset, the paper's run.
+    coarse = get(ENV, "JEXPRESSO_COARSE", "0") == "1"
     inputs = Dict(
         :ode_solver           => CarpenterKennedy2N54(),
         :nop                  => 4,
-        :Δt                   => 6.25e-5,   # was 2.0e-4
+        :Δt                   => coarse ? 2.5e-4 : 6.25e-5,   # ∝ the element size
         :tinit                => 0.0,
         :tend                 => 0.3,
         :diagnostics_at_times => (0.0, 0.05, 0.1, 0.15, 0.20, 0.25, 0.3),
@@ -55,7 +58,7 @@ function user_inputs()
         :lread_gmsh           => true,
         :gmsh_filename        => "./problems/MHD/orszagTangBormanis2024/OT_32x32_periodic.msh",
         :linitial_refine      => true,
-        :init_refine_lvl      => 3,
+        :init_refine_lvl      => coarse ? 1 : 3,
         :ladapt               => false,
         :lfilter              => false,
         :outformat            => "vtk",

@@ -7,10 +7,13 @@
 #---------------------------------------------------------------------------------
 function user_inputs()
 
+    # JEXPRESSO_COARSE=1 selects the laptop version of this case (problems/README.md); unset, the paper's run.
+    coarse = get(ENV, "JEXPRESSO_COARSE", "0") == "1"
+    # Full: SC15_96x64 (h = 1/64), Δt = 2e-5. Coarse: SC15_48x32 (h = 1/32), Δt = 4e-5, one element of smoothing in both.
     inputs = Dict(
         :ode_solver           => CarpenterKennedy2N54(),
         :nop                  => 4,
-        :Δt                   => 2.0e-5,   # CFL ≈ 0.12 at |v| + c_f = 16.7, smallest LGL spacing 2.7e-3 (96×64)
+        :Δt                   => coarse ? 4.0e-5 : 2.0e-5,   # CFL ≈ 0.12 at |v| + c_f = 16.7, smallest LGL spacing 2.7e-3 (96×64)
         :tinit                => 0.0,
         :tend                 => 0.16,     # Fig. 23: the shock is at x ≈ 1.43 (README)
         :diagnostics_at_times => (0.0, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14, 0.16),
@@ -18,7 +21,7 @@ function user_inputs()
         :conservation_slots   => [1, 4],
         :sc_problem           => "cloud",     # Fig. 23 (the letters of Fig. 20: problems/MHD/shockCloudDaiWoodward1998)
         :sc_shock_x           => 0.6,      # initial shock position (Tóth 2000 §6.5, see initialize.jl)
-        :sc_smooth            => 1.0/64,   # shock and cloud edge spread over one element (1/32 on SC15_48x32); 0 = DW's sharp data
+        :sc_smooth            => coarse ? 1.0/32 : 1.0/64,   # shock and cloud edge spread over one element; 0 = DW's sharp data
         :restart_time         => 0.0,
         :lrestart             => false,
         :lsource              => true,     # GLM ψ damping (user_source.jl)
@@ -57,7 +60,7 @@ function user_inputs()
         # Mesh: SC15.geo, open on all four sides (tags left/right/bottom/top).
         #---------------------------------------------------------------------------
         :lread_gmsh           => true,
-        :gmsh_filename        => "./problems/MHD/shockCloudMach15DaiWoodward1998/SC15_96x64.msh",
+        :gmsh_filename        => coarse ? "./problems/MHD/shockCloudMach15DaiWoodward1998/SC15_48x32.msh" : "./problems/MHD/shockCloudMach15DaiWoodward1998/SC15_96x64.msh",
         :ladapt               => false,
         :lfilter              => false,
         :outformat            => "vtk",
