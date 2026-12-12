@@ -191,7 +191,7 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # No entropy-stable / kinetic-energy-preserving machinery:
         #---------------------------------------------------------------------------
-        :lkep              => false,
+        :flux_differencing => false,
         :entropy_variables => false,
         #---------------------------------------------------------------------------
         # Mesh parameters and files:

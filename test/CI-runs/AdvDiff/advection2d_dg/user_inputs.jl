@@ -24,8 +24,8 @@ function user_inputs()
         # Physical parameters/constants:
         #---------------------------------------------------------------------------
         :lvisc                => false, # inviscid; the viscous path is flag-gated (rhs.jl), not μ-gated -- viscous DG is not implemented
-        # NOTE: :lkep must stay unset/false under DiscGal — the KEP volume path
-        # (_expansion_inviscid_KEP!) dispatches on AD and has no DiscGal method.
+        # NOTE: :flux_differencing must stay unset/false under DiscGal — the flux-differencing volume path
+        # (_expansion_inviscid_flux_differencing!) dispatches on AD and has no DiscGal method.
         :ivisc_equations      => [1],
         :μ                    => [0.0], #kinematic viscosity constant for θ equation
         #---------------------------------------------------------------------------

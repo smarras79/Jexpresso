@@ -207,7 +207,7 @@ the standard Dedner-type formulation and is well-posed on its own.
   $\mathrm{CFL} \approx 0.24$. The margin is deliberate: the vortex steepens
   into shocks and local wave speeds grow. (The paper's finite-volume reference
   used $\Delta t = 8\times10^{-4}$ on the same $128^2$ grid.)
-- **No entropy-stable / KEP flux differencing** (`:lkep => false`,
+- **No flux differencing** (`:flux_differencing => false`,
   `:entropy_variables => false`): the inviscid terms are the plain weak-form
   divergence of the pointwise fluxes above.
 - **Stabilization: DynSGS** (`:visc_model => DSGS_MHD()`, DSGS.md §4): the
