@@ -186,7 +186,7 @@ function user_inputs()
 #       :ldsgs_nodal      => true,    # false (the default) = one ν per element
         :dsgs_Cl          => 0.4,
         :ldsgs_nodal      => false,   # true: the nodal form (Dao & Nazarov's own)
-        :dsgs_norms       => "domain",  # residual normalized by the spread over the whole tube (the default; "rank" = this rank's elements only, which makes the answer depend on the partition)
+        :dsgs_norms       => "element", # residual normalized by the spread over each element, Ωe, floored at the element's own scales (:dsgs_local_rel, default 1); "domain" (the whole tube) until Dec 2026
         :energy_equation  => "energy",
         :lkep              => false,
         :entropy_variables => false,

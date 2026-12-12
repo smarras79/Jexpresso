@@ -107,15 +107,15 @@ function user_inputs()
         # Steps the coefficient is held at zero at the start (:dsgs_hold_steps): what a longer hold costs on a case whose shocks
         # form OUT of smooth data, as opposed to Brio-Wu's discontinuous start.
         :dsgs_hold_steps  => 2,
-        # NORMALIZATION SCOPE: the whole domain Ω, what the method means by the
-        # norm over Ω (two small Allreduces per evaluation of the coefficient).
-        # "rank" would normalize each rank by ITS OWN subdomain's spread, so ν —
-        # and with it the solution — would depend on how the domain was cut: on
-        # this case at 120² elements over 128 ranks that drew the partition into
-        # the coefficient as vertical banding; measured on the smooth vortex
-        # (nop 6, 32² elements): the error is 3.935e-7 on 2 ranks and 7.155e-6
-        # on 4, from nothing but the number of ranks.
-        :dsgs_norms       => "domain",
+        # NORMALIZATION SCOPE: each element Ωe. The residual of an element is
+        # divided by the spread of the variable over that element, floored at
+        # the element's own scales (:dsgs_local_rel, default 1). Until Dec 2026
+        # this deck normalized over the whole domain Ω ("domain"). Both are
+        # independent of the partition; "rank" is not: it normalizes each rank
+        # by ITS OWN subdomain's spread, which on this case at 120² elements
+        # over 128 ranks drew the partition into the coefficient as vertical
+        # banding.
+        :dsgs_norms       => "element",
         :dsgs_C1          => 1.0,
         :dsgs_Cmax        => 0.5,
         :dsgs_gamma       => 5.0/3.0,

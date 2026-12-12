@@ -166,7 +166,7 @@ function user_inputs()
         :dsgs_Prt         => 1.0,
         :dsgs_conserved      => true,      # ∇·(μ∇q) on every conserved variable, as user_primitives.jl
         :dsgs_nazarov_energy => false,
-        :dsgs_norms       => "domain",     # independent of the rank count
+        :dsgs_norms       => "element",    # residual normalized per element, Ωe (the whole domain Ω until Dec 2026); independent of the rank count
         :lrichardson      => false,
         :energy_equation  => "energy",
         :lkep              => false,
