@@ -52,8 +52,11 @@ follows them.
 
 ```bash
 julia --project=. src/Jexpresso.jl MHDcoarse orszagTangBormanis2024
-python3 tools/plot_mhd_matrix.py $D --times 0.5 1.0 --vars rho p Bx By mu_dsgs_ρ_Bx_By_Bz_ψ
+python3 tools/plot_mhd_matrix.py $D --times 0.5 1.0 --vars rho p Bx By mu_dsgs
 ```
+
+The image below was made before this deck switched to the conserved form of the DynSGS
+diffusion (commit `34b6dfd`); it has not been redrawn, and the new run was not timed.
 
 ![Orszag–Tang, coarse](problems/MHDcoarse/figures/orszagTang.png)
 
@@ -137,7 +140,9 @@ have no directory in `problems/MHDcoarse`: the commands below use the paper's de
 residual of each run against the cutoff, and the largest DynSGS coefficient
 (`output/MHD/alfvenWaveBabbarRanocha2026/output/alfven-convergence_paper-it0.png`). At N = 4 on
 16², DynSGS with the cutoff gives an error of 9.9·10⁻⁸ against Galerkin's 9.4·10⁻⁸, and
-1.3·10⁻⁶ without the cutoff.
+1.3·10⁻⁶ without the cutoff. These numbers and the image were obtained before the deck
+switched to the conserved form of the DynSGS diffusion (commit `34b6dfd`) and have not been
+recomputed.
 
 ![Alfvén wave, coarse sweep](problems/MHDcoarse/figures/alfvenWave.png)
 
@@ -169,3 +174,7 @@ What was and was not checked for this page:
   each directory was then started on its own to confirm that it loads those settings and steps
   without error.
 - The paper-resolution decks in `problems/MHD` were not run here.
+- Orszag–Tang and the Alfvén wave now run the conserved form of the DynSGS diffusion, as the
+  other cases do. Orszag–Tang was rerun in that form on 32² to t = 0.1 only: no error, mass
+  and total energy conserved to round-off. Its image and time above, and the Alfvén results,
+  are from the earlier physical form.
