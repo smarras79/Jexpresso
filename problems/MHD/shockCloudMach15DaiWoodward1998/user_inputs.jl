@@ -5,10 +5,12 @@
 # The physics and the boundaries are those of problems/MHD/shockCloudDaiWoodward1998 with :sc_problem => "cloud".
 #   julia --project=. src/Jexpresso.jl MHD shockCloudMach15DaiWoodward1998
 #---------------------------------------------------------------------------------
-function user_inputs()
+# user_inputs() is the paper's run. sc_cloud_inputs(true) is the coarse version, which problems/MHDcoarse/shockCloudMach15DaiWoodward1998
+# runs: the same deck on a coarser mesh with the matching time step.
+user_inputs() = sc_cloud_inputs(false)
 
-    # JEXPRESSO_COARSE=1 selects the laptop version of this case (problems/README.md); unset, the paper's run.
-    coarse = get(ENV, "JEXPRESSO_COARSE", "0") == "1"
+function sc_cloud_inputs(coarse::Bool)
+
     # Full: SC15_96x64 (h = 1/64), Δt = 2e-5. Coarse: SC15_48x32 (h = 1/32), Δt = 4e-5, one element of smoothing in both.
     inputs = Dict(
         :ode_solver           => CarpenterKennedy2N54(),

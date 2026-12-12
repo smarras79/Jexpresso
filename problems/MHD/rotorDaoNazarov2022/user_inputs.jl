@@ -1,13 +1,15 @@
 #---------------------------------------------------------------------------------
 # MHD rotor (Balsara & Spicer 1999) as in Dao & Nazarov (2022, JSC 92:77, §5.5), run to t = 0.3.
 # The paper's run: :nop => 4 on the Orszag-Tang 32×32 mesh refined three times by p4est, 256×256 elements, Δt = 6.25e-5.
-# JEXPRESSO_COARSE=1: refined once, 64×64 elements, Δt = 2.5e-4 (the laptop version, problems/README.md).
+# Coarse (problems/MHDcoarse): refined once, 64×64 elements, Δt = 2.5e-4.
 #   julia --project=. src/Jexpresso.jl MHD rotorDaoNazarov2022
 #---------------------------------------------------------------------------------
-function user_inputs()
+# user_inputs() is the paper's run. rotor_inputs(true) is the coarse version, which problems/MHDcoarse/rotorDaoNazarov2022
+# runs: the same deck on a coarser mesh with the matching time step.
+user_inputs() = rotor_inputs(false)
 
-    # JEXPRESSO_COARSE=1 selects the laptop version of this case (problems/README.md); unset, the paper's run.
-    coarse = get(ENV, "JEXPRESSO_COARSE", "0") == "1"
+function rotor_inputs(coarse::Bool)
+
     inputs = Dict(
         :ode_solver           => CarpenterKennedy2N54(),
         :nop                  => 4,

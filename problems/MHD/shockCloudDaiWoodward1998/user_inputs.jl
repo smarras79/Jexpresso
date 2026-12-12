@@ -4,10 +4,12 @@
 # 513 × 385 nodes, DW's 512 × 384 cells; SC_64x48.msh (with :Δt doubled) is the quick look.
 #   julia --project=. src/Jexpresso.jl MHD shockCloudDaiWoodward1998
 #---------------------------------------------------------------------------------
-function user_inputs()
+# user_inputs() is the paper's run. sc_letters_inputs(true) is the coarse version, which problems/MHDcoarse/shockCloudDaiWoodward1998
+# runs: the same deck on a coarser mesh with the matching time step.
+user_inputs() = sc_letters_inputs(false)
 
-    # JEXPRESSO_COARSE=1 selects the laptop version of this case (problems/README.md); unset, the paper's run.
-    coarse = get(ENV, "JEXPRESSO_COARSE", "0") == "1"
+function sc_letters_inputs(coarse::Bool)
+
     # The paper's run: SC_128x96 (h = 1/64), Δt = 1e-5. Coarse: SC_64x48 (h = 1/32), Δt = 2e-5, the same 1.5 elements of smoothing.
     inputs = Dict(
         :ode_solver           => CarpenterKennedy2N54(),

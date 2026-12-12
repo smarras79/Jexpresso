@@ -24,10 +24,12 @@
 # The physics files (initialize.jl, user_flux.jl, user_source.jl, user_bc.jl)
 # include the sibling's, so the two cases cannot drift apart.
 #---------------------------------------------------------------------------------
-function user_inputs()
+# user_inputs() is the paper's run. fe_dsgs_inputs(true) is the coarse version, which problems/MHDcoarse/fluxEmergenceSon2025DSGS
+# runs: the same deck on a coarser mesh with the matching time step.
+user_inputs() = fe_dsgs_inputs(false)
 
-    # JEXPRESSO_COARSE=1 selects the laptop version of this case (problems/README.md); unset, the paper's run.
-    coarse = get(ENV, "JEXPRESSO_COARSE", "0") == "1"
+function fe_dsgs_inputs(coarse::Bool)
+
     inputs = Dict(
         #---------------------------------------------------------------------------
         # 2D flux emergence in a two-temperature solar atmosphere (Parker

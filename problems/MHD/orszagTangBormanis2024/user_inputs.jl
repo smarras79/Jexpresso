@@ -4,13 +4,15 @@
 const OT_ENV_REMOVED = ("JEXPRESSO_OT_TEND", "JEXPRESSO_OT_DT", "JEXPRESSO_OT_HOLD",
                         "JEXPRESSO_OT_REL", "JEXPRESSO_OT_NORMS")
 
-function user_inputs()
+# user_inputs() is the paper's run. ot_inputs(true) is the coarse version, which problems/MHDcoarse/orszagTangBormanis2024
+# runs: the same deck on a coarser mesh with the matching time step.
+user_inputs() = ot_inputs(false)
+
+function ot_inputs(coarse::Bool)
     for v in OT_ENV_REMOVED
         haskey(ENV, v) && error(" problems/MHD/orszagTangBormanis2024: ", v, " is no longer read; set it in user_inputs.jl.")
     end
 
-    # JEXPRESSO_COARSE=1 selects the laptop version of this case (problems/README.md); unset, the paper's run.
-    coarse = get(ENV, "JEXPRESSO_COARSE", "0") == "1"
     # p4est refinements of the 32×32 mesh: 2 = 128×128 elements, Δt = 1e-4 (the paper's Fig. 8); 3 = 256×256, 5e-5
     # (Fig. 9); 4 = 512×512, 2.5e-5 (Fig. 10). Coarse: 0 = 32×32, Δt = 4e-4.
     lvl = coarse ? 0 : 2

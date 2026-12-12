@@ -3,10 +3,12 @@
 # with a symmetry axis at x = 0, as in the paper; γ = 1.4, B = (0, B_a, 0), B_a² = 200 (user_flux.jl).
 #   julia --project=. src/Jexpresso.jl MHD astroJetWuShu2018
 #---------------------------------------------------------------------------------
-function user_inputs()
+# user_inputs() is the paper's run. jet_inputs(true) is the coarse version, which problems/MHDcoarse/astroJetWuShu2018
+# runs: the same deck on a coarser mesh with the matching time step.
+user_inputs() = jet_inputs(false)
 
-    # JEXPRESSO_COARSE=1 selects the laptop version of this case (problems/README.md); unset, the paper's run.
-    coarse = get(ENV, "JEXPRESSO_COARSE", "0") == "1"
+function jet_inputs(coarse::Bool)
+
     # The paper's run: lvl = 2, 80×240 elements on the half domain (Fig. 19). Coarse: lvl = 0, 20×60.
     lvl = coarse ? 0 : 2     # p4est refinement of the mesh; Δt halves with each level (CFL ≈ 0.1 at c_h ≈ 812)
 
