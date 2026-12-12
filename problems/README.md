@@ -26,33 +26,12 @@ directory holds only that choice and includes everything else from `problems/MHD
 | Shock–cloud, letters | `shockCloudDaiWoodward1998` | 128×96, Δt = 10⁻⁵, to t = 0.105 | 64×48, Δt = 2·10⁻⁵ | `tools/plot_shock_cloud_figures.py` |
 | Shock–cloud, Mach 15 | `shockCloudMach15DaiWoodward1998` | 96×64, Δt = 2·10⁻⁵, to t = 0.16 | 48×32, Δt = 4·10⁻⁵ | `tools/plot_shock_cloud_figures.py` |
 | Astrophysical jet | `astroJetWuShu2018` | 80×240 (half domain), Δt = 1.25·10⁻⁷, to t = 0.002 | 20×60, Δt = 5·10⁻⁷ | `tools/plot_astrojet.py` |
-| Flux emergence | `fluxEmergenceSon2025DSGS` | 160×70, Δt = 5·10⁻³, to t = 51 | 80×35, Δt = 10⁻² | `tools/plot_fluxemergence_vtu.py` |
-| Flux emergence, with the density and pressure floor | `fluxEmergenceSon2025` | 80×35, Δt = 7.5·10⁻³, to t = 54 | none: it is laptop-sized as it is | `tools/plot_fluxemergence_vtu.py` |
+| Flux emergence | `fluxEmergenceSon2025DSGS` | 160×70, Δt = 5·10⁻³, to t = 51 | none | `tools/plot_fluxemergence_vtu.py` |
+| Flux emergence, with the density and pressure floor | `fluxEmergenceSon2025` | 80×35, Δt = 7.5·10⁻³, to t = 54 | none | `tools/plot_fluxemergence_vtu.py` |
 
 All elements are of order 4. The other meshes of the paper's figures are one edit away, and
 each deck says which: Orszag–Tang on 256² and 512² (`lvl = 3`, `4`), the blast on 128²
 (`:init_refine_lvl => 2`, Δt = 4·10⁻⁶).
-
-### Measured run times of the coarse versions
-
-Each coarse case was run once as a single process (no MPI) on a 4-core cloud machine, with a
-second case running beside it, and stopped after 15 minutes if not finished. "Solve" is the
-time integration alone; "total" adds start-up and compilation, about 2 to 3 minutes.
-
-| Case | Coarse mesh | Reached | Solve | Total |
-|---|---|---|---|---|
-| `orszagTangBormanis2024` | 32² | t = 1 (end) | 3.9 min | 7 min |
-| `rotorDaoNazarov2022` | 64² | t = 0.3 (end) | 7.9 min | 10 min |
-| `blastBalsaraSpicer1999` | 64² | t = 0.01 (end) | 9.3 min | 11.5 min |
-| `astroJetWuShu2018` | 20×60 | t = 0.002 (end) | 6.8 min | 9 min |
-| `shockCloudMach15DaiWoodward1998` | 48×32 | t = 0.16 (end) | 10.3 min | 12.5 min |
-| `shockCloudDaiWoodward1998` | 64×48 | t = 0.04 of 0.105, stopped at 15 min | – | about 35 min to the end (estimate) |
-| `fluxEmergenceSon2025DSGS` | 80×35 | t = 30 of 51, stopped at 15 min | – | about 25 min to the end (estimate) |
-| `fluxEmergenceSon2025` | 80×35 | t = 21 of 54, stopped at 15 min | – | about 35 min to the end (estimate) |
-
-No run produced an error. The three stopped runs were not tested beyond the time reached, and
-their totals are extrapolated at the rate of the part that ran. `mpiexec -n 4` shortens all of
-them. The paper-resolution runs were not timed.
 
 ## Sweeps
 

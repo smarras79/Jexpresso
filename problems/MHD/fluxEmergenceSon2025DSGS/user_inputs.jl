@@ -24,11 +24,7 @@
 # The physics files (initialize.jl, user_flux.jl, user_source.jl, user_bc.jl)
 # include the sibling's, so the two cases cannot drift apart.
 #---------------------------------------------------------------------------------
-# user_inputs() is the paper's run. fe_dsgs_inputs(true) is the coarse version, which problems/MHDcoarse/fluxEmergenceSon2025DSGS
-# runs: the same deck on a coarser mesh with the matching time step.
-user_inputs() = fe_dsgs_inputs(false)
-
-function fe_dsgs_inputs(coarse::Bool)
+function user_inputs()
 
     inputs = Dict(
         #---------------------------------------------------------------------------
@@ -51,7 +47,7 @@ function fe_dsgs_inputs(coarse::Bool)
         # emerged loop reaches V_A ≈ 4-7 C_s and the lateral downflows
         # 4-5 C_s (paper Sec. 4.1), i.e. |v| + c_f ≈ 10 C_s. The paper's own
         # Courant number is 0.23.
-        :Δt                   => coarse ? 1.0e-2 : 5.0e-3,   # coarse: the same Courant number on the unrefined mesh
+        :Δt                   => 5.0e-3,
         :tinit                => 0.0,
         :tend                 => 51.0,  # the DynSGS paper's figure is at t = 51 τ₀ (Son et al.: Fig. 5 to 54 τ₀, Fig. 2 at 51 τ₀)
         :diagnostics_at_times => (10.0, 20.0, 30.0, 40.0, 50.0, 51.0),
@@ -232,7 +228,7 @@ function fe_dsgs_inputs(coarse::Bool)
         #---------------------------------------------------------------------------
         # AMR (off)
         #---------------------------------------------------------------------------
-        :linitial_refine     => !coarse,   # the paper's run: 160×70 elements (80×35 refined once); coarse: 80×35
+        :linitial_refine     => true,      # the paper's run: 160×70 elements (80×35 refined once)
         :init_refine_lvl     => 1,
         :ladapt              => false,
         #---------------------------------------------------------------------------
