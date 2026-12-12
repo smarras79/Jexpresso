@@ -49,6 +49,6 @@ __pycache__/
 lk10_report_*.txt
 lk10_report_files/
 
-# per-level copies of the Orszag-Tang case and the job scripts made by tools/orszag_tang_submit.sh
-problems/MHD/orszagTangBormanis2024_lvl*/
-slurm_ot/
+# per-level copies of a case and the job scripts made by tools/mhd_submit_levels.sh
+problems/MHD/*_lvl[0-9]*/
+slurm_mhd/
