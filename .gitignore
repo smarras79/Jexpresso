@@ -48,3 +48,7 @@ __pycache__/
 # written by tools/lk10_report.sh (problems/MHD/fluxEmergenceLeake2010): a diagnostic report to send, and its tables
 lk10_report_*.txt
 lk10_report_files/
+
+# per-level copies of the Orszag-Tang case and the job scripts made by tools/orszag_tang_submit.sh
+problems/MHD/orszagTangBormanis2024_lvl*/
+slurm_ot/
