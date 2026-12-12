@@ -30,6 +30,27 @@ All elements are of order 4. The other meshes of the paper's figures are one edi
 each deck says which: Orszag–Tang on 256² and 512² (`lvl = 3`, `4`), the blast on 128²
 (`:init_refine_lvl => 2`, Δt = 4·10⁻⁶).
 
+### Measured run times of the coarse versions
+
+Each coarse case was run once as a single process (no MPI) on a 4-core cloud machine, with a
+second case running beside it, and stopped after 15 minutes if not finished. "Solve" is the
+time integration alone; "total" adds start-up and compilation, about 2 to 3 minutes.
+
+| Case | Coarse mesh | Reached | Solve | Total |
+|---|---|---|---|---|
+| `orszagTangBormanis2024` | 32² | t = 1 (end) | 3.9 min | 7 min |
+| `rotorDaoNazarov2022` | 64² | t = 0.3 (end) | 7.9 min | 10 min |
+| `blastBalsaraSpicer1999` | 64² | t = 0.01 (end) | 9.3 min | 11.5 min |
+| `astroJetWuShu2018` | 20×60 | t = 0.002 (end) | 6.8 min | 9 min |
+| `shockCloudMach15DaiWoodward1998` | 48×32 | t = 0.16 (end) | 10.3 min | 12.5 min |
+| `shockCloudDaiWoodward1998` | 64×48 | t = 0.04 of 0.105, stopped at 15 min | – | about 35 min to the end (estimate) |
+| `fluxEmergenceSon2025DSGS` | 80×35 | t = 30 of 51, stopped at 15 min | – | about 25 min to the end (estimate) |
+| `fluxEmergenceSon2025` | 80×35 | t = 21 of 54, stopped at 15 min | – | about 35 min to the end (estimate) |
+
+No run produced an error. The three stopped runs were not tested beyond the time reached, and
+their totals are extrapolated at the rate of the part that ran. `mpiexec -n 4` shortens all of
+them. The paper-resolution runs were not timed.
+
 ## Sweeps
 
 These cases are convergence studies: the paper's figure is a set of runs, driven by a script.
