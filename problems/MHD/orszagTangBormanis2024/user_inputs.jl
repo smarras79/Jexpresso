@@ -162,8 +162,7 @@ function user_inputs()
         :outformat           => "vtk",   # ParaView: the output variables plus the DynSGS coefficient fields
         :loverwrite_output   => false,
         :lwrite_initial      => true,
-        :output_dir          => "/scratch/smarras/smarras/MHD/",
-        #:output_dir          => "./output/",
+        :output_dir          => "./output/",
         :loutput_pert        => false,
         #---------------------------------------------------------------------------
         # AMR (off)
