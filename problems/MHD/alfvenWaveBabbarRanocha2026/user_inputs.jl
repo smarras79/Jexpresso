@@ -164,8 +164,8 @@ function user_inputs()
         :dsgs_bdf_order   => _aw_bdf(),    # the order of that time difference (2: BDF2)
         :dsgs_gamma       => 5.0/3.0,
         :dsgs_Prt         => 1.0,
-        :dsgs_conserved      => false,     # physical form, as user_primitives.jl
-        :dsgs_nazarov_energy => true,
+        :dsgs_conserved      => true,      # ∇·(μ∇q) on every conserved variable, as user_primitives.jl
+        :dsgs_nazarov_energy => false,
         :dsgs_norms       => "domain",     # independent of the rank count
         :lrichardson      => false,
         :energy_equation  => "energy",

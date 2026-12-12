@@ -89,6 +89,10 @@ function ot_inputs(coarse::Bool)
         # coefficient; with Pr = 1 that is mu_dsgs_ρ_Bx_By_Bz_ψ (ν) and
         # mu_dsgs_ρu_ρv_ρE_ρw (ρ̄ν = κ), a third field mu_dsgs_ρE (ρ̄ν/Pr)
         # appearing for Pr ≠ 1.
+        # Dec 2026: switched to the conserved form (:dsgs_conserved), as the
+        # rotor, blast, shock-cloud and jet decks: ν∇q on all nine slots, so
+        # the physical-form description above (ρν stress, κ∇T) no longer
+        # applies and the VTK output carries a single kinematic ν field.
         #---------------------------------------------------------------------------
         :lvisc            => true,
         :μ                => [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
@@ -120,10 +124,11 @@ function ot_inputs(coarse::Bool)
         :dsgs_Cmax        => 0.5,
         :dsgs_gamma       => 5.0/3.0,
         :dsgs_Prt         => 1.0,
-        :dsgs_nazarov_energy => true,
+        :dsgs_conserved   => true,       # ∇·(μ∇q) on every conserved variable (user_primitives.jl)
+        :dsgs_nazarov_energy => false,
         :lrichardson      => false,      # no gravity/stratification in this problem
-        # Slot 4 carries the TOTAL ENERGY ρE: "energy" keeps the kernel's τ·u
-        # viscous-work augmentation of the energy equation active.
+        # Slot 4 carries the TOTAL ENERGY ρE. With :dsgs_conserved the kernel
+        # adds no τ·u work term: E itself is diffused.
         :energy_equation  => "energy",
         #---------------------------------------------------------------------------
         # No entropy-stable / kinetic-energy-preserving machinery:
