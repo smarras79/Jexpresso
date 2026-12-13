@@ -36,9 +36,9 @@ cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 CASE=${1:-}
 case "$CASE" in
-    orszagTangBormanis2024) DEF_LEVELS="0 2 3 4" ;;
-    rotorDaoNazarov2022)    DEF_LEVELS="3";     DT0=5.0e-4 ;;
-    blastBalsaraSpicer1999) DEF_LEVELS="2 3";   DT0=1.6e-5 ;;
+    orszagTangBormanis2024) DEF_LEVELS="5" ;;
+    rotorDaoNazarov2022)    DEF_LEVELS="3 4";     DT0=5.0e-4 ;;
+    blastBalsaraSpicer1999) DEF_LEVELS="2 3 4";   DT0=1.6e-5 ;;
     *) echo "usage: $0 orszagTangBormanis2024 | rotorDaoNazarov2022 | blastBalsaraSpicer1999"; exit 1 ;;
 esac
 SRC=problems/MHD/$CASE
