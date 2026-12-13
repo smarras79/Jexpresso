@@ -69,26 +69,37 @@ function user_inputs()
         # from "unresolved", so it had to be scaled up 8x globally to survive
         # the shocks, which over-damped everything else.
         #
-        # :μ are per-equation multipliers on the DynSGS coefficient for
-        # (ρ, ρu, ρv, ρE, ρw, Bx, By, Bz, ψ), all at full strength. The
-        # coefficients by equation are those of Dao & Nazarov (2022, JSC
-        # 92:77, §4.4), who apply the residual viscosity to these same
-        # equations with continuous elements: one kinematic ν from the max
-        # of the normalized residuals (their eq. 4.8; :dsgs_C1 and :dsgs_Cmax
-        # are their C_R and C_max),
-        # then ν on ∇ρ (:μ[1] = 1, their eq. 4.4, the term that keeps ρ
-        # positive), the dynamic ρν in the momentum stress, κ = ρν/Pr on
-        # ∇T with T = p/ρ (:dsgs_nazarov_energy; the default is the
-        # Fourier-law c_p ρν/Pr, 2.5× larger at γ = 5/3), η = ν on B. Pr = 1
-        # as in their runs. dsgs_gamma must match γ_mhd in user_flux.jl.
-        # The VTK output carries one mu_dsgs_<slots> field per distinct
-        # coefficient; with Pr = 1 that is mu_dsgs_ρ_Bx_By_Bz_ψ (ν) and
-        # mu_dsgs_ρu_ρv_ρE_ρw (ρ̄ν = κ), a third field mu_dsgs_ρE (ρ̄ν/Pr)
-        # appearing for Pr ≠ 1.
-        # Dec 2026: switched to the conserved form (:dsgs_conserved), as the
-        # rotor, blast, shock-cloud and jet decks: ν∇q on all nine slots, so
-        # the physical-form description above (ρν stress, κ∇T) no longer
-        # applies and the VTK output carries a single kinematic ν field.
+        # STABILIZED FORM: the conserved Laplacian (:dsgs_conserved => true).
+        # One kinematic ν per element, from the max of the normalized
+        # residuals (Dao & Nazarov 2022, JSC 92:77, eq. 4.8; :dsgs_C1 and
+        # :dsgs_Cmax are their C_R and C_max), and the same operator
+        # ∇·(ν∇q) on every conserved variable q = (ρ, ρu, ρv, ρE, ρw, Bx,
+        # By, Bz, ψ): user_primitives.jl hands the assembly q itself.
+        # :μ are per-equation multipliers on ν, all 1, so ρ is diffused too.
+        # There is no stress tensor τ, no ∇T conduction, no ρ̄ν scaling, and
+        # no τ·u or ηB·∇B work term: E is diffused directly, so the total
+        # energy is conserved without them (SGS.jl, lconserved; rhs.jl,
+        # _expansion_visc!). The VTK output carries a single field, mu_dsgs.
+        #
+        # This is the "monolithic parabolic regularization": εΔ applied to
+        # every conserved variable with one coefficient. Each slot on its own
+        # is a heat operator and obeys a maximum principle. Coupled to the
+        # MHD fluxes there is no maximum principle on q, but at the PDE level
+        # (constant ε > 0) the regularized system keeps ρ > 0, satisfies the
+        # minimum entropy principle, and therefore keeps the internal energy
+        # positive. Guermond & Popov (SIAM J. Appl. Math. 74(2):284-305,
+        # 2014, Prop. 5.1) show this for Euler; Dao & Nazarov (CMAME 2022,
+        # 115269) for ideal MHD with ∇·B = 0. Pasquetti, Guermond & Popov
+        # (ICOSAHOM 2014, LNCSE 106:397-404, 2015) use the same choice in a
+        # spectral-element entropy-viscosity method for Saint-Venant,
+        # diffusing h and hu rather than u. These are continuous-level results.
+        # With a per-element ν and high-order SEM they are not guaranteed
+        # discretely.
+        #
+        # Until Dec 2026 this deck ran the physical form (:dsgs_conserved =>
+        # false): the dynamic ρ̄ν in the momentum stress τ, κ∇T with T = p/ρ,
+        # and the τ·u and ηB·∇B work terms. It now matches the rotor, blast,
+        # shock-cloud and jet decks.
         #---------------------------------------------------------------------------
         :lvisc            => true,
         :μ                => [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
