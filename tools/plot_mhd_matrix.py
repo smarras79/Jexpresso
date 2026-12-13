@@ -227,6 +227,9 @@ def main():
                    help="reflect the run about its left edge (the symmetry axis), for the plot only; automatic when the "
                         "run's mesh is a half-domain one (AJ_half_*)")
     p.add_argument("--no-mirror", action="store_true", help="never mirror, even a half-domain run")
+    p.add_argument("--wrap", type=int, default=0, metavar="N",
+                   help="one time of one run: lay the variables out on N columns (rows as needed), each panel "
+                        "with its own colorbar under it and the time as the figure's title")
     p.add_argument("--nlevels", type=int, default=25)
     p.add_argument("--linewidth", type=float, default=0.4)
     p.add_argument("--cmap", default="inferno",
@@ -317,6 +320,43 @@ def main():
         x0, x1 = a.xlim
     if a.ylim:
         y0, y1 = a.ylim
+    if a.wrap > 0:
+        if nt != 1:
+            sys.exit("--wrap needs one time of one run (one row of variables)")
+        nc = min(a.wrap, nv); nr = -(-nv // nc)
+        W = a.width or 4.0 * nc
+        fig, axs = plt.subplots(nr, nc, figsize=(W, W / nc * nr * ((y1 - y0) / (x1 - x0) + 0.22) + 0.4),
+                                sharex=True, sharey=True, squeeze=False, layout="constrained")
+        rlab, g, cols = rows[0]
+        cache = {}
+        for j, q in enumerate(cols):
+            ax = axs[j // nc, j % nc]
+            v = a.vars[j]
+            if v == "Blines":
+                ax.set_facecolor("white")
+            else:
+                fill(ax, g, lambda: cache.setdefault("tri", triangles(g)), q, cmaps[j], norms[j].vmin, norms[j].vmax, a.shading)
+            if v == "Blines" or greek(v) in lines_on or (a.fieldlines and not v.startswith("mu")):
+                flux_lines(ax, g, a.nlevels, a.linewidth)
+            ax.set_aspect("equal")
+            ax.set_xlim(x0, x1); ax.set_ylim(y0, y1)
+            ax.set_title(label(v, greek(v) in logs))
+            if j // nc == nr - 1:
+                ax.set_xlabel(a.xlabel)
+            if j % nc == 0:
+                ax.set_ylabel(a.ylabel)
+            if v != "Blines":
+                cb = fig.colorbar(plt.cm.ScalarMappable(norms[j], cmaps[j]), ax=ax, orientation="horizontal",
+                                  location="bottom", fraction=0.05, pad=0.02, aspect=30)
+                cb.ax.tick_params(labelsize=8)
+                cb.ax.xaxis.get_major_locator().set_params(nbins=5)
+        for j in range(nv, nr * nc):
+            axs[j // nc, j % nc].set_visible(False)
+        fig.suptitle(a.title or f"t = {items[0][2]:g}")
+        out = a.out or os.path.join(a.outdirs[0], "fields_" + "_".join(greek(v) for v in a.vars).replace("ρ", "rho") + "." + a.format)
+        save(fig, out, a.dpi)
+        print(f" -> {out}")
+        return
     W = a.width or max(2.2 * nv, 4.5)
     fig, axs = plt.subplots(nt, nv, figsize=(W, W / nv * nt * (y1 - y0) / (x1 - x0) + 1.2),
                             sharex=True, sharey=True, squeeze=False, layout="constrained")
