@@ -327,8 +327,10 @@ def main():
             sys.exit("--wrap needs one time of one run (one row of variables)")
         nc = min(a.wrap, nv); nr = -(-nv // nc)
         W = a.width or 4.0 * nc
-        fig, axs = plt.subplots(nr, nc, figsize=(W, W / nc * nr * ((y1 - y0) / (x1 - x0) + 0.22) + 0.4),
+        # height: each row is a panel of the domain's aspect ratio plus its colorbar, with a small gap (--hpad)
+        fig, axs = plt.subplots(nr, nc, figsize=(W, W / nc * nr * ((y1 - y0) / (x1 - x0) + 0.11) + 0.35),
                                 sharex=True, sharey=True, squeeze=False, layout="constrained")
+        fig.get_layout_engine().set(h_pad=a.hpad, hspace=0.0, w_pad=0.03, wspace=0.0)
         rlab, g, cols = rows[0]
         cache = {}
         for j, q in enumerate(cols):
