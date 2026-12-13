@@ -28,7 +28,7 @@ the Smagorinsky stabilization and the test setup is in
   continuous Galerkin discretization (no interface Riemann fluxes) and
   accumulate grid-scale noise on a periodic domain.
 - **Stabilization: Smagorinsky SGS** (`:visc_model => SMAG()`), not the
-  entropy-stable / KEP two-point fluxes of the paper: `:lkep => false`,
+  entropy-stable / KEP two-point fluxes of the paper: `:flux_differencing => false`,
   `:entropy_variables => false`. Momentum gets the full deviatoric stress,
   the energy gets `κ∇T` plus the `τ·u` viscous work, and `ρw`, `B`, `ψ` are
   diffused as scalars (a turbulent resistivity for `B`).

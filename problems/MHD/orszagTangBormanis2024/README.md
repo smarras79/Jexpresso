@@ -150,7 +150,7 @@ startup).
   §4) with the coefficients by equation of Dao & Nazarov, *J. Sci. Comput.*
   92:77 (2022), who apply the residual-based viscosity to these same
   equations with continuous elements — not the entropy-stable / KEP
-  two-point fluxes (`:lkep => false`, `:entropy_variables => false`). The
+  two-point fluxes (`:flux_differencing => false`, `:entropy_variables => false`). The
   paper solves *ideal* (inviscid, non-resistive) MHD and gets its dissipation
   from a finite-volume Riemann solver; a collocated CG scheme has none, and
   the Orszag–Tang shocks need explicit regularization. One kinematic $\nu$

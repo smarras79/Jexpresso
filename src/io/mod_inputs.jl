@@ -251,8 +251,8 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
          inputs[:ifirst_wall_node_index] = 2 #default is the first LGL point above the surface node along the vertical direction of the surface element
     end
     
-    if(!haskey(inputs, :lkep))
-       inputs[:lkep] = false
+    if(!haskey(inputs, :flux_differencing))
+       inputs[:flux_differencing] = false
     end
     
     if(!haskey(inputs, :bdy_fluxes))
@@ -1391,10 +1391,10 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     end
 
     #
-    # Kinetic Energy or Entropy Preserving
+    # Flux differencing with a two-point volume flux
     #
-    if(!haskey(inputs, :lkep))
-        inputs[:lkep] = false
+    if(!haskey(inputs, :flux_differencing))
+        inputs[:flux_differencing] = false
     end
         
     # Lower bound on ρ and p in fluxaux (volume_fluxes_2d.jl); -Inf leaves them unchanged.
@@ -1402,7 +1402,7 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
         inputs[:fluxaux_floor] = -Inf
     end
 
-    if inputs[:lkep] == true
+    if inputs[:flux_differencing] == true
         if(!haskey(inputs, :volume_flux))
             inputs[:volume_flux] = ranocha()
         end

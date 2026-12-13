@@ -10,7 +10,7 @@ discretisation.** One property, one number, one flip at a time — each rung is
 | rung | `dp_rel` range | per RHS evaluation | verdict |
 |---|---|---|---|
 | 0 — pointwise flux | −3.6e-13 … **+5.8e-13** | 2.3e-16 = **1.0 eps** | pure round-off |
-| 1 — `:lkep` + `ranocha()` | −1.9e-11 … **+2.5e-11** | 1.0e-14 = **45 eps** | pure round-off |
+| 1 — `:flux_differencing` + `ranocha()` | −1.9e-11 … **+2.5e-11** | 1.0e-14 = **45 eps** | pure round-off |
 
 500 steps × 5 stages = 2500 RHS evaluations. Rung 1's 43× is what flux
 differencing *costs*: instead of one pointwise flux per node it evaluates a
@@ -94,7 +94,7 @@ collide with the base Dict.
 | rung | what it adds | where | result |
 |---|---|---|---|
 | **0** | bare inviscid operator, no wall | base deck | **PASS 5.8e-13** |
-| **1** | `:lkep` + ranocha flux differencing | base deck | **PASS 2.5e-11** |
+| **1** | `:flux_differencing` + ranocha flux differencing | base deck | **PASS 2.5e-11** |
 | **2** | the no-slip isothermal wall | `user_bc.jl` | ? |
 | **3** | Sutherland molecular viscosity | `user_inputs.jl` | ? |
 | **4** | DynSGS, `:dsgs_norms => "domain"` | `user_inputs.jl` | ? |
@@ -102,7 +102,7 @@ collide with the base Dict.
 | (+) | positivity, for the coordinate | `user_inputs.jl` | optional |
 
 **Rung 1** is the largest untested difference between this case and
-production: `rampCaoEtAl2021_M7` runs with `:lkep => true` and rung 0 ran with
+production: `rampCaoEtAl2021_M7` runs with `:flux_differencing => true` and rung 0 ran with
 it off. Flux differencing does **not** inherit free-stream preservation from
 the pointwise scheme — the two-point form preserves a constant state only if
 the discrete metric identities hold in the same form it uses them. Rung 0

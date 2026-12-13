@@ -32,9 +32,9 @@ function user_inputs()
         #:energy_equation  => "theta",
         :energy_equation  => "energy",
         #---------------------------------------------------------------------------
-        # LKEP:
+        # Flux differencing:
         #---------------------------------------------------------------------------
-        :lkep        => true,
+        :flux_differencing => true,
         :entropy_variables => false,
         :volume_flux => ranocha(),
         #:volume_flux => artiano_tec(),

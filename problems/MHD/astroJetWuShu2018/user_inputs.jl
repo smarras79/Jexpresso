@@ -405,7 +405,7 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # No entropy-stable / kinetic-energy-preserving machinery:
         #---------------------------------------------------------------------------
-        :lkep              => false,
+        :flux_differencing => false,
         :entropy_variables => false,
         #---------------------------------------------------------------------------
         # Mesh. Structured quads on [-0.5,0.5] x [0,1.5]; both meshes put the

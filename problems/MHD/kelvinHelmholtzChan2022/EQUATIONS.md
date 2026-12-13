@@ -175,7 +175,7 @@ Dedner-type formulation and is well-posed on its own.
   configuration of Figure 4), inexact (collocated) quadrature.
 - Explicit low-storage RK: `CarpenterKennedy2N54()` with
   $\Delta t = 2\times 10^{-3}$.
-- **No entropy-stable / KEP flux differencing** (`:lkep => false`,
+- **No flux differencing** (`:flux_differencing => false`,
   `:entropy_variables => false`): the inviscid terms are the plain weak-form
   divergence of the pointwise fluxes above.
 - **Stabilization: Smagorinsky LES viscosity** (`:visc_model => SMAG()`),

@@ -70,7 +70,7 @@ which is refused on a refined grid.
 **On the first run, watch for `# SNAP HIGH-ORDER NODES ONTO EXACT GEOMETRY` and
 the wall distance it reports** — `shock_circle` gets 3e-16.
 
-## The stabilising choice: `:lkep`, not more viscosity
+## The stabilising choice: `:flux_differencing`, not more viscosity
 
 Set in the deck, not left to a switch, because it is this deck's answer rather
 than a sweep. It follows from what the `ffs_step_M7` experiments actually showed:
@@ -89,7 +89,7 @@ What Mach 7 changes is the *price*: `p = (γ-1)(ρE − ½ρ|u|²)` is a differe
 nearly equal numbers, so a relative error in `ρE` or `ρu` is amplified by
 `1 + γ(γ-1)M²/2` — **3.5 at Mach 3, 14.65 at Mach 7**.
 
-`:lkep => true` with `:volume_flux => ranocha()` assembles the inviscid RHS by
+`:flux_differencing => true` with `:volume_flux => ranocha()` assembles the inviscid RHS by
 flux differencing from symmetric entropy-conservative two-point volume fluxes,
 which removes that aliasing-driven transfer *by construction* — and, unlike a
 filter or a viscosity floor, costs nothing inside the boundary layer, which is
@@ -122,7 +122,7 @@ no boundary layer to protect.
 
 **No `:dsgs_Cmin`.** A background floor is the obvious lever for a free-stream
 checkerboard, but it applies viscosity everywhere *including inside the boundary
-layer* and would corrupt the wall heat flux. `:lkep` is meant to make it
+layer* and would corrupt the wall heat flux. `:flux_differencing` is meant to make it
 unnecessary. If the free stream still quilts, `:dsgs_Cmin => 0.01` is the first
 thing to try — and the heat flux must then be re-checked.
 
@@ -238,7 +238,7 @@ worst node `c` was clamped to zero by `sqrt(max(γp/ρ, 0))` — i.e. `p ≤ 0`
 there. (`ρ_max = 3.1e-3` is **not** an overshoot: `p_w/(R·T_w) = 460/(287·300)
 = 5.3e-3`, so the cold-wall boundary-layer density is physical.)
 
-**`:lkep => true` with `ranocha()` was active for all of this.** So
+**`:flux_differencing => true` with `ranocha()` was active for all of this.** So
 entropy-conservative flux differencing does not remove the element-scale
 speckle — a clean negative for the aliasing hypothesis as that flux tests it.
 

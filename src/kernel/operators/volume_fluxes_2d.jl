@@ -1,6 +1,6 @@
 #
 # volume_fluxes_2d.jl — Two-point volume fluxes for the flux-differencing
-# expansion (:lkep => true) in 2D: compressible Euler in total energy
+# expansion (:flux_differencing => true) in 2D: compressible Euler in total energy
 # (ρ, ρu, ρv, ρE) and in ρθ form (central_theta, artiano_*).
 #
 # user_fluxaux!(aux, ::NSD_2D, q, ::TOTAL, volume_flux, fluxaux_floor) fills

@@ -182,7 +182,7 @@ function user_inputs()
         :ldsgs_nodal      => _bw_nodal(),  # JEXPRESSO_BW_NODAL=1 for the paper's nodal form
         :dsgs_norms       => "domain",  # residual normalized by the spread over the whole tube (the default; "rank" = this rank's elements only, which makes the answer depend on the partition)
         :energy_equation  => "energy",
-        :lkep              => false,
+        :flux_differencing => false,
         :entropy_variables => false,
         :lfilter           => false,
         #---------------------------------------------------------------------------
