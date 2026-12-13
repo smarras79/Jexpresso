@@ -13,7 +13,9 @@ Needs numpy and matplotlib (reuses tools/plot_fluxemergence_vtu.py).
    python3 tools/plot_orszagtang_vtu.py --timegrid --res 256 512 --rowvars rho mu_dsgs
 
 Pressure cuts at y = 0.3125 and y = 0.4277, t = 0.5, against Athena (Babbar & Ranocha, JCP 563 (2026) 115060, Fig. 15):
-  python3 tools/plot_orszagtang_vtu.py --cuts [--res 128 256 512 | --dirs RUN ...] [--time 0.5] [--nop 4]
+  python3 tools/plot_orszagtang_vtu.py --cuts [--res 128 256 512 | --dirs RUN ...] [--time 0.5] [--nop 4] --base output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization
+
+  python3 tools/plot_orszagtang_vtu.py --cuts --res 128 256 512 --base output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization
 """
 import argparse, os, re, sys
 import numpy as np
