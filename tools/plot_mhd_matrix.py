@@ -2,10 +2,12 @@
 """Matrix of 2D MHD solution fields: rows = output times (one run) or runs at one time (several runs, e.g. a
 parameter sweep), columns = variables (DynSGS coefficient included), one color range and colorbar per variable.
 Reads iter_N.pvtu -> iter_N/iter_N_*.vtu on the native grid.
-  python3 tools/plot_mhd_matrix.py output/MHD/blastBalsaraSpicer1999/output-<date> --times 0.002 0.006 0.01 \
-          --vars rho p pmag Mach mu_dsgs --log p mu_dsgs --fieldlines
-  python3 tools/plot_mhd_matrix.py output/MHD/blastBalsaraSpicer1999/output-<date> --times 0.01 \
-          --vars rho p speed Bmag --log rho p                    # Balsara (2004) Fig. 6
+
+  python3 tools/plot_mhd_matrix.py output/MHD/blastBalsaraSpicer1999/Omega-element-by-element-normalization/blast-output-512x512 \
+    --times 0.003 0.007 0.01 \
+    --vars rho p pmag Mach speed mu_dsgs --log rho p \
+    --clim Mach 0 16
+
   python3 tools/plot_mhd_matrix.py output/MHD/rotorDaoNazarov2022/output-<date> --times 0.05 0.1 0.15 --vars rho p pmag Mach mu_dsgs
   python3 tools/plot_mhd_matrix.py <run1> <run2> <run3> --labels '$\beta = 2.5$' '$\beta = 0.25$' '$\beta = 0.025$' \
           --times 0.01 --vars rho p mu_dsgs --log p mu_dsgs  # several runs: one row each, at one time
