@@ -10,16 +10,18 @@ only), so any figure can be redone by hand. Written to --out-dir (default figure
 
   letters (problems/MHD/shockCloudDaiWoodward1998, DW Fig. 20), rows = --letters-times:
     letters_fields      log10 rho (gray, DW's Fig. 20) | log10 rho with the field lines over it | log10 p |
-                        Mach_fs (the fast Mach number in the shock's frame: 12.0 ahead of the shock, DW's "Mach 12") | nu_DSGS
-    letters_paper       log10 rho (gray) | the field lines alone | Mach_fs (0-12) | nu_DSGS
+                        Mach_fs (the fast Mach number in the shock's frame: 12.0 ahead of the shock, DW's "Mach 12") | mu_DSGS
+    letters_paper       log10 rho (gray) | the field lines alone | |B|^2/2 | Mach (sonic, lab frame, 0-3) |
+                        Mach_fs (0-12) | mu_DSGS
     letters_fieldlines  log10 rho with the field lines over it | the field lines alone (DW Fig. 19 style)
     letters_shockmach   Mach | Mach_s | Mach_fs: the Mach number in the lab frame and in the shock's frame
                         (ahead of the shock: 14.4 sonic, 12.0 fast = DW's "Mach 12")
   cloud (problems/MHD/shockCloudMach15DaiWoodward1998, DW Figs. 23-25), rows = --cloud-times:
     cloud_fields        log10 rho (gray, light where dense, DW's Fig. 23) | log10 rho with the field lines over it |
-                        log10 p | Mach_fs (15.0 ahead of the shock, DW's "Mach 15") | nu_DSGS
-    cloud_paper         log10 rho (gray) | the field lines alone | Mach_fs (0-15) | nu_DSGS
-    cloud_final         rho | Bx | By | nu_DSGS at the last of --cloud-times (DW Figs. 23-25)
+                        log10 p | Mach_fs (15.0 ahead of the shock, DW's "Mach 15") | mu_DSGS
+    cloud_paper         log10 rho (gray) | the field lines alone | |B|^2/2 | Mach (sonic, lab frame, 0-3) |
+                        Mach_fs (0-15) | mu_DSGS
+    cloud_final         rho | Bx | By | mu_DSGS at the last of --cloud-times (DW Figs. 23-25)
     cloud_fieldlines    the field lines alone at the last time, zoomed on the cloud (DW Fig. 19)
     cloud_shockmach     Mach_s | Mach_fs (ahead of the shock: 15.8 sonic, 15.0 fast = DW's "Mach 15")
 
@@ -43,8 +45,9 @@ def figures(case, run, times):
             ("letters_fields", [run, *T, "--vars", "rho", "log10rho", "p", "Mach_fs", "mu_dsgs", "--log", "rho", "p",
                                 "--cmaps", "rho", "gray_r", "--fieldlines-on", "log10rho", "--nlevels", "60",
                                 "--cmaps", "Mach_fs", "YellowGreyBlue", "--clim", "Mach_fs", "0", "12"]),
-            ("letters_paper", [run, *T, "--vars", "rho", "Blines", "Mach_fs", "mu_dsgs", "--log", "rho",
+            ("letters_paper", [run, *T, "--vars", "rho", "Blines", "pmag", "Mach", "Mach_fs", "mu_dsgs", "--log", "rho",
                                "--cmaps", "rho", "gray_r", "--nlevels", "60",
+                               "--cmaps", "Mach", "YellowGreyBlue", "--clim", "Mach", "0", "3",
                                "--cmaps", "Mach_fs", "YellowGreyBlue", "--clim", "Mach_fs", "0", "12"]),
             ("letters_fieldlines", [run, *T, "--vars", "rho", "Blines", "--log", "rho", "--cmaps", "rho", "gray_r",
                                     "--fieldlines-on", "rho", "--nlevels", "80"]),
@@ -57,8 +60,9 @@ def figures(case, run, times):
         ("cloud_fields", [run, *T, "--vars", "rho", "log10rho", "p", "Mach_fs", "mu_dsgs", "--log", "rho", "p",
                           "--cmaps", "rho", "gray", "--fieldlines-on", "log10rho", "--nlevels", "60",
                           "--cmaps", "Mach_fs", "YellowGreyBlue", "--clim", "Mach_fs", "0", "15"]),
-        ("cloud_paper", [run, *T, "--vars", "rho", "Blines", "Mach_fs", "mu_dsgs", "--log", "rho",
+        ("cloud_paper", [run, *T, "--vars", "rho", "Blines", "pmag", "Mach", "Mach_fs", "mu_dsgs", "--log", "rho",
                          "--cmaps", "rho", "gray", "--nlevels", "60",
+                         "--cmaps", "Mach", "YellowGreyBlue", "--clim", "Mach", "0", "3",
                          "--cmaps", "Mach_fs", "YellowGreyBlue", "--clim", "Mach_fs", "0", "15"]),
         ("cloud_final", [run, *last, "--vars", "rho", "Bx", "By", "mu_dsgs", "--cmaps", "rho", "gray"]),
         ("cloud_fieldlines", [run, *last, "--vars", "Blines", "--nlevels", "100",
