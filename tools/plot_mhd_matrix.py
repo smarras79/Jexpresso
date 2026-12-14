@@ -201,7 +201,8 @@ def flux_lines(ax, g, n, lw):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("outdirs", nargs="+", help="run directory with iter_N.pvtu; several = one row per run at one time")
-    p.add_argument("--labels", nargs="+", help="row labels of several runs (default: the directory names)")
+    p.add_argument("--labels", nargs="+", help="row labels of several runs (default: each run's grid points per direction, "
+                   "elements x order + 1, e.g. $513^2$ for 128^2 elements of order 4)")
     p.add_argument("--times", type=float, nargs="+", help="rows, top to bottom (default: nearest tend/3, 2 tend/3, tend); "
                    "with several runs the first value only (default: the latest time all runs have)")
     p.add_argument("--vars", nargs="+", default=["rho", "p", "pmag", "Mach", "mu_dsgs"],
@@ -259,7 +260,7 @@ def main():
         items = [(d, snaps, t, f"$t = {t:g}$") for t in times]
     else:
         t = a.times[0] if a.times else min(max(s) for _, s in runs)
-        labs = a.labels or [os.path.basename(os.path.normpath(d)) for d, _ in runs]
+        labs = a.labels or [None] * len(runs)   # None: labelled below by the run's grid points, e.g. $513^2$
         if len(labs) != len(runs):
             sys.exit("--labels needs one label per run directory")
         items = [(d, s, t, lab) for (d, s), lab in zip(runs, labs)]
@@ -298,6 +299,9 @@ def main():
             if greek(v) in logs:
                 q = np.log10(np.maximum(q, max(np.nanmax(q), 1e-300) * 1e-6))
             cols.append(q)
+        if rlab is None:   # several runs, no --labels: points per direction, (elements x order + 1), e.g. 128 x 4 + 1 = 513
+            nx, ny = len(g["xc"]), len(g["yc"])
+            rlab = f"${nx}^2$" if nx == ny else rf"${nx}\times{ny}$"
         rows.append((rlab, g, cols))
 
     nv, nt = len(a.vars), len(rows)
