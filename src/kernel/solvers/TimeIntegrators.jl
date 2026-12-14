@@ -223,6 +223,15 @@ function time_loop!(inputs, params, u, args...)
 
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
+
+    # Collective error norm for adaptive time stepping: with a rank-local norm
+    # the ranks accept steps and pick dt independently and fall out of sync.
+    # Nodes shared by several ranks are counted once per rank.
+    function mpi_internalnorm(u_, t_)
+        u_ isa Number && return abs(u_)
+        s = MPI.Allreduce([sum(abs2, u_), length(u_)], +, comm)
+        return sqrt(s[1] / s[2])
+    end
     partitioned_model = args[1]
     # Optional coupled-mode positional args: args[2] = is_coupled::Bool,
     # args[3] = coupling::CouplingData. Both default to "off" when callers
@@ -667,7 +676,8 @@ function time_loop!(inputs, params, u, args...)
                           tstops = [t0_w + Δt_w],
                           save_everystep = false,
                           adaptive = inputs[:ode_adaptive_solver],
-                          saveat = warm_saveat)
+                          saveat = warm_saveat,
+                          internalnorm = mpi_internalnorm)
                 catch e
                     rank == 0 && @warn "integrator warm-up failed; continuing without it" exception=e
                 end
@@ -787,7 +797,8 @@ function time_loop!(inputs, params, u, args...)
                   unstable_check = mpi_unstable_check,
                   saveat = range(inputs[:tinit],
                                  inputs[:tend],
-                                 length=inputs[:ndiagnostics_outputs]))
+                                 length=inputs[:ndiagnostics_outputs]),
+                  internalnorm = mpi_internalnorm)
         end
 
         # End-of-simulation per-function timing & allocation summary.
@@ -822,7 +833,8 @@ function time_loop!(inputs, params, u, args...)
                                 callback = lfilter ? CallbackSet(cb_filter, cb_amr, cb_restart) : CallbackSet(cb_amr, cb_restart), tstops = dosetimes,
                                 save_everystep = false,
                                 adaptive=inputs[:ode_adaptive_solver],
-                                saveat = []);
+                                saveat = [],
+                                internalnorm = mpi_internalnorm);
             MPI.Barrier(comm)
             report_all_timers(prob.p.timers)
             MPI.Barrier(comm)
