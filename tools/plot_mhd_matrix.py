@@ -6,7 +6,6 @@ Reads iter_N.pvtu -> iter_N/iter_N_*.vtu on the native grid.
   #BLAST
   B=output/MHD/blastBalsaraSpicer1999/Omega-element-by-element-normalization
   python3 tools/plot_mhd_matrix.py $B/blast-output-128x128 $B/blast-output-256x256 $B/blast-output-512x512 \
-    --labels '$128^2$' '$256^2$' '$512^2$' \
     --times 0.01 \
     --vars rho p pmag Mach speed mu_dsgs --log rho p \
     --clim Mach 0 16 \
