@@ -3,42 +3,61 @@
 parameter sweep), columns = variables (DynSGS coefficient included), one color range and colorbar per variable.
 Reads iter_N.pvtu -> iter_N/iter_N_*.vtu on the native grid.
 
-  python3 tools/plot_mhd_matrix.py output/MHD/blastBalsaraSpicer1999/Omega-element-by-element-normalization/blast-output-512x512 \
-    --times 0.003 0.007 0.01 \
+  #BLAST
+  B=output/MHD/blastBalsaraSpicer1999/Omega-element-by-element-normalization
+  python3 tools/plot_mhd_matrix.py $B/blast-output-128x128 $B/blast-output-256x256 $B/blast-output-512x512 \
+    --labels '$128^2$' '$256^2$' '$512^2$' \
+    --times 0.01 \
     --vars rho p pmag Mach speed mu_dsgs --log rho p \
-    --clim Mach 0 16
+    --clim Mach 0 16 \
+    --cmaps p RainbowDesaturated --cmaps rho RainbowDesaturated \
+    --nlevels 100
 
-  python3 tools/plot_mhd_matrix.py output/MHD/rotorDaoNazarov2022/output-<date> --times 0.05 0.1 0.15 --vars rho p pmag Mach mu_dsgs
+  #ROTOR
+  ROTOR=output/MHD/Rotor/Omega-element-by-element-normalization/rotor-output-512x512
+  python3 tools/plot_mhd_matrix.py $ROTOR --times 0.15 --vars mu_dsgs pmag Bx By Mach rho --wrap 2 --cmaps pmag YellowGreyBlue --cmaps Mach RainbowDesaturated --nlevels 100 --format pdf --out $ROTOR/rotor-iter_4-512x512.pdf
+
+  ROTOR=output/MHD/Rotor/Omega-element-by-element-normalization/rotor-output-512x512
+  python3 tools/plot_mhd_matrix.py $ROTOR \
+    --times 0.05 0.1 0.15 0.2 0.25 0.3 \
+    --cmaps pmag YellowGreyBlue --cmaps Mach RainbowDesaturated \
+    --nlevels 100 --format pdf --out rotor_evolution_512x512.pdf
+
   python3 tools/plot_mhd_matrix.py <run1> <run2> <run3> --labels '$\beta = 2.5$' '$\beta = 0.25$' '$\beta = 0.025$' \
           --times 0.01 --vars rho p mu_dsgs --log p mu_dsgs  # several runs: one row each, at one time
+
+  #JET
   python3 tools/plot_mhd_matrix.py output/MHD/astroJetWuShu2018/output-<date> \
           --vars rho p Mach_f mu_dsgs --log rho p           # a half-domain (AJ_half_*) run is drawn mirrored; --no-mirror to keep the half
+
   python3 tools/plot_mhd_matrix.py <run> --vars rho p pmag Mach mu_dsgs --cmaps pmag managua --cmaps Mach gist_ncar
+
   python3 tools/plot_mhd_matrix.py <run> --vars rho log10rho p log10p pmag Mach Bx By mu_dsgs --format pdf
           # log10<field>: computed when the file lacks it; --log VAR instead turns that column itself to log10
 
-#Reproduce the shock-cloud MHD plot:
-python3 tools/plot_mhd_matrix.py output/MHD/shockCloudDaiWoodrow1998/shockCloud-output-128x96 \
+  #SHOCK-CLOUD
+  python3 tools/plot_mhd_matrix.py output/MHD/shockCloudDaiWoodrow1998/shockCloud-output-128x96 \
         --times 0.025 0.05 0.08 0.105 \
         --vars ρ p Mach mu_dsgs --log rho p \
         --cmaps ρ gray_r \
         --cmaps Mach YellowGreyBlue --clim Mach 0 3
 
-#Magnetic field lines (Dai & Woodward 1998, Fig. 19): Blines = the lines alone, black on white;
-#--fieldlines-on VAR... = the lines over those columns only (--fieldlines: over all but mu_*); --xlim/--ylim zoom:
-python3 tools/plot_mhd_matrix.py output/MHD/shockCloudMach15DaiWoodward1998/<run> --times 0.16 \
+  #Magnetic field lines (Dai & Woodward 1998, Fig. 19): Blines = the lines alone, black on white;
+  #--fieldlines-on VAR... = the lines over those columns only (--fieldlines: over all but mu_*); --xlim/--ylim zoom:
+
+  python3 tools/plot_mhd_matrix.py output/MHD/shockCloudMach15DaiWoodward1998/<run> --times 0.16 \
         --vars rho Blines --log rho --cmaps rho gray --fieldlines-on rho --nlevels 80 --xlim 0.1 0.9 --ylim 0.1 0.9
 
-#Mach number in the frame of a planar shock moving along +x at speed s (shock-cloud cases): Mach_s = |v - s e_x|/c,
-#Mach_fs = |u - s|/c_f,x with c_f,x the fast speed along x. Ahead of the shock they are the shock's Mach numbers
-#(letters: 14.4 and 12.0 = DW's "Mach 12"; cloud: 15.8 and 15.0). s is read from the run's user_inputs.jl
-#(:sc_problem), or given with --shock-speed; --gamma (default 5/3) for c:
-python3 tools/plot_mhd_matrix.py output/MHD/shockCloudDaiWoodward1998/<run> --times 0.025 0.05 0.08 0.105 \
+  #Mach number in the frame of a planar shock moving along +x at speed s (shock-cloud cases): Mach_s = |v - s e_x|/c,
+  #Mach_fs = |u - s|/c_f,x with c_f,x the fast speed along x. Ahead of the shock they are the shock's Mach numbers
+  #(letters: 14.4 and 12.0 = DW's "Mach 12"; cloud: 15.8 and 15.0). s is read from the run's user_inputs.jl
+  #(:sc_problem), or given with --shock-speed; --gamma (default 5/3) for c:
+  python3 tools/plot_mhd_matrix.py output/MHD/shockCloudDaiWoodward1998/<run> --times 0.025 0.05 0.08 0.105 \
         --vars rho Mach Mach_s Mach_fs --log rho --cmaps rho gray_r \
         --cmaps Mach YellowGreyBlue --clim Mach 0 3 --clim Mach_s 0 16 --clim Mach_fs 0 16
 
-Colormaps: per-variable defaults in VAR_CMAPS (rho turbo, p inferno, pmag managua, Mach and Mach_f gist_ncar,
-schlieren Yellow - Gray - Blue, schlieren_grad_rho the same reversed (both: shocks dark red), mu_dsgs Cool to Warm Extended); --cmaps VAR NAME overrides one column (ParaView's
+  Colormaps: per-variable defaults in VAR_CMAPS (rho turbo, p inferno, pmag managua, Mach and Mach_f gist_ncar,
+  schlieren Yellow - Gray - Blue, schlieren_grad_rho the same reversed (both: shocks dark red), mu_dsgs Cool to Warm Extended); --cmaps VAR NAME overrides one column (ParaView's
 XRay, CoolToWarmExtended and "Yellow - Gray - Blue", RainbowDesaturated, or any matplotlib name; _r reverses);
 --cmap / --mu-cmap cover all other variables.
 Default times: the outputs nearest tend/3, 2 tend/3, tend. Needs numpy and matplotlib.
