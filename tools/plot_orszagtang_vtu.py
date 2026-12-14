@@ -7,7 +7,10 @@ Reads the MPI output (iter_N.pvtu -> iter_N/iter_N_*.vtu) of each run on its nat
    python3 tools/plot_orszagtang_vtu.py --res 128 256 512 --time 1.0 --symmetric --format pdf --out output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization/omegael.pdf --base output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization 
 
 Time grid (one 2x2 figure per resolution; columns = times, rows = variables, one colorbar per variable at the bottom):
-  python3 tools/plot_orszagtang_vtu.py --timegrid [--res 64 128 256 512] [--times 0.5 1.0] [--rowvars rho mu_rho_Bx_By_Bz]
+  python3 tools/plot_orszagtang_vtu.py --timegrid [--res 128 256 512 1024] [--times 0.5 1.0] [--rowvars rho mu_dsgs] --base output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization
+
+  DATA_DIR=output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization
+  python3 tools/plot_orszagtang_vtu.py --timegrid --res 128 256 512 1024 --times 0.5 1.0 --rowvars rho mu_dsgs --base $DATA_DIR
 Needs numpy and matplotlib (reuses tools/plot_fluxemergence_vtu.py).
 
    python3 tools/plot_orszagtang_vtu.py --timegrid --res 256 512 --rowvars rho mu_dsgs
