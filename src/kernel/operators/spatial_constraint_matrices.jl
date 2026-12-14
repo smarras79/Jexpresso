@@ -173,40 +173,19 @@ function build_spatial_interpolation_matrices_from_facet_nodes(
         error("Failed to extract 1D node lines from facet (IPp_nodes length=$(length(IPp_nodes)), IPc_nodes length=$(length(IPc_nodes)))")
     end
 
-    # Now extract the appropriate coordinate from each direction based on facet type
-    if local_facet_id in [1, 2]
-        # z-faces: x and y vary, z constant
-        # Line 1 varies in x, Line 2 varies in y
-        parent_x = [mesh.coords[1,n] for n in parent_line_2 if n > 0]
-        child_x = [mesh.coords[1,n] for n in child_line_2 if n > 0]
-        parent_z = [mesh.coords[3,n] for n in parent_line_1 if n > 0]
-        child_z = [mesh.coords[3,n] for n in child_line_1 if n > 0]
-        
-        L1 = build_1d_lagrange_matrix(parent_x, child_x)  # x-direction
-        L2 = build_1d_lagrange_matrix(parent_z, child_z)  # y-direction
-    elseif local_facet_id in [3, 4]
-        # y-faces: x and z vary, y constant
-        # Line 1 varies in x, Line 2 varies in z
-        parent_x = [mesh.coords[1,n] for n in parent_line_2 if n > 0]
-        child_x = [mesh.coords[1,n] for n in child_line_2 if n > 0]
-        parent_y = [mesh.coords[2,n] for n in parent_line_1 if n > 0]
-        child_y = [mesh.coords[2,n] for n in child_line_1 if n > 0]
-        
-        L1 = build_1d_lagrange_matrix(parent_x, child_x)  # x-direction
-        L2 = build_1d_lagrange_matrix(parent_y, child_y)  # z-direction
-    elseif local_facet_id in [5, 6]
-        # x-faces: y and z vary, x constant
-        # Line 1 varies in y, Line 2 varies in z
-        parent_y = [mesh.coords[2,n] for n in parent_line_2 if n > 0]
-        child_y = [mesh.coords[2,n] for n in child_line_2 if n > 0]
-        parent_z = [mesh.coords[3,n] for n in parent_line_1 if n > 0]
-        child_z = [mesh.coords[3,n] for n in child_line_1 if n > 0]
-        
-        L1 = build_1d_lagrange_matrix(parent_y, child_y)  # y-direction
-        L2 = build_1d_lagrange_matrix(parent_z, child_z)  # z-direction
-    else
-        error("Invalid local_facet_id: $local_facet_id")
-    end
+    # Each node line varies along one coordinate axis. Which one depends on the face's node ordering (mesh generator,
+    # p4est refinement), so it is taken from the parent line's spread rather than assumed per face id: the old fixed
+    # choice (e.g. line 1 along z on faces 1-2) gave a constant coordinate, and an all-NaN matrix, on meshes whose
+    # face nodes run the other way (gmsh-extruded boxes; found 10 Dec 2026 with the GPU sweep's h-AMR check). Where the
+    # old choice was right this is the same axis, so the same matrices.
+    1 <= local_facet_id <= 6 || error("Invalid local_facet_id: $local_facet_id")
+    pcoords(ns, a) = [mesh.coords[a, n] for n in ns if n > 0]
+    spread(ns, a) = (v = pcoords(ns, a); isempty(v) ? 0.0 : maximum(v) - minimum(v))
+    a2 = argmax([spread(parent_line_2, a) for a = 1:3])        # axis along line 2 (L1)
+    a1 = argmax([spread(parent_line_1, a) for a = 1:3])        # axis along line 1 (L2)
+    a1 == a2 && error("facet node lines run along the same axis (child $child_elem_id, parent $parent_elem_id, facet $local_facet_id)")
+    L1 = build_1d_lagrange_matrix(pcoords(parent_line_2, a2), pcoords(child_line_2, a2))
+    L2 = build_1d_lagrange_matrix(pcoords(parent_line_1, a1), pcoords(child_line_1, a1))
 
     return L1, L2
 end
@@ -260,30 +239,13 @@ function build_spatial_interpolation_matrices_with_coord_cache(
     get_coord(gip::Int, dim::Int) = coord_cache[gip][dim]
     get_child(lip::Int, dim::Int) = dim == 1 ? mesh.coords[1,lip] : (dim == 2 ? mesh.coords[2,lip] : mesh.coords[3,lip])
 
-    if local_facet_id in [1, 2]       # z-faces: x and y vary
-        parent_x = [get_coord(g, 1) for g in parent_line_2 if g > 0]
-        child_x  = [get_child(c, 1) for c in child_line_2  if c > 0]
-        parent_z = [get_coord(g, 3) for g in parent_line_1 if g > 0]
-        child_z  = [get_child(c, 3) for c in child_line_1  if c > 0]
-        L1 = build_1d_lagrange_matrix(parent_x, child_x)
-        L2 = build_1d_lagrange_matrix(parent_z, child_z)
-    elseif local_facet_id in [3, 4]   # y-faces: x and z vary
-        parent_x = [get_coord(g, 1) for g in parent_line_2 if g > 0]
-        child_x  = [get_child(c, 1) for c in child_line_2  if c > 0]
-        parent_y = [get_coord(g, 2) for g in parent_line_1 if g > 0]
-        child_y  = [get_child(c, 2) for c in child_line_1  if c > 0]
-        L1 = build_1d_lagrange_matrix(parent_x, child_x)
-        L2 = build_1d_lagrange_matrix(parent_y, child_y)
-    elseif local_facet_id in [5, 6]   # x-faces: y and z vary
-        parent_y = [get_coord(g, 2) for g in parent_line_2 if g > 0]
-        child_y  = [get_child(c, 2) for c in child_line_2  if c > 0]
-        parent_z = [get_coord(g, 3) for g in parent_line_1 if g > 0]
-        child_z  = [get_child(c, 3) for c in child_line_1  if c > 0]
-        L1 = build_1d_lagrange_matrix(parent_y, child_y)
-        L2 = build_1d_lagrange_matrix(parent_z, child_z)
-    else
-        error("Invalid local_facet_id: $local_facet_id")
-    end
+    # line axes from the parent lines' spread (see build_spatial_interpolation_matrices_from_facet_nodes)
+    1 <= local_facet_id <= 6 || error("Invalid local_facet_id: $local_facet_id")
+    pspread(ns, a) = (v = [get_coord(g, a) for g in ns if g > 0]; isempty(v) ? 0.0 : maximum(v) - minimum(v))
+    a2 = argmax([pspread(parent_line_2, a) for a = 1:3]); a1 = argmax([pspread(parent_line_1, a) for a = 1:3])
+    a1 == a2 && error("facet node lines run along the same axis (facet $local_facet_id)")
+    L1 = build_1d_lagrange_matrix([get_coord(g, a2) for g in parent_line_2 if g > 0], [get_child(c, a2) for c in child_line_2 if c > 0])
+    L2 = build_1d_lagrange_matrix([get_coord(g, a1) for g in parent_line_1 if g > 0], [get_child(c, a1) for c in child_line_1 if c > 0])
 
     return L1, L2
 end

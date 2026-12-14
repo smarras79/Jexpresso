@@ -82,7 +82,6 @@ function params_setup(sem,
     G            = fluxes.G
     H            = fluxes.H
     S            = fluxes.S
-    fd_acc       = fluxes.fd_acc
     fijk         = fijk.fijk
     ∇f_el        = ∇f.∇f_el
     RHS          = rhs.RHS
@@ -94,7 +93,10 @@ function params_setup(sem,
     rhs_diffζ_el = rhs.rhs_diffζ_el
     μsgs         = viscsgs.μ
     μ_max        = viscsgs.μ_max
-    
+    # per-call scratch of the DG surface term (St_dg_scratch, dg_fluxes.jl);
+    # 1-sized under any discretization but DiscGal
+    dg_scratch   = allocate_dg_scratch(sem.AD, sem.mesh.ngl, qp.neqs, size(uaux, 2), T)
+
     rhs_el_tmp   = rhs.rhs_el_tmp
     
     #------------------------------------------------------------------------------------
@@ -514,7 +516,7 @@ function params_setup(sem,
         inputs[:llaguerre_1d_right] || inputs[:llaguerre_1d_left])
         g_dss_cache = setup_assembler(sem.mesh.SD, RHS, sem.mesh.ip2gip, sem.mesh.gip2owner)
         params = (backend, T, F, G, H, S,
-                  uaux, vaux, utmp, fluxaux, fd_acc,
+                  uaux, vaux, utmp, fluxaux,
                   ubdy, gradu, bdy_flux, #for B.C.
                   rhs_el, rhs_diff_el, rhs_el_tmp,
                   rhs_diffξ_el, rhs_diffη_el,rhs_diffζ_el, μ_max,
@@ -554,6 +556,7 @@ function params_setup(sem,
                   timers,
                   bc_cons = bc_cons,
                   lnc_facets,
+                  dg_scratch,
                   coupling = coupling)
 
     else
@@ -561,7 +564,7 @@ function params_setup(sem,
         
         params = (backend,
                   T, inputs,
-                  uaux, vaux, utmp, fluxaux, fd_acc,
+                  uaux, vaux, utmp, fluxaux,
                   ubdy, gradu, bdy_flux,
                   RHS, RHS_visc,
                   fijk, ∇f_el,
@@ -599,6 +602,7 @@ function params_setup(sem,
                   sem.interp, sem.project, sem.nparts, sem.distribute,
                   bc_cons = bc_cons,
                   lnc_facets,
+                  dg_scratch,
                   coupling = coupling)
     end
 

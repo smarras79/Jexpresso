@@ -116,6 +116,7 @@ const CI_CASES = CICase[
     CICase(eqs = "RadiativeTransfer", case = "2d_extra_coords", timeout = 30),
     CICase(eqs = "RadiativeTransfer", case = "3d_extra_coords", timeout = 30),
     CICase(eqs = "CompEuler", case = "theta_laguerre_total", timeout = 24),
+    CICase(eqs = "AdvDiff", case = "laguerre1d_visc", timeout = 14),
     CICase(eqs = "AdvDiff", case = "2d_robin", timeout = 10),
     CICase(eqs = "AdvDiff", case = "1d_neumann", timeout = 10),
     CICase(eqs = "AdvDiff", case = "1d_insulated", timeout = 10),
@@ -202,7 +203,7 @@ end
 #------------------------------------------------------------------------------
 # GitHub Actions matrix
 #------------------------------------------------------------------------------
-"Minutes added to a case timeout to cover checkout, setup-julia and buildpkg."
+"Minutes added to a case timeout to cover checkout, setup-julia, buildpkg and precompile."
 const JOB_TIMEOUT_HEADROOM = 30
 
 json_escape(s::AbstractString) = replace(String(s), '\\' => "\\\\", '"' => "\\\"")
