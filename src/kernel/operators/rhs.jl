@@ -2430,41 +2430,42 @@ function _expansion_inviscid_flux_differencing!(u, neqs, ngl, dψ, ω,
         for i=1:ngl
 
             @inbounds begin
-                ip   = connijk[iel,i,j]
-                ωJac = ω[i]*ωj*Je[iel,i,j]
+                ip    = connijk[iel,i,j]
+                Je_ij = Je[iel,i,j]
 
                 aux_ij = @view(fluxaux[ip,:])
 
-                # k = 1 seeds the SVector accumulators, k = 2:ngl accumulates:
+                # The contravariant vectors Je*∇ξ, Je*∇η are averaged between (i,j)
+                # and each partner node (the 1/2 cancels the 2 of 2*D): this keeps
+                # the split form conservative and KEP/EC on curved elements.
+                Jξx_ij = Je_ij*dξdx[iel,i,j]
+                Jξy_ij = Je_ij*dξdy[iel,i,j]
+                Jηx_ij = Je_ij*dηdx[iel,i,j]
+                Jηy_ij = Je_ij*dηdy[iel,i,j]
+
+                # k = 1 seeds the SVector accumulator, k = 2:ngl accumulates:
                 kjp = connijk[iel,1,j]
                 ikp = connijk[iel,i,1]
                 F_kj, G_kj = flux_turbo(aux_ij, @view(fluxaux[kjp,:]), volume_flux_type, SD)
                 F_ik, G_ik = flux_turbo(aux_ij, @view(fluxaux[ikp,:]), volume_flux_type, SD)
-                dFdξ = (2.0*dψ[1,i])*F_kj
-                dGdξ = (2.0*dψ[1,i])*G_kj
-                dFdη = (2.0*dψ[1,j])*F_ik
-                dGdη = (2.0*dψ[1,j])*G_ik
+                divF = (dψ[1,i]*(Jξx_ij + Je[iel,1,j]*dξdx[iel,1,j]))*F_kj +
+                       (dψ[1,i]*(Jξy_ij + Je[iel,1,j]*dξdy[iel,1,j]))*G_kj +
+                       (dψ[1,j]*(Jηx_ij + Je[iel,i,1]*dηdx[iel,i,1]))*F_ik +
+                       (dψ[1,j]*(Jηy_ij + Je[iel,i,1]*dηdy[iel,i,1]))*G_ik
                 for k = 2:ngl
                     kjp = connijk[iel,k,j]
                     ikp = connijk[iel,i,k]
                     F_kj, G_kj = flux_turbo(aux_ij, @view(fluxaux[kjp,:]), volume_flux_type, SD)
                     F_ik, G_ik = flux_turbo(aux_ij, @view(fluxaux[ikp,:]), volume_flux_type, SD)
-                    dFdξ += (2.0*dψ[k,i])*F_kj
-                    dGdξ += (2.0*dψ[k,i])*G_kj
-                    dFdη += (2.0*dψ[k,j])*F_ik
-                    dGdη += (2.0*dψ[k,j])*G_ik
+                    divF += (dψ[k,i]*(Jξx_ij + Je[iel,k,j]*dξdx[iel,k,j]))*F_kj +
+                            (dψ[k,i]*(Jξy_ij + Je[iel,k,j]*dξdy[iel,k,j]))*G_kj +
+                            (dψ[k,j]*(Jηx_ij + Je[iel,i,k]*dηdx[iel,i,k]))*F_ik +
+                            (dψ[k,j]*(Jηy_ij + Je[iel,i,k]*dηdy[iel,i,k]))*G_ik
                 end
 
-                dξdx_ij = dξdx[iel,i,j]
-                dξdy_ij = dξdy[iel,i,j]
-                dηdx_ij = dηdx[iel,i,j]
-                dηdy_ij = dηdy[iel,i,j]
-
-                dFdx = dFdξ*dξdx_ij + dFdη*dηdx_ij
-                dGdy = dGdξ*dξdy_ij + dGdη*dηdy_ij
-
+                ωij = ω[i]*ωj
                 for ieq=1:neqs
-                    rhs_el[iel,i,j,ieq] -= ωJac*((dFdx[ieq] + dGdy[ieq]) - S[i,j,ieq])
+                    rhs_el[iel,i,j,ieq] -= ωij*(divF[ieq] - Je_ij*S[i,j,ieq])
                 end
             end
         end
