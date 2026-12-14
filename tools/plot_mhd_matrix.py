@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Matrix of 2D MHD solution fields: rows = output times (one run) or runs at one time (several runs, e.g. a
+r"""Matrix of 2D MHD solution fields: rows = output times (one run) or runs at one time (several runs, e.g. a
 parameter sweep), columns = variables (DynSGS coefficient included), one color range and colorbar per variable.
 Reads iter_N.pvtu -> iter_N/iter_N_*.vtu on the native grid.
 
