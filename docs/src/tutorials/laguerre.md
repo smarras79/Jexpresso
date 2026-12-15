@@ -56,3 +56,71 @@ the linear-solve path (`laguerre_side_columns_2D` in `bc_constraints.jl`).
 The semi-infinite elements are assembled together with the finite ones, before
 the boundary constraints are applied, so a node shared by both is constrained
 exactly like any other boundary node.
+
+## TOTAL and PERT variables
+
+Every scaled Laguerre function decays, ``e^{-\beta\xi/2}p(\xi)``, so the layer
+can only represent fields that vanish far from the domain. A perturbation does;
+a total field (the hydrostatic density and pressure, θ, the fluxes built from
+them) does not, and its derivative in the layer would be wrong.
+
+* **PERT**: nothing to do, the prognostic variables are the perturbation.
+* **TOTAL**: inside the semi-infinite elements the right-hand side is computed
+  on the departure from the reference state `qe`:
+  ``\nabla\cdot(F(q)-F(q_e)) - (S(q)-S(q_e))`` for the inviscid part and the
+  diffusion of `prim(q) - prim(qe)` for the viscous part. This is exactly the
+  TOTAL system wherever `qe` is a steady state (``\nabla\cdot F(q_e) = S(q_e)``,
+  e.g. hydrostatic balance) -- the same assumption PERT makes. The finite
+  elements are unchanged.
+
+## Filter
+
+`:lfilter => true` filters the semi-infinite elements too, with `:mu_x` along
+the base edge and `:mu_y` in the Laguerre direction (the reference directions
+ξ and η of the element), for TOTAL and PERT. The Laguerre modes of the filter
+use the same `:laguerre_beta` as the basis. With TOTAL the filter acts on
+`q - qe`.
+
+## Viscosity
+
+With `:lvisc => true` the semi-infinite elements diffuse with the constant
+coefficients `:μ` (one per equation), in 1D and 2D. Turbulence models
+(`:visc_model`) are not used in the layer yet. The layer nodes are at
+`x = xmax + yfac_laguerre*ξ` (1D, right end), so a smaller `:yfac_laguerre`
+packs the nodes near the interface and, with explicit time stepping, needs a
+smaller `:Δt` for the diffusion to stay stable.
+`problems/AdvDiff/laguerre1d_visc` advects and diffuses a Gaussian into the
+layer and stores the exact solution in `qe` for comparison.
+
+## Boundary fluxes
+
+`:bdy_fluxes => true` works on meshes with a Laguerre layer: fluxes are applied
+on the boundary edges of the finite domain. They are not applied on the sides
+of the layer.
+
+## Linear solves (Helmholtz, Elliptic)
+
+Both storage modes (`:lsparse`) impose Dirichlet rows on the boundary edges of
+the finite domain (periodic and `"Laguerre"` interface edges excluded) and on
+the layer: inherited sides as above, homogeneous far end.
+
+## Accuracy
+
+The layer converges spectrally in both `:nop` and `:nop_laguerre`. A
+manufactured Helmholtz solution decaying into the layer
+(``\sin(x/2)e^{-x/2}\cos y``) is recovered to ``10^{-13}``, and the 1D
+advection-diffusion test above to ``10^{-13}`` (`:nop` 8), with
+`:nop_laguerre` up to at least 63; nothing measurable is reflected at the
+interface. Three practical points:
+
+* Check the initial state against the inflow boundary values: a Gaussian
+  whose tail is ``10^{-10}`` at a Dirichlet boundary held at 0 leaves an
+  error of that size behind it, whatever the resolution.
+
+* The layer must reach far enough for the solution to have decayed at its
+  last node, which is homogeneous: the nodes are at ξ times the stretching
+  factor (`:xfac_laguerre`/`:yfac_laguerre`) from the base, with
+  ``\xi_{max} \approx 3.5\,`` `nop_laguerre`. A short layer (small factor,
+  few nodes) truncates the solution and converges slowly in `:nop_laguerre`.
+* The basis decays like ``e^{-\beta\xi/2}``; a solution decaying much more
+  slowly than that in ``\xi`` needs more Laguerre nodes.

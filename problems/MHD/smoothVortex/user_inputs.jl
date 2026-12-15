@@ -196,7 +196,7 @@ function user_inputs()
         :dsgs_hold_steps   => _sv_hold(),
         :lrichardson      => false,
         :energy_equation  => "energy",
-        :lkep              => false,
+        :flux_differencing => false,
         :entropy_variables => false,
         :lfilter           => false,
         #---------------------------------------------------------------------------

@@ -119,5 +119,5 @@ so its writes would land on unrelated nodes.
   carries them.
 * **3D.** No `conformity4ncf_q!(::NSD_3D, ::DiscGal)` and no 3D face list.
 * **MPI.** `ip2gip` is the identity under DG — serial semantics only.
-* **KEP** (`:lkep`) and the **GPU** kernels dispatch on `AD` with no `DiscGal`
+* **Flux differencing** (`:flux_differencing`) and the **GPU** kernels dispatch on `AD` with no `DiscGal`
   method.

@@ -978,7 +978,10 @@ function _build_rhs!(RHS, u, params, time)
     elseif lncm
         @timeit_debug JEXPRESSO_TIMER "DSS_rhs" _ncm_accum_el!(params.RHS, params.rhs_el, neqs, _schur_ncmats(params), params)
     else
-    if inputs[:ladapt] == true
+    # CG hanging-node gather. Under DiscGal the hanging faces are coupled by
+    # the mortar flux in surface_rhs_el!, so the CG gather/scatter pair must
+    # not run on the DG state.
+    if inputs[:ladapt] == true && AD != DiscGal()
         DSS_nc_gather_rhs!(params.RHS, SD, QT, params.rhs_el,
                            params.mesh.non_conforming_facets,
                            params.mesh.non_conforming_facets_parents_ghost, params.cache_ghost_p,
@@ -1128,7 +1131,7 @@ function _build_rhs!(RHS, u, params, time)
             @timeit_debug JEXPRESSO_TIMER "DSS_rhs_visc" _ncm_accum_el!(params.RHS_visc, params.rhs_diff_el, neqs,
                                                                        _schur_ncmats(params), params)
         else
-        if inputs[:ladapt] == true
+        if inputs[:ladapt] == true && AD != DiscGal()
             DSS_nc_gather_rhs!(params.RHS_visc, SD, QT, params.rhs_diff_el,
                                params.mesh.non_conforming_facets,
                                params.mesh.non_conforming_facets_parents_ghost, params.cache_ghost_p,
@@ -1200,7 +1203,7 @@ function _build_rhs!(RHS, u, params, time)
         divide_by_mass_matrix!(@view(params.RHS[:,ieq]), params.vaux, params.Minv, neqs, npoin, AD)
         if lncm
             _ncm_scatter!(@view(params.RHS[:,ieq]), _schur_ncmats(params), params)
-        elseif inputs[:ladapt] == true && SD != NSD_3D()
+        elseif inputs[:ladapt] == true && AD != DiscGal() && SD != NSD_3D()   # CG hanging-node scatter (see the gather above)
             DSS_nc_scatter_rhs!(@view(params.RHS[:,ieq]), SD, QT,
                                 params.mesh.non_conforming_facets,
                                 params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
@@ -1209,7 +1212,7 @@ function _build_rhs!(RHS, u, params, time)
                                 params.mesh.gip2ip, params.mesh.cgip_local, ngl-1, params.interp)
         end
     end
-    if !lncm && inputs[:ladapt] == true && SD == NSD_3D()
+    if !lncm && inputs[:ladapt] == true && AD != DiscGal() && SD == NSD_3D()
         # all equations in one ghost exchange
         DSS_nc_scatter_rhs_cols!(@view(params.RHS[:,1:neqs]), SD, QT,
                                  params.mesh.non_conforming_facets,
@@ -1287,24 +1290,25 @@ function inviscid_rhs_el!(u, params,
 
     xmin = params.xmin; xmax = params.xmax; ymax = params.ymax
 
-    # Kinetic-energy/entropy preserving flux differencing (M. Artiano,
+    # Flux differencing (M. Artiano,
     # ported from ma/ab_dev): instead of the pointwise flux F,G we
     # precompute per-node auxiliary states (primitive variables plus the
     # log/power terms needed by the non-linear means) in params.fluxaux
     # and assemble the RHS from symmetric two-point volume fluxes in
-    # _expansion_inviscid_KEP!.
-    lkep = params.inputs[:lkep]::Bool
+    # _expansion_inviscid_flux_differencing!.
+    flux_differencing = params.inputs[:flux_differencing]::Bool
+    fluxaux_floor = params.inputs[:fluxaux_floor]::Float64
 
     for iel = 1:nelem
         for j = 1:ngl, i=1:ngl
 
             ip = connijk[iel,i,j]
 
-            if lkep
+            if flux_differencing
                 user_fluxaux!(@view(params.fluxaux[ip,:]), SD,
                               @view(params.uaux[ip,:]),
                               params.SOL_VARS_TYPE,
-                              params.volume_flux)
+                              params.volume_flux, fluxaux_floor)
             else
                 user_flux!(@view(params.F[i,j,:]), @view(params.G[i,j,:]), SD,
                            @view(params.uaux[ip,:]),
@@ -1336,8 +1340,8 @@ function inviscid_rhs_el!(u, params,
             end
         end
 
-        if lkep
-            _expansion_inviscid_KEP!(u,
+        if flux_differencing
+            _expansion_inviscid_flux_differencing!(u,
                                      params.neqs, params.mesh.ngl,
                                      params.basis.dψ, params.ω,
                                      params.S,
@@ -1393,7 +1397,9 @@ function inviscid_rhs_el!(u, params,
                          S_micro_vec, qn_vec, flux_lw_vec, flux_sw_vec,
                          params.mesh.connijk, params.mesh.poin_in_bdy_face,
                          params.mesh.elem_to_face, params.mesh.bdy_face_type,
-                         Float64(params.xmin), Float64(params.xmax), Float64(params.zmax))
+                         Float64(params.xmin), Float64(params.xmax), Float64(params.zmax),
+                         params.inputs[:flux_differencing]::Bool, params.fluxaux, params.volume_flux,
+                         params.inputs[:fluxaux_floor]::Float64)
 end
 
 function _inviscid_rhs_el_3d!(u, uaux, qe,
@@ -1410,20 +1416,27 @@ function _inviscid_rhs_el_3d!(u, uaux, qe,
                               S_micro_vec, qn_vec, flux_lw_vec, flux_sw_vec,
                               connijk_mesh, poin_in_bdy_face,
                               elem_to_face, bdy_face_type,
-                              xmin, xmax, zmax)
+                              xmin, xmax, zmax,
+                              flux_differencing, fluxaux, volume_flux, fluxaux_floor)
     for iel = 1:nelem
         for k = 1:ngl, j = 1:ngl, i=1:ngl
 
             ip = connijk[iel,i,j,k]
 
-            user_flux!(@view(F[i,j,k,:]),
-                       @view(G[i,j,k,:]),
-                       @view(H[i,j,k,:]),
-                       @view(uaux[ip,:]),
-                       @view(qe[ip,:]),
-                       mesh,
-                       CL, SOL_VARS_TYPE;
-                       neqs=neqs, ip=ip)
+            if flux_differencing
+                user_fluxaux!(@view(fluxaux[ip,:]), SD,
+                              @view(uaux[ip,:]),
+                              SOL_VARS_TYPE, volume_flux, fluxaux_floor)
+            else
+                user_flux!(@view(F[i,j,k,:]),
+                           @view(G[i,j,k,:]),
+                           @view(H[i,j,k,:]),
+                           @view(uaux[ip,:]),
+                           @view(qe[ip,:]),
+                           mesh,
+                           CL, SOL_VARS_TYPE;
+                           neqs=neqs, ip=ip)
+            end
 
             if lsource
                 user_source!(@view(S[i,j,k,:]),
@@ -1458,21 +1471,33 @@ function _inviscid_rhs_el_3d!(u, uaux, qe,
             end
         end
 
-        _expansion_inviscid!(u,
-                             neqs, ngl,
-                             dψ, ω,
-                             F, G, H, S,
-                             Je,
-                             dξdx, dξdy, dξdz,
-                             dηdx, dηdy, dηdz,
-                             dζdx, dζdy, dζdz,
-                             rhs_el, iel,
-                             connijk_mesh,
-                             coords,
-                             poin_in_bdy_face,
-                             elem_to_face,
-                             bdy_face_type,
-                             CL, QT, SD, AD)
+        if flux_differencing
+            _expansion_inviscid_flux_differencing!(u, neqs, ngl, dψ, ω,
+                                     S, Je,
+                                     dξdx, dξdy, dξdz,
+                                     dηdx, dηdy, dηdz,
+                                     dζdx, dζdy, dζdz,
+                                     rhs_el, iel,
+                                     fluxaux, connijk,
+                                     volume_flux,
+                                     CL, QT, SD, AD)
+        else
+            _expansion_inviscid!(u,
+                                 neqs, ngl,
+                                 dψ, ω,
+                                 F, G, H, S,
+                                 Je,
+                                 dξdx, dξdy, dξdz,
+                                 dηdx, dηdy, dηdz,
+                                 dζdx, dζdy, dζdz,
+                                 rhs_el, iel,
+                                 connijk_mesh,
+                                 coords,
+                                 poin_in_bdy_face,
+                                 elem_to_face,
+                                 bdy_face_type,
+                                 CL, QT, SD, AD)
+        end
     end
 end
 
@@ -2634,21 +2659,22 @@ function _expansion_inviscid!(u, neqs, ngl, dψ, ω,
 end
 
 #
-# Kinetic-energy/entropy preserving (KEP) flux-differencing expansion
+# Flux-differencing volume expansion
 # (M. Artiano, ported from ma/ab_dev).
 #
 # fluxaux[ip,:] holds the per-node auxiliary state written by
 # user_fluxaux! (primitive variables plus e.g. log(ρ), log(p), ρθ^(γ-1)
 # whenever the two-point flux needs logarithmic/Stolarsky means), and
-# flux_turbo(aux_l, aux_r, volume_flux_type) evaluates the symmetric
-# two-point volume flux (kennedy_gruber, ranocha, artiano_*, central_*).
+# flux_turbo(aux_l, aux_r, volume_flux_type, SD) evaluates the symmetric
+# two-point volume flux (kennedy_gruber, ranocha, shima_et_al, chandrashekar, artiano_*, central_*).
+# Both are defined in volume_fluxes_2d.jl and volume_fluxes_3d.jl.
 #
 # The accumulators are local SVectors (flux_turbo returns SVectors), so
 # the hot loop is fully type-stable and allocation-free — the scratch
 # arrays (dFdξ/dFdη/...) of the original ma/ab_dev implementation are
 # not needed here.
 #
-function _expansion_inviscid_KEP!(u, neqs, ngl, dψ, ω,
+function _expansion_inviscid_flux_differencing!(u, neqs, ngl, dψ, ω,
                                   S,
                                   Je,
                                   dξdx, dξdy,
@@ -2663,41 +2689,122 @@ function _expansion_inviscid_KEP!(u, neqs, ngl, dψ, ω,
         for i=1:ngl
 
             @inbounds begin
-                ip   = connijk[iel,i,j]
-                ωJac = ω[i]*ωj*Je[iel,i,j]
+                ip    = connijk[iel,i,j]
+                Je_ij = Je[iel,i,j]
 
                 aux_ij = @view(fluxaux[ip,:])
 
-                # k = 1 seeds the SVector accumulators, k = 2:ngl accumulates:
+                # The contravariant vectors Je*∇ξ, Je*∇η are averaged between (i,j)
+                # and each partner node (the 1/2 cancels the 2 of 2*D): this keeps
+                # the split form conservative and KEP/EC on curved elements.
+                Jξx_ij = Je_ij*dξdx[iel,i,j]
+                Jξy_ij = Je_ij*dξdy[iel,i,j]
+                Jηx_ij = Je_ij*dηdx[iel,i,j]
+                Jηy_ij = Je_ij*dηdy[iel,i,j]
+
+                # k = 1 seeds the SVector accumulator, k = 2:ngl accumulates:
                 kjp = connijk[iel,1,j]
                 ikp = connijk[iel,i,1]
-                F_kj, G_kj = flux_turbo(aux_ij, @view(fluxaux[kjp,:]), volume_flux_type)
-                F_ik, G_ik = flux_turbo(aux_ij, @view(fluxaux[ikp,:]), volume_flux_type)
-                dFdξ = (2.0*dψ[1,i])*F_kj
-                dGdξ = (2.0*dψ[1,i])*G_kj
-                dFdη = (2.0*dψ[1,j])*F_ik
-                dGdη = (2.0*dψ[1,j])*G_ik
+                F_kj, G_kj = flux_turbo(aux_ij, @view(fluxaux[kjp,:]), volume_flux_type, SD)
+                F_ik, G_ik = flux_turbo(aux_ij, @view(fluxaux[ikp,:]), volume_flux_type, SD)
+                divF = (dψ[1,i]*(Jξx_ij + Je[iel,1,j]*dξdx[iel,1,j]))*F_kj +
+                       (dψ[1,i]*(Jξy_ij + Je[iel,1,j]*dξdy[iel,1,j]))*G_kj +
+                       (dψ[1,j]*(Jηx_ij + Je[iel,i,1]*dηdx[iel,i,1]))*F_ik +
+                       (dψ[1,j]*(Jηy_ij + Je[iel,i,1]*dηdy[iel,i,1]))*G_ik
                 for k = 2:ngl
                     kjp = connijk[iel,k,j]
                     ikp = connijk[iel,i,k]
-                    F_kj, G_kj = flux_turbo(aux_ij, @view(fluxaux[kjp,:]), volume_flux_type)
-                    F_ik, G_ik = flux_turbo(aux_ij, @view(fluxaux[ikp,:]), volume_flux_type)
-                    dFdξ += (2.0*dψ[k,i])*F_kj
-                    dGdξ += (2.0*dψ[k,i])*G_kj
-                    dFdη += (2.0*dψ[k,j])*F_ik
-                    dGdη += (2.0*dψ[k,j])*G_ik
+                    F_kj, G_kj = flux_turbo(aux_ij, @view(fluxaux[kjp,:]), volume_flux_type, SD)
+                    F_ik, G_ik = flux_turbo(aux_ij, @view(fluxaux[ikp,:]), volume_flux_type, SD)
+                    divF += (dψ[k,i]*(Jξx_ij + Je[iel,k,j]*dξdx[iel,k,j]))*F_kj +
+                            (dψ[k,i]*(Jξy_ij + Je[iel,k,j]*dξdy[iel,k,j]))*G_kj +
+                            (dψ[k,j]*(Jηx_ij + Je[iel,i,k]*dηdx[iel,i,k]))*F_ik +
+                            (dψ[k,j]*(Jηy_ij + Je[iel,i,k]*dηdy[iel,i,k]))*G_ik
                 end
 
-                dξdx_ij = dξdx[iel,i,j]
-                dξdy_ij = dξdy[iel,i,j]
-                dηdx_ij = dηdx[iel,i,j]
-                dηdy_ij = dηdy[iel,i,j]
-
-                dFdx = dFdξ*dξdx_ij + dFdη*dηdx_ij
-                dGdy = dGdξ*dξdy_ij + dGdη*dηdy_ij
-
+                ωij = ω[i]*ωj
                 for ieq=1:neqs
-                    rhs_el[iel,i,j,ieq] -= 1.5*ωJac*((dFdx[ieq] + dGdy[ieq]) - S[i,j,ieq])
+                    rhs_el[iel,i,j,ieq] -= ωij*(divF[ieq] - Je_ij*S[i,j,ieq])
+                end
+            end
+        end
+    end
+end
+
+function _expansion_inviscid_flux_differencing!(u, neqs, ngl, dψ, ω,
+                                  S,
+                                  Je,
+                                  dξdx, dξdy, dξdz,
+                                  dηdx, dηdy, dηdz,
+                                  dζdx, dζdy, dζdz,
+                                  rhs_el, iel,
+                                  fluxaux, connijk,
+                                  volume_flux_type,
+                                  ::CL, QT::Inexact, SD::NSD_3D, AD::ContGal)
+
+    for k=1:ngl
+        ωk = ω[k]
+        for j=1:ngl
+            ωj = ω[j]
+            for i=1:ngl
+
+                @inbounds begin
+                    ip   = connijk[iel,i,j,k]
+                    ωJac = ω[i]*ωj*ωk*Je[iel,i,j,k]
+
+                    aux_ijk = @view(fluxaux[ip,:])
+
+                    # m = 1 seeds the SVector accumulators, m = 2:ngl accumulates:
+                    mjk = connijk[iel,1,j,k]
+                    imk = connijk[iel,i,1,k]
+                    ijm = connijk[iel,i,j,1]
+                    Fξ, Gξ, Hξ = flux_turbo(aux_ijk, @view(fluxaux[mjk,:]), volume_flux_type, SD)
+                    Fη, Gη, Hη = flux_turbo(aux_ijk, @view(fluxaux[imk,:]), volume_flux_type, SD)
+                    Fζ, Gζ, Hζ = flux_turbo(aux_ijk, @view(fluxaux[ijm,:]), volume_flux_type, SD)
+                    dFdξ = (2.0*dψ[1,i])*Fξ
+                    dGdξ = (2.0*dψ[1,i])*Gξ
+                    dHdξ = (2.0*dψ[1,i])*Hξ
+                    dFdη = (2.0*dψ[1,j])*Fη
+                    dGdη = (2.0*dψ[1,j])*Gη
+                    dHdη = (2.0*dψ[1,j])*Hη
+                    dFdζ = (2.0*dψ[1,k])*Fζ
+                    dGdζ = (2.0*dψ[1,k])*Gζ
+                    dHdζ = (2.0*dψ[1,k])*Hζ
+                    for m = 2:ngl
+                        mjk = connijk[iel,m,j,k]
+                        imk = connijk[iel,i,m,k]
+                        ijm = connijk[iel,i,j,m]
+                        Fξ, Gξ, Hξ = flux_turbo(aux_ijk, @view(fluxaux[mjk,:]), volume_flux_type, SD)
+                        Fη, Gη, Hη = flux_turbo(aux_ijk, @view(fluxaux[imk,:]), volume_flux_type, SD)
+                        Fζ, Gζ, Hζ = flux_turbo(aux_ijk, @view(fluxaux[ijm,:]), volume_flux_type, SD)
+                        dFdξ += (2.0*dψ[m,i])*Fξ
+                        dGdξ += (2.0*dψ[m,i])*Gξ
+                        dHdξ += (2.0*dψ[m,i])*Hξ
+                        dFdη += (2.0*dψ[m,j])*Fη
+                        dGdη += (2.0*dψ[m,j])*Gη
+                        dHdη += (2.0*dψ[m,j])*Hη
+                        dFdζ += (2.0*dψ[m,k])*Fζ
+                        dGdζ += (2.0*dψ[m,k])*Gζ
+                        dHdζ += (2.0*dψ[m,k])*Hζ
+                    end
+
+                    dξdx_ijk = dξdx[iel,i,j,k]
+                    dξdy_ijk = dξdy[iel,i,j,k]
+                    dξdz_ijk = dξdz[iel,i,j,k]
+                    dηdx_ijk = dηdx[iel,i,j,k]
+                    dηdy_ijk = dηdy[iel,i,j,k]
+                    dηdz_ijk = dηdz[iel,i,j,k]
+                    dζdx_ijk = dζdx[iel,i,j,k]
+                    dζdy_ijk = dζdy[iel,i,j,k]
+                    dζdz_ijk = dζdz[iel,i,j,k]
+
+                    dFdx = dFdξ*dξdx_ijk + dFdη*dηdx_ijk + dFdζ*dζdx_ijk
+                    dGdy = dGdξ*dξdy_ijk + dGdη*dηdy_ijk + dGdζ*dζdy_ijk
+                    dHdz = dHdξ*dξdz_ijk + dHdη*dηdz_ijk + dHdζ*dζdz_ijk
+
+                    for ieq=1:neqs
+                        rhs_el[iel,i,j,k,ieq] -= ωJac*((dFdx[ieq] + dGdy[ieq] + dHdz[ieq]) - S[i,j,k,ieq])
+                    end
                 end
             end
         end

@@ -251,8 +251,8 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
          inputs[:ifirst_wall_node_index] = 2 #default is the first LGL point above the surface node along the vertical direction of the surface element
     end
     
-    if(!haskey(inputs, :lkep))
-       inputs[:lkep] = false
+    if(!haskey(inputs, :flux_differencing))
+       inputs[:flux_differencing] = false
     end
     
     if(!haskey(inputs, :bdy_fluxes))
@@ -1484,13 +1484,18 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     end
 
     #
-    # Kinetic Energy or Entropy Preserving
+    # Flux differencing with a two-point volume flux
     #
-    if(!haskey(inputs, :lkep))
-        inputs[:lkep] = false
+    if(!haskey(inputs, :flux_differencing))
+        inputs[:flux_differencing] = false
     end
         
-    if inputs[:lkep] == true
+    # Lower bound on ρ and p in fluxaux (volume_fluxes_2d.jl); -Inf leaves them unchanged.
+    if(!haskey(inputs, :fluxaux_floor))
+        inputs[:fluxaux_floor] = -Inf
+    end
+
+    if inputs[:flux_differencing] == true
         if(!haskey(inputs, :volume_flux))
             inputs[:volume_flux] = ranocha()
         end
@@ -1760,14 +1765,6 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
 
     if inputs[:lpreadapt] == true
         inputs[:ladapt] = true
-    end
-    # DG with mesh adaptivity is not supported yet: the DG mass matrix and the
-    # interface fluxes are built for a conforming mesh only. Refuse the run
-    # rather than let it proceed -- the CG non-conforming projections would
-    # otherwise be applied to the DG assembly and produce plausible-looking
-    # wrong numbers without any error.
-    if inputs[:AD] == DiscGal() && inputs[:ladapt] == true
-        @mystop(" :AD => DiscGal() does not support mesh adaptivity yet: :lamr, :ladapt and :lpreadapt must all be false.")
     end
     #------------------------------------------------------------------------
     # The following quantities stored in the inputs[] dictionary are only

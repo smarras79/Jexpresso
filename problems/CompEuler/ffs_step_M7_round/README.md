@@ -180,7 +180,7 @@ the failure simply is not there.
 
 See `../ffs_step_M7/README.md` for what the evidence points at instead: the
 aliasing of the nonlinear flux, amplified into the pressure by
-`1 + γ(γ-1)M²/2` = 14.7 at Mach 7 against 3.5 at Mach 3. `JEXPRESSO_M7_KEP`
+`1 + γ(γ-1)M²/2` = 14.7 at Mach 7 against 3.5 at Mach 3. `JEXPRESSO_M7_FLUX_DIFFERENCING`
 and `JEXPRESSO_M7_MACH` test it, and both work on this deck too.
 
 ## Status

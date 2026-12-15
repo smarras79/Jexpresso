@@ -112,8 +112,8 @@ function user_inputs()
         # later :lvisc => true does not silently inherit the CG deck's 0.05 --
         # an inert-looking coefficient that is not inert once the flag flips.
         #
-        # NOTE: :lkep must stay unset/false under DiscGal -- the KEP volume
-        # path (_expansion_inviscid_KEP!) dispatches on AD and has no DiscGal
+        # NOTE: :flux_differencing must stay unset/false under DiscGal -- the flux-differencing volume
+        # path (_expansion_inviscid_flux_differencing!) dispatches on AD and has no DiscGal
         # method.
         #---------------------------------------------------------------------------
         :lvisc                => false,

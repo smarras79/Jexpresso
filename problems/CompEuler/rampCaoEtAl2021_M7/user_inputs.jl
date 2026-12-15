@@ -12,11 +12,11 @@ function user_inputs()
         # and is still the paper-faithful reference; run both if you want
         # the comparison.  What is different here, and nothing else:
         #
-        #   (a) :lkep => true with :volume_flux => ranocha().  The inviscid
+        #   (a) :flux_differencing => true with :volume_flux => ranocha().  The inviscid
         #       volume term becomes entropy-conservative flux differencing
         #       instead of the aliased collocation flux.  This is the
         #       stabilisation aimed at the actual M-squared mechanism --
-        #       see the block at :lkep below and the header of user_flux.jl.
+        #       see the block at :flux_differencing below.
         #
         #   (b) :lpositivity => true.  A last-resort repair of rho and of
         #       the internal energy, applied to uaux once per RHS call
@@ -245,13 +245,11 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # (a) KINETIC-ENERGY / ENTROPY-CONSERVATIVE FLUX DIFFERENCING.
         #
-        # With :lkep the inviscid volume term is not assembled from the
-        # pointwise flux in user_flux.jl.  _expansion_inviscid_KEP! (rhs.jl)
-        # builds it from SYMMETRIC TWO-POINT fluxes instead, and user_flux.jl
-        # supplies the per-node auxiliary state (user_fluxaux!) and the
-        # two-point fluxes themselves (flux_turbo) that it needs.  A deck
-        # that sets :lkep without those methods dies with
-        # `UndefVarError: flux_turbo not defined` inside the first RHS.
+        # With :flux_differencing the inviscid volume term is not assembled from the
+        # pointwise flux in user_flux.jl.  _expansion_inviscid_flux_differencing! (rhs.jl)
+        # builds it from SYMMETRIC TWO-POINT fluxes instead; the per-node
+        # auxiliary state (user_fluxaux!) and the two-point fluxes
+        # (flux_turbo) are in src/kernel/operators/volume_fluxes_2d.jl.
         #
         # WHY THIS AND NOT MORE VISCOSITY.  A collocation CG/SEM integrates
         # the nonlinear flux with the same LGL rule it interpolates on, so
@@ -281,8 +279,15 @@ function user_inputs()
         # the same under it as under ranocha(), the two-point machinery is
         # not what is helping and the diagnosis is somewhere else.
         #---------------------------------------------------------------------------
-        :lkep                 => true,
+        :flux_differencing    => true,
         :volume_flux          => ranocha(),
+        # Floor on ρ and p in the flux-differencing aux state (see
+        # volume_fluxes_2d.jl). ranocha() takes log(ρ) and log(p), so a single
+        # node at p <= 0 in the startup transient (p = -0.296 Pa against 5 Pa,
+        # measured on shock_circle_M7) throws a DomainError inside the RHS.
+        # 1e-14 is far below any physical ρ or p here, so it only acts on
+        # states that have already left the realizable set.
+        :fluxaux_floor        => 1.0e-14,
         #---------------------------------------------------------------------------
         # (b) POSITIVITY REPAIR.  src/kernel/positivity/, applied to uaux
         # once per RHS call, after the filter and before the fluxes are
