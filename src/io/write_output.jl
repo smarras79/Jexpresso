@@ -1591,12 +1591,8 @@ function read_vtk_restart_gigales!(q, mesh, inputs; output_dir="")
             @info " VTK restart (giga_les): last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
     else
-        # iout is already known (typically cached by sem_setup's pvd probe).  Take
-        # the restart time from the timestamp the pvd recorded for THAT dump, not
-        # from the current output schedule: :diagnostics_at_times is built from the
-        # *current* DBG_DIAG_DT, so its iout-th slot equals the dump's time only
-        # when the cadence has not changed since the dump was written (restarting
-        # with a different cadence silently shifted tinit, e.g. 43200 -> 4800).
+        # Take tinit from the pvd timestamp of this dump, not from
+        # :diagnostics_at_times (built from the current DBG_DIAG_DT).
         t_pvd = [-1.0]
         if rank == 0
             pvd_path = joinpath(vtk_dir, "simulation.pvd")
@@ -1717,12 +1713,8 @@ function read_vtk_restart!(q, mesh, inputs, PhysConst; output_dir="")
             @info " VTK restart: last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
     else
-        # iout is already known (typically cached by sem_setup's pvd probe).  Take
-        # the restart time from the timestamp the pvd recorded for THAT dump, not
-        # from the current output schedule: :diagnostics_at_times is built from the
-        # *current* DBG_DIAG_DT, so its iout-th slot equals the dump's time only
-        # when the cadence has not changed since the dump was written (restarting
-        # with a different cadence silently shifted tinit, e.g. 43200 -> 4800).
+        # Take tinit from the pvd timestamp of this dump, not from
+        # :diagnostics_at_times (built from the current DBG_DIAG_DT).
         t_pvd = [-1.0]
         if rank == 0
             pvd_path = joinpath(vtk_dir, "simulation.pvd")
@@ -1865,12 +1857,8 @@ function read_vtk_amr_restart!(q, mesh, inputs; output_dir="",
             @info " VTK restart: last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
     else
-        # iout is already known (typically cached by sem_setup's pvd probe).  Take
-        # the restart time from the timestamp the pvd recorded for THAT dump, not
-        # from the current output schedule: :diagnostics_at_times is built from the
-        # *current* DBG_DIAG_DT, so its iout-th slot equals the dump's time only
-        # when the cadence has not changed since the dump was written (restarting
-        # with a different cadence silently shifted tinit, e.g. 43200 -> 4800).
+        # Take tinit from the pvd timestamp of this dump, not from
+        # :diagnostics_at_times (built from the current DBG_DIAG_DT).
         t_pvd = [-1.0]
         if rank == 0
             pvd_path = joinpath(vtk_dir, "simulation.pvd")

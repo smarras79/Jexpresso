@@ -390,37 +390,18 @@ const GIGALES_PRE_Z2         = parse(Float64, get(ENV, "DBG_PREADAPT_Z2", "0"))
 # DBG_PREADAPT_ZALL (m; default 0 = off): every element wholly below this height is pre-refined to
 # DBG_PREADAPT (uniform static refinement, e.g. the SAM-grid run: 20x4x31 base -> 40x8x62 at level 1)
 const GIGALES_PRE_ZALL       = parse(Float64, get(ENV, "DBG_PREADAPT_ZALL", "0"))
-# --- height-zone level ladder (100 km deck) ----------------------------------------------
-# Target level by element-CENTRE height zc (one centre height per element, so the zones are
-# exhaustive -- the old all(z_el .< h) / all(z_el .>= h) pair left straddling elements in
-# neither zone and they could never be coarsened again):
-#   zc <  DBG_ZINV     -> level 2  (shallow-convection zone, below the trade inversion; the
-#                                   sounding's qv drops to half its BL value at ~2.4 km)
-#   zc <  DBG_ZSPONGE  -> level 1  (deep-convection layer background + the UTLS up to the sponge)
-#   zc >= DBG_ZSPONGE  -> level 0  (sponge layer and above)
-# Clouds (qn > tol) refine to max_level while zc < DBG_ZCONVTOP (deep-convection cap, the
-# sounding's undiluted-parcel EL is ~12 km); they coarsen back to the background when they decay.
+# Height-zone background level by element-centre height zc:
+#   zc < DBG_ZINV -> 2;  zc < DBG_ZL0 (default zsponge) -> 1;  above -> 0.
+# DBG_ZINV=0 disables the shallow-convection L2 zone.
 const GIGALES_ZINV           = parse(Float64, get(ENV, "DBG_ZINV", "2400.0"))
 const GIGALES_ZCONVTOP       = parse(Float64, get(ENV, "DBG_ZCONVTOP", "12000.0"))
 const GIGALES_ZSPONGE        = parse(Float64, get(ENV, "DBG_ZSPONGE", "19000.0"))
-# DBG_ZL0 (m; default 0 = the sponge base): height above which the background drops to L0.
-# V1 uses 15000 -- above the measured cirrus top (nothing above 15 km in the 12 h dump) and
-# above the deep-convection anvil, so the L0 background never touches a cloud layer.
 const GIGALES_ZL0            = parse(Float64, get(ENV, "DBG_ZL0", "0.0"))
-# --- three-tier cloud refinement (entrainment/detrainment study) -------------------------
-# dense cloud / anvil (qn > DBG_AMR_TOL) below DBG_ZCONVTOP          -> level 2 (= paper BASE)
-# thin cirrus (qn > DBG_AMR_CIRRUS_TOL) in [DBG_ZCONVTOP, DBG_AMR_CIRRUS_TOP] -> level 2
-# convective core (dense cloud AND |w| > DBG_AMR_WMIN) below DBG_ZCONVTOP    -> level 3
-# The 12 h production dump has: anvil 6-12 km 17.5% at qn>1e-5 (4% at 1e-4); thin cirrus
-# 12-15 km 29.8% at qn>1e-6, nothing above 15 km; cores (cloud & |w|>2) 1.8% of points.
+# Cloud refinement: dense cloud -> L2, thin cirrus -> L2, |w| > DBG_AMR_WMIN core -> L3.
 const GIGALES_AMR_CLOUD_LVL  = parse(Int,    get(ENV, "DBG_AMR_CLOUD_LVL", "2"))
 const GIGALES_AMR_CIRRUS_TOL = parse(Float64, get(ENV, "DBG_AMR_CIRRUS_TOL", "1e-6"))
 const GIGALES_AMR_CIRRUS_TOP = parse(Float64, get(ENV, "DBG_AMR_CIRRUS_TOP", "15000.0"))
 const GIGALES_AMR_WMIN       = parse(Float64, get(ENV, "DBG_AMR_WMIN", "2.0"))
-# background level of an element from its centre height
-# Background level of an element from its centre height.  DBG_ZINV=0 disables the
-# shallow-convection L2 background (integer L1 below zsp, L0 above); DBG_ZL0 sets the
-# L1/L0 boundary (default the sponge base).
 @inline _gigales_bg_level(zc, zsp) =
     (GIGALES_ZINV > 0.0 && zc < GIGALES_ZINV) ? 2 : (zc < zsp ? 1 : 0)
 # reference pressure of the sounding potential temperature (SAM: 1000 hPa); DBG_THETA_P0=101200 = the old, too-cold init
@@ -497,11 +478,8 @@ function user_get_adapt_flags!(adapt_flags, inputs, old_ad_lvl, q, qe,
         # @info q[ips,4] - qe[ips,4]
         qn_el      = qn[ips]
         z_el       = z[ips]
-        # Element-centre height. The region tests below used to be `all(z_el .< 6000)`
-        # and `all(z_el .>= 6000)`: an element whose nodes straddle a threshold
-        # satisfied NEITHER, so once a cloud had refined it, no branch could ever
-        # coarsen it -- a thin refined line left at the threshold for the rest of
-        # the run. A single centre height makes the two regions exhaustive.
+        # Element-centre height: the height bands are exhaustive (straddling elements
+        # used to satisfy neither side and could never be coarsened).
         zc         = sum(z_el) / length(z_el)
         # DBG_AMR_FORCE=1 (test): refine x < 0, z < 6 km to max_level at the first AMR call, keep it
         if GIGALES_AMR_FORCE
@@ -521,11 +499,8 @@ function user_get_adapt_flags!(adapt_flags, inputs, old_ad_lvl, q, qe,
             end
             continue
         end
-        # Height-zone ladder (100 km deck): keep every element at the background level of
-        # its height band, and refine cloud-bearing elements to max_level below the
-        # deep-convection cap. Cloud-free elements coarsen back to the background when the
-        # cloud decays; elements that ended up below the background (e.g. after a
-        # balance-driven coarsen) refine back to it.
+        # Keep each element at its height-band background level; clouds refine to
+        # max_level below ZCONVTOP and coarsen back when they decay.
         z_l0   = GIGALES_ZL0 > 0.0 ? GIGALES_ZL0 : Float64(inputs[:zsponge])
         target = _gigales_bg_level(zc, z_l0)
         if zc < GIGALES_ZCONVTOP
@@ -584,10 +559,7 @@ function user_get_preadapt_flags!(adapt_flags, inputs, mesh, old_ad_lvl, connijk
             adapt_flags[iel] = old_ad_lvl[iel] < target ? refine_flag : nothing_flag
             continue
         end
-        # Height-zone ladder: refine each element to the background level of its band,
-        # judged by the element-CENTRE height (a single zc makes the bands exhaustive --
-        # the old per-node `z < 6000` loop let the last node decide, which left elements
-        # straddling a threshold in whichever band their last node happened to fall in).
+        # Refine each element to the background level of its height band (element centre).
         zc = 0.0
         for i = 1:ngl, j = 1:ngl, k = 1:ngl
             zc += mesh.z[connijk[iel, i, j, k]]
