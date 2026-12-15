@@ -26,6 +26,28 @@ function allocate_uODE(SD, npoin, T, backend; neqs=1)
     return uODE
 end
 
+#-------------------------------------------------------------------------------------------
+# Auxiliary fields: nodal fields a case supplies that are not unknowns
+# (e.g. a bathymetry), with their gradient. Zero-sized when naux = 0.
+#-------------------------------------------------------------------------------------------
+Base.@kwdef mutable struct St_auxFields{T <: AbstractFloat, dims1, dims2, backend, Arr1, Arr2}
+
+    aux::Arr1      = KernelAbstractions.zeros(backend, T, dims1) # (npoin, naux)
+    aux_grad::Arr2 = KernelAbstractions.zeros(backend, T, dims2) # (npoin, naux, 2): d/dx, d/dy
+
+end
+function allocate_auxFields(SD, npoin, T, backend; naux=0)
+
+    dims1 = (Int64(npoin), Int64(naux))
+    dims2 = (Int64(npoin), Int64(naux), Int64(2))
+
+    Arr1 = typeof(KernelAbstractions.zeros(backend, T, dims1))
+    Arr2 = typeof(KernelAbstractions.zeros(backend, T, dims2))
+    auxFields = St_auxFields{T, dims1, dims2, backend, Arr1, Arr2}()
+
+    return auxFields
+end
+
 Base.@kwdef mutable struct St_SolutionVars{T <: AbstractFloat, dims1, nvars, backend, Arr1}
 
     qnp1::Arr1  = KernelAbstractions.zeros(backend,  T, dims1) # qⁿ⁺¹

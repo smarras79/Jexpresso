@@ -43,6 +43,37 @@ function build_gradient(SD::NSD_2D, QT::Inexact, qp, ψ, dψ, ω, mesh::St_mesh,
     return gradq
 end
 
+#
+# Gradient of case-supplied nodal fields (St_auxFields), element by element,
+# with the collocation derivative and the metric terms of the volume kernel.
+# Each node takes its own element's value. Under DiscGal every element owns
+# its nodes, so that is the only value the node has.
+#
+function aux_gradient!(aux_grad, aux, mesh::St_mesh, metrics::St_metrics, dψ, naux, SD::NSD_2D)
+
+    ngl = mesh.ngl
+    for iel = 1:mesh.nelem
+        for j = 1:ngl, i = 1:ngl
+            ip      = mesh.connijk[iel,i,j]
+            dξdx_ij = metrics.dξdx[iel,i,j]
+            dξdy_ij = metrics.dξdy[iel,i,j]
+            dηdx_ij = metrics.dηdx[iel,i,j]
+            dηdy_ij = metrics.dηdy[iel,i,j]
+            for ia = 1:naux
+                dfdξ = 0.0
+                dfdη = 0.0
+                for k = 1:ngl
+                    dfdξ += dψ[k,i]*aux[mesh.connijk[iel,k,j], ia]
+                    dfdη += dψ[k,j]*aux[mesh.connijk[iel,i,k], ia]
+                end
+                aux_grad[ip, ia, 1] = dfdξ*dξdx_ij + dfdη*dηdx_ij
+                aux_grad[ip, ia, 2] = dfdξ*dξdy_ij + dfdη*dηdy_ij
+            end
+        end
+    end
+    return nothing
+end
+
 function build_gradient(SD::NSD_3D, QT::Inexact, qp, ψ, dψ, ω, mesh::St_mesh, metrics::St_metrics)
     nvar =size(qp.qn,2)
     gradq = zeros(3,mesh.npoin,nvar)

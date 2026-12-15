@@ -1061,6 +1061,8 @@ function inviscid_rhs_el!(u, params,
     # _expansion_inviscid_flux_differencing!.
     flux_differencing = params.inputs[:flux_differencing]::Bool
     fluxaux_floor = params.inputs[:fluxaux_floor]::Float64
+    # case-supplied auxiliary fields, passed to user_source! when present
+    naux = size(params.aux, 2)
 
     for iel = 1:nelem
         for j = 1:ngl, i=1:ngl
@@ -1082,12 +1084,23 @@ function inviscid_rhs_el!(u, params,
             end
 
             if lsource
-                user_source!(@view(params.S[i,j,:]),
-                             @view(params.uaux[ip,:]),
-                             @view(qe[ip,:]),
-                             params.mesh.npoin, params.CL, params.SOL_VARS_TYPE;
-                             neqs=params.neqs,
-                             x=coords[1, ip], y=coords[2, ip], ymax=ymax)
+                if naux > 0
+                    user_source!(@view(params.S[i,j,:]),
+                                 @view(params.uaux[ip,:]),
+                                 @view(qe[ip,:]),
+                                 params.mesh.npoin, params.CL, params.SOL_VARS_TYPE;
+                                 neqs=params.neqs,
+                                 x=coords[1, ip], y=coords[2, ip], ymax=ymax,
+                                 aux=@view(params.aux[ip,:]),
+                                 aux_grad=@view(params.aux_grad[ip,:,:]))
+                else
+                    user_source!(@view(params.S[i,j,:]),
+                                 @view(params.uaux[ip,:]),
+                                 @view(qe[ip,:]),
+                                 params.mesh.npoin, params.CL, params.SOL_VARS_TYPE;
+                                 neqs=params.neqs,
+                                 x=coords[1, ip], y=coords[2, ip], ymax=ymax)
+                end
 
                 if (params.inputs[:lmoist])
                     S_micro::Float64 = @inbounds S_micro_vec[ip]

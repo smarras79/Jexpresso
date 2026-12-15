@@ -494,6 +494,22 @@ function params_setup(sem,
     lnc_facets = (inputs[:ladapt] == true) && any_nonconforming_facets(sem.mesh)
 
     #------------------------------------------------------------------------------------
+    # Auxiliary fields: filled by the case's user_aux_fields! and differentiated once
+    # per mesh. Zero-sized and untouched when :naux_fields is 0.
+    #------------------------------------------------------------------------------------
+    naux      = get(inputs, :naux_fields, 0)
+    auxFields = allocate_auxFields(sem.mesh.SD, sem.mesh.npoin, T, backend; naux=naux)
+    if naux > 0
+        if sem.mesh.SD != NSD_2D() || sem.mesh.lLaguerre
+            error(" params_setup: :naux_fields > 0 is built for 2D meshes without Laguerre elements only.")
+        end
+        user_aux_fields!(auxFields.aux, sem.mesh, inputs)
+        aux_gradient!(auxFields.aux_grad, auxFields.aux, sem.mesh, sem.metrics, sem.basis.dψ, naux, sem.mesh.SD)
+    end
+    aux      = auxFields.aux
+    aux_grad = auxFields.aux_grad
+
+    #------------------------------------------------------------------------------------
     # Populate params tuple to carry global arrays and constants around
     #------------------------------------------------------------------------------------
     #------------------------------------------------------------------------------------
@@ -557,6 +573,7 @@ function params_setup(sem,
                   bc_cons = bc_cons,
                   lnc_facets,
                   dg_scratch,
+                  aux, aux_grad,
                   coupling = coupling)
 
     else
@@ -603,6 +620,7 @@ function params_setup(sem,
                   bc_cons = bc_cons,
                   lnc_facets,
                   dg_scratch,
+                  aux, aux_grad,
                   coupling = coupling)
     end
 

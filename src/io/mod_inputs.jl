@@ -1676,6 +1676,23 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if inputs[:lpreadapt] == true
         inputs[:ladapt] = true
     end
+
+    # Auxiliary fields (e.g. a bathymetry): :naux_fields nodal fields that the
+    # case fills with user_aux_fields!, held with their gradient for the run.
+    if(!haskey(inputs, :naux_fields))
+        inputs[:naux_fields] = 0
+    end
+    if !(inputs[:naux_fields] isa Integer) || inputs[:naux_fields] < 0
+        error(" user_inputs.jl: :naux_fields must be a non-negative integer (got $(inputs[:naux_fields])).")
+    end
+    if inputs[:naux_fields] > 0
+        if !(get(inputs, :AD, nothing) isa DiscGal)
+            error(" user_inputs.jl: :naux_fields > 0 is built for :AD => DiscGal() only.")
+        end
+        if inputs[:lamr] == true
+            error(" user_inputs.jl: :naux_fields > 0 cannot run with :lamr => true yet, because the auxiliary fields are not carried across an in-solve adapt.")
+        end
+    end
     #------------------------------------------------------------------------
     # The following quantities stored in the inputs[] dictionary are only
     # auxiliary and are NEVER to be defined by the user
