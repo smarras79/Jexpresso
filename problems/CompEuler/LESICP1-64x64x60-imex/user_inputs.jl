@@ -41,7 +41,9 @@
  at t = 0, and 65-70% is the margin every other deck here carries. A short
  probe is enough to see it:
 
-     DBG_TEND=100 JEXPRESSO_HEVI_PROFILE=1 sbatch submit_LESICP2_128.sh
+     DBG_TEND=100 JEXPRESSO_HEVI_PROFILE=1 \
+       sbatch --export=ALL,EQS=CompEuler,CASE=<CASE> \
+              auxiliary/slurm/submit_jexpresso_parallel.sh
 
  RANK COUNT -- 1024, AND IT IS NOT FREE TO CHOOSE.
  :lxy_partition cuts the mesh into vertical COLUMNS, so ranks must divide the
