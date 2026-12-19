@@ -1,5 +1,8 @@
 # The test cases of the DynSGS-MHD paper
 
+> **Reproducing the paper:** `README-paper.md` is the step-by-step guide: the COARSE cases
+> (`problems/MHDcoarse`, laptop) and the PRODUCTION cases (`problems/MHD`, cluster).
+
 This branch (`sm/MHDpaper`, off `sm/MHD`) keeps under `problems/` only the cases presented in
 the paper. The decks in `problems/MHD` (and `problems/CompEuler/smoothVortex`) are the paper's
 runs. Every case that is too large for a laptop also has a coarse version, in its own directory

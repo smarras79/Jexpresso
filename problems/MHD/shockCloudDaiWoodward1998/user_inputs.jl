@@ -30,15 +30,14 @@ function sc_letters_inputs(coarse::Bool)
         :ode_adaptive_solver  => false,
         :interpolation_nodes  => "lgl",
         #---------------------------------------------------------------------------
-        # DynSGS as in problems/MHD/blastBalsaraSpicer1999: conserved form, legacy residual normalized per
+        # DynSGS as in problems/MHD/blastBalsaraSpicer1999: conserved form, residual sensor normalized per
         # element, fast-speed floors, thermal-energy residual, ν from the first step; ρ or p that still
         # undershoot are fixed by the conservative element limiter. :dsgs_gamma must equal γ_mhd = 5/3.
         #---------------------------------------------------------------------------
         :lvisc                => true,
         :μ                    => [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
         :visc_model           => DSGS_MHD(),
-        #:dsgs_sensor          => "legacy",
-        :dsgs_sensor          => "residual",
+        :dsgs_sensor          => "residual",   # the paper's run ("legacy" until Dec 2026)
         :dsgs_rel             => 1.0,
         :dsgs_fast_floors     => true,
         :dsgs_thermal_residual => true,

@@ -143,7 +143,7 @@ post-shock gas at the left boundary before any wave from the cloud had arrived.
 
 This case uses the deck of `problems/MHD/blastBalsaraSpicer1999`, with γ = 5/3:
 
-- conserved-form DynSGS with the legacy sensor and element norms;
+- conserved-form DynSGS with the residual sensor and element norms;
 - fast-speed floors and the thermal-energy residual;
 - no startup hold;
 - the conservative positivity limiter, with ε_ρ = ε_p = 10⁻⁶.

@@ -1,5 +1,8 @@
 # Running the paper's tests quickly: the coarse cases
 
+> **Reproducing the paper:** `README-paper.md` is the step-by-step guide: the COARSE cases
+> (`problems/MHDcoarse`, laptop) and the PRODUCTION cases (`problems/MHD`, cluster).
+
 This branch (`sm/MHDpaper`) holds the test cases of the DynSGS-MHD paper. The decks in
 `problems/MHD` are the paper's runs, and most need a cluster. This page is for a reader who
 wants to see each test run on a laptop first. Every large case has a coarse version in

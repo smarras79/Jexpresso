@@ -4,10 +4,11 @@
 # each, every job with the cores its mesh needs and its own case directory, so that the runs are
 # independent: nothing is shared but the code, and each writes under its own output directory.
 #
-#   tools/mhd_submit_levels.sh orszagTangBormanis2024      # levels 0 2 3 4: 32², 128², 256², 512² elements
-#   tools/mhd_submit_levels.sh rotorDaoNazarov2022         # level 3: 256² (the paper's run)
-#   tools/mhd_submit_levels.sh blastBalsaraSpicer1999      # levels 2 3: 128², 256² (the paper's runs)
+#   tools/mhd_submit_levels.sh orszagTangBormanis2024      # level 5: 1024² elements
+#   tools/mhd_submit_levels.sh rotorDaoNazarov2022         # levels 3 4: 256², 512²
+#   tools/mhd_submit_levels.sh blastBalsaraSpicer1999      # levels 2 3 4: 128², 256², 512²
 #   SUB_LEVELS="1 3" tools/mhd_submit_levels.sh rotorDaoNazarov2022
+#   SUB_LEVELS="2 3 4" tools/mhd_submit_levels.sh orszagTangBormanis2024   # 128², 256², 512² (README-paper.md)
 #   SUB_DRY=1 tools/mhd_submit_levels.sh <case>            # make the directories, print the jobs, submit nothing
 #
 # Level L is the 32×32 mesh refined L times: (32·2^L)² elements. For each level the case is copied
