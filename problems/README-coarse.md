@@ -33,7 +33,7 @@ compilation, 2 to 3 minutes. All elements are of order 4.
 | Blast | `blastBalsaraSpicer1999` | 64², 8·10⁻⁶ | 256², 2·10⁻⁶ | 9.3 min | 11.5 min |
 | Astrophysical jet | `astroJetWuShu2018` | 20×60, 5·10⁻⁷ | 80×240, 1.25·10⁻⁷ | 6.8 min | 9 min |
 | Shock–cloud, Mach 15 | `shockCloudMach15DaiWoodward1998` | 48×32, 4·10⁻⁵ | 96×64, 2·10⁻⁵ | 10.3 min | 12.5 min |
-| Shock–cloud, letters | `shockCloudDaiWoodward1998` | 64×48, 2·10⁻⁵ | 128×96, 10⁻⁵ | 43 min | 46 min |
+| Shock–cloud, letters | `shockCloudDaiWoodward1998` | 64×48, 2·10⁻⁵ | 128×96, 10⁻⁵ | 32 min | 35 min |
 
 Every one of these ran to its final time without an error. In the cases that use the
 positivity limiter (rotor, blast, both shock–cloud cases, jet) the limiter acted only in its
