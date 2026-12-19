@@ -79,7 +79,7 @@ D=output/MHDcoarse/rotorDaoNazarov2022/output-<date>
 and the DynSGS coefficient μ unless `--vars` says otherwise) and writes the figure into `$D`.
 The shock–cloud script writes its figures to `figures/shockCloud/`.
 
-`README-coarse.md` shows the figure of every coarse case, so you can compare yours with it.
+[`README-coarse.md`](README-coarse.md) shows the figure of every coarse case, so you can compare yours with it.
 
 ### Step 4. The convergence tests
 
@@ -243,7 +243,7 @@ choose the file.
 
 ## Where to read more
 
-- `README-coarse.md`: the result of every coarse case, as an image, with its command.
-- `problems/README.md`: every case with its settings, and how the decks were matched to the paper.
+- [`README-coarse.md`](README-coarse.md): the result of every coarse case, as an image, with its command.
+- [`dsgsSetups.pdf`](dsgsSetups.pdf): the DynSGS settings of every case, and where the decks and the paper's text differ.
 - `problems/MHD/<case>/README.md`: the setup of one case.
-- `INSTALL.md` and `FAQ.md`: installation, MPI and common errors.
+- `INSTALL.md` and `FAQ.md`, at the top of the repository: installation, MPI and common errors.

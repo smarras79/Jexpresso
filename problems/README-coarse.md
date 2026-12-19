@@ -1,6 +1,6 @@
 # Running the paper's tests quickly: the coarse cases
 
-> **Reproducing the paper:** `README-paper.md` is the step-by-step guide: the COARSE cases
+> **Reproducing the paper:** [`README.md`](README.md), in this directory, is the step-by-step guide: the COARSE cases
 > (`problems/MHDcoarse`, laptop) and the PRODUCTION cases (`problems/MHD`, cluster).
 
 This branch (`sm/MHDpaper`) holds the test cases of the DynSGS-MHD paper. The decks in
@@ -28,7 +28,7 @@ compilation, 2 to 3 minutes. All elements are of order 4.
 
 | Test of the paper | Case | Coarse mesh, Δt | The paper's mesh, Δt | Solve | Total |
 |---|---|---|---|---|---|
-| Orszag–Tang vortex | `orszagTangBormanis2024` | 32², 4·10⁻⁴ | 128², 10⁻⁴ | 3.9 min | 7 min |
+| Orszag–Tang vortex | `orszagTangBormanis2024` | 32², 4·10⁻⁴ | 128², 10⁻⁴ | 4.6 min | 7.3 min |
 | Rotor | `rotorDaoNazarov2022` | 64², 2.5·10⁻⁴ | 256², 6.25·10⁻⁵ | 7.9 min | 10 min |
 | Blast | `blastBalsaraSpicer1999` | 64², 8·10⁻⁶ | 256², 2·10⁻⁶ | 9.3 min | 11.5 min |
 | Astrophysical jet | `astroJetWuShu2018` | 20×60, 5·10⁻⁷ | 80×240, 1.25·10⁻⁷ | 6.8 min | 9 min |
@@ -58,10 +58,7 @@ julia --project=. src/Jexpresso.jl MHDcoarse orszagTangBormanis2024
 python3 tools/plot_mhd_matrix.py $D --times 0.5 1.0 --vars rho p Bx By mu_dsgs
 ```
 
-The image below was made before this deck switched to the conserved form of the DynSGS
-diffusion (commit `34b6dfd`); it has not been redrawn, and the new run was not timed.
-
-![Orszag–Tang, coarse](problems/MHDcoarse/figures/orszagTang.png)
+![Orszag–Tang, coarse](figures-coarse/orszagTang.png)
 
 ### Rotor — `rotorDaoNazarov2022`
 
@@ -73,7 +70,7 @@ julia --project=. src/Jexpresso.jl MHDcoarse rotorDaoNazarov2022
 python3 tools/plot_mhd_matrix.py $D --times 0.15 0.3 --vars rho p pmag Mach mu_dsgs
 ```
 
-![Rotor, coarse](problems/MHDcoarse/figures/rotor.png)
+![Rotor, coarse](figures-coarse/rotor.png)
 
 ### Blast — `blastBalsaraSpicer1999`
 
@@ -86,7 +83,7 @@ julia --project=. src/Jexpresso.jl MHDcoarse blastBalsaraSpicer1999
 python3 tools/plot_mhd_matrix.py $D --times 0.01 --vars rho p pmag mu_dsgs --log rho p
 ```
 
-![Blast, coarse](problems/MHDcoarse/figures/blast.png)
+![Blast, coarse](figures-coarse/blast.png)
 
 ### Astrophysical jet — `astroJetWuShu2018`
 
@@ -99,7 +96,7 @@ julia --project=. src/Jexpresso.jl MHDcoarse astroJetWuShu2018
 python3 tools/plot_astrojet.py $D
 ```
 
-![Jet, coarse](problems/MHDcoarse/figures/jet.png)
+![Jet, coarse](figures-coarse/jet.png)
 
 ### Shock–cloud, letters — `shockCloudDaiWoodward1998`
 
@@ -112,7 +109,7 @@ python3 tools/plot_mhd_matrix.py $D --times 0.025 0.05 0.105 --vars rho Blines M
         --log rho --cmaps rho gray_r --nlevels 60 --cmaps Mach_fs YellowGreyBlue --clim Mach_fs 0 12
 ```
 
-![Shock–cloud letters, coarse](problems/MHDcoarse/figures/shockCloudLetters.png)
+![Shock–cloud letters, coarse](figures-coarse/shockCloudLetters.png)
 
 ### Shock–cloud, Mach 15 — `shockCloudMach15DaiWoodward1998`
 
@@ -124,7 +121,7 @@ julia --project=. src/Jexpresso.jl MHDcoarse shockCloudMach15DaiWoodward1998
 python3 tools/plot_mhd_matrix.py $D --times 0.08 0.16 --vars rho p Mach_fs mu_dsgs --log rho p
 ```
 
-![Shock–cloud Mach 15, coarse](problems/MHDcoarse/figures/shockCloudMach15.png)
+![Shock–cloud Mach 15, coarse](figures-coarse/shockCloudMach15.png)
 
 ## The convergence tests
 
@@ -147,13 +144,13 @@ residual of each run against the cutoff, and the largest DynSGS coefficient
 switched to the conserved form of the DynSGS diffusion (commit `34b6dfd`) and have not been
 recomputed.
 
-![Alfvén wave, coarse sweep](problems/MHDcoarse/figures/alfvenWave.png)
+![Alfvén wave, coarse sweep](figures-coarse/alfvenWave.png)
 
 **Brio–Wu.** ρ and B_y against the reference solution
 (`output/MHD/brioWu1d/output/rho_By-it5.svg`). The relative L¹ error of the density is
 6.1·10⁻³.
 
-![Brio–Wu, N = 4](problems/MHDcoarse/figures/brioWu.svg)
+![Brio–Wu, N = 4](figures-coarse/brioWu.svg)
 
 **Smooth vortices.** One run draws the fields at t = 1, when the vortex has moved to (1, 1),
 and prints the velocity error. A convergence figure needs at least two meshes:
@@ -161,13 +158,13 @@ and prints the velocity error. A convergence figure needs at least two meshes:
 
 | MHD vortex, ρ at t = 1 | Euler vortex, ρ at t = 1 |
 |---|---|
-| ![MHD vortex](problems/MHDcoarse/figures/smoothVortexMHD.png) | ![Euler vortex](problems/MHDcoarse/figures/smoothVortexEuler.png) |
+| ![MHD vortex](figures-coarse/smoothVortexMHD.png) | ![Euler vortex](figures-coarse/smoothVortexEuler.png) |
 
 ## From coarse to the paper's runs
 
 Drop "coarse" from the command: `MHD` in place of `MHDcoarse` runs the paper's resolution of
-the same case, with the same figure commands. `problems/README.md` lists every case with its
-paper settings and the full sweep scripts, and each case's own `README.md` describes its setup.
+the same case, with the same figure commands. [`README.md`](README.md) gives the production runs and
+the full sweep scripts, and each case's own `README.md` describes its setup.
 
 What was and was not checked for this page:
 
@@ -177,7 +174,6 @@ What was and was not checked for this page:
   each directory was then started on its own to confirm that it loads those settings and steps
   without error.
 - The paper-resolution decks in `problems/MHD` were not run here.
-- Orszag–Tang and the Alfvén wave now run the conserved form of the DynSGS diffusion, as the
-  other cases do. Orszag–Tang was rerun in that form on 32² to t = 0.1 only: no error, mass
-  and total energy conserved to round-off. Its image and time above, and the Alfvén results,
+- Orszag–Tang and the Alfvén wave run the conserved form of the DynSGS diffusion, as the
+  other cases do. The Orszag–Tang image and time above are from that form. The Alfvén results
   are from the earlier physical form.
