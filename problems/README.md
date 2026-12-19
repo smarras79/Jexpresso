@@ -49,7 +49,7 @@ The six coarse cases, all with elements of order 4:
 | Blast | `blastBalsaraSpicer1999` | 64×64 | 12 min |
 | Astrophysical jet | `astroJetWuShu2018` | 20×60 | 9 min |
 | Shock–cloud, Mach 15 cloud | `shockCloudMach15DaiWoodward1998` | 48×32 | 13 min |
-| Shock–cloud, "MHD" letters | `shockCloudDaiWoodward1998` | 64×48 | 46 min |
+| Shock–cloud, "MHD" letters | `shockCloudDaiWoodward1998` | 64×48 | 35 min |
 
 The times are for one process on a 4-core machine and include 2 to 3 minutes of start-up.
 

@@ -89,7 +89,15 @@ def shock_speed_of_run(d):
     """The shock speed of a shock-cloud run, from the :sc_problem of the user_inputs.jl copied into its output."""
     try:
         with open(os.path.join(d, "user_inputs.jl"), encoding="utf-8") as fh:
-            m = re.search(r':sc_problem\s*=>\s*"(\w+)"', fh.read())
+            txt = fh.read()
+        m = re.search(r':sc_problem\s*=>\s*"(\w+)"', txt)
+        if m is None:
+            # a coarse case (problems/MHDcoarse/<case>) only includes the deck of problems/MHD/<case>: read that one
+            inc = re.search(r'"MHD",\s*"(\w+)",\s*"user_inputs.jl"', txt)
+            if inc:
+                deck = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "problems", "MHD", inc.group(1), "user_inputs.jl")
+                with open(deck, encoding="utf-8") as fh:
+                    m = re.search(r':sc_problem\s*=>\s*"(\w+)"', fh.read())
     except OSError:
         return None
     return SC_SHOCK_SPEED.get(m.group(1)) if m else None
