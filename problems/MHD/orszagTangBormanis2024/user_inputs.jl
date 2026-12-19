@@ -4,12 +4,18 @@
 const OT_ENV_REMOVED = ("JEXPRESSO_OT_TEND", "JEXPRESSO_OT_DT", "JEXPRESSO_OT_HOLD",
                         "JEXPRESSO_OT_REL", "JEXPRESSO_OT_NORMS")
 
-function user_inputs()
+# user_inputs() is the paper's run. ot_inputs(true) is the coarse version, which problems/MHDcoarse/orszagTangBormanis2024
+# runs: the same deck on a coarser mesh with the matching time step.
+user_inputs() = ot_inputs(false)
+
+function ot_inputs(coarse::Bool)
     for v in OT_ENV_REMOVED
         haskey(ENV, v) && error(" problems/MHD/orszagTangBormanis2024: ", v, " is no longer read; set it in user_inputs.jl.")
     end
 
-    lvl = 0
+    # p4est refinements of the 32×32 mesh: 2 = 128×128 elements, Δt = 1e-4 (the paper's Fig. 8); 3 = 256×256, 5e-5
+    # (Fig. 9); 4 = 512×512, 2.5e-5 (Fig. 10). Coarse: 0 = 32×32, Δt = 4e-4.
+    lvl = coarse ? 0 : 2
     inputs = Dict(
         #---------------------------------------------------------------------------
         # 2D Orszag-Tang vortex, ideal GLM-MHD.
@@ -31,9 +37,7 @@ function user_inputs()
         # Δt = 8e-4 on its 128² finite-volume grid
         #:Δt                   =>  2.5e-5,  #512 nop4
         #:Δt                   =>  5.0e-5,  #256 nop4
-        #:Δt                   => 1.0e-4,  #128 nop4
-        #:Δt                   => 2.0e-4,  #64 nop4
-        :Δt                   => 4.0e-4/2^lvl,  #32 nop4
+        :Δt                   => 4.0e-4/2^lvl,  # 4e-4 on 32×32, halved with each level
         :tinit                => 0.0,
         :tend                 => 1.0,   # the paper's t ∈ [0, 1] interval
         :diagnostics_at_times => (0.0:0.25:1.0),
@@ -176,8 +180,7 @@ function user_inputs()
         :outformat           => "vtk",   # ParaView: the output variables plus the DynSGS coefficient fields
         :loverwrite_output   => false,
         :lwrite_initial      => true,
-        :output_dir          => "/scratch/smarras/smarras/MHD/",
-        #:output_dir          => "./output/",
+        :output_dir          => "./output/",
         :loutput_pert        => false,
         #---------------------------------------------------------------------------
         # AMR (off)

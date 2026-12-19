@@ -47,10 +47,10 @@ function user_inputs()
         # emerged loop reaches V_A ≈ 4-7 C_s and the lateral downflows
         # 4-5 C_s (paper Sec. 4.1), i.e. |v| + c_f ≈ 10 C_s. The paper's own
         # Courant number is 0.23.
-        :Δt                   => 5.0e-3, #e-04,
+        :Δt                   => 5.0e-3,
         :tinit                => 0.0,
-        :tend                 => 50.0,  # paper Fig. 5 runs to t = 54 τ₀ (snapshots of Fig. 2 at t = 51 τ₀)
-        :diagnostics_at_times => (10,20,30,40,50.0), #(0.0:1.0:54.0),
+        :tend                 => 51.0,  # the DynSGS paper's figure is at t = 51 τ₀ (Son et al.: Fig. 5 to 54 τ₀, Fig. 2 at 51 τ₀)
+        :diagnostics_at_times => (10.0, 20.0, 30.0, 40.0, 50.0, 51.0),
         :restart_time         => 0.0,
         :lrestart             => false,
         :lsource              => true,   # gravity + GLM ψ damping + absorbing layer (user_source.jl)
@@ -228,7 +228,7 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # AMR (off)
         #---------------------------------------------------------------------------
-        :linitial_refine     => true,
+        :linitial_refine     => true,      # the paper's run: 160×70 elements (80×35 refined once)
         :init_refine_lvl     => 1,
         :ladapt              => false,
         #---------------------------------------------------------------------------

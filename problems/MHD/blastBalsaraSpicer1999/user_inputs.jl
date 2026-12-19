@@ -1,13 +1,19 @@
 #---------------------------------------------------------------------------------
 # MHD blast wave (Balsara & Spicer 1999b; Balsara 2004 §7.3): (0, 1)², periodic, t = 0.01, γ = 1.4.
-# 64×64 elements of degree 3 (193² nodes, the paper's 200² zones); positivity as in rotorDaoNazarov2022.
+# The paper's run: 256×256 elements of degree 4 (Fig. 16), Δt = 2e-6; 128×128 (Fig. 15) is :init_refine_lvl => 2 with
+# Δt = 4e-6. Coarse (problems/MHDcoarse): 64×64 elements, Δt = 8e-6.
+# Positivity as in rotorDaoNazarov2022.
 #   julia --project=. src/Jexpresso.jl MHD blastBalsaraSpicer1999
 #---------------------------------------------------------------------------------
-function user_inputs()
+# user_inputs() is the paper's run. blast_inputs(true) is the coarse version, which problems/MHDcoarse/blastBalsaraSpicer1999
+# runs: the same deck on a coarser mesh with the matching time step.
+user_inputs() = blast_inputs(false)
+
+function blast_inputs(coarse::Bool)
 
     inputs = Dict(
         :ode_solver           => CarpenterKennedy2N54(),
-        :Δt                   => 0.2e-5,   # CFL ≈ 0.15 at |v| + c_f ≈ 65, smallest LGL spacing ≈ 4.3e-3
+        :Δt                   => coarse ? 8.0e-6 : 2.0e-6,   # ∝ the element size
         :tinit                => 0.0,
         :tend                 => 0.01,
         :diagnostics_at_times => (0.0:0.001:0.01),
@@ -53,12 +59,12 @@ function user_inputs()
         :lkep                 => false,
         :entropy_variables    => false,
         #---------------------------------------------------------------------------
-        # Mesh: the Orszag-Tang 32×32 periodic square refined once by p4est: 64×64.
+        # Mesh: the Orszag-Tang 32×32 periodic square refined by p4est: three times, 256×256 (coarse: once, 64×64).
         #---------------------------------------------------------------------------
         :lread_gmsh           => true,
         :gmsh_filename        => "./problems/MHD/orszagTangBormanis2024/OT_32x32_periodic.msh",
         :linitial_refine      => true,
-        :init_refine_lvl      => 3,
+        :init_refine_lvl      => coarse ? 1 : 3,
         :ladapt               => false,
         :lfilter              => false,
         :outformat            => "vtk",

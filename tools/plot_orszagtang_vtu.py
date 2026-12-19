@@ -4,16 +4,21 @@ Reads the MPI output (iter_N.pvtu -> iter_N/iter_N_*.vtu) of each run on its nat
   python3 tools/plot_orszagtang_vtu.py [--base output/MHD/orszagTangBormanis2024] [--res 128 256 512] [--time 1.0]
                                        [--symmetric] [--single [--no-grid]] [--no-colorbar] [--hpad 0.01]
 
-   python3 tools/plot_orszagtang_vtu.py --res 128 256 512 --time 1.0 --symmetric --format pdf --out figs/OT_B.pdf
+   python3 tools/plot_orszagtang_vtu.py --res 128 256 512 --time 1.0 --symmetric --format pdf --out output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization/omegael.pdf --base output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization 
 
 Time grid (one 2x2 figure per resolution; columns = times, rows = variables, one colorbar per variable at the bottom):
-  python3 tools/plot_orszagtang_vtu.py --timegrid [--res 64 128 256 512] [--times 0.5 1.0] [--rowvars rho mu_rho_Bx_By_Bz]
+  python3 tools/plot_orszagtang_vtu.py --timegrid [--res 128 256 512 1024] [--times 0.5 1.0] [--rowvars rho mu_dsgs] --base output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization
+
+  DATA_DIR=output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization
+  python3 tools/plot_orszagtang_vtu.py --timegrid --res 128 256 512 1024 --times 0.5 1.0 --rowvars rho mu_dsgs --base $DATA_DIR
 Needs numpy and matplotlib (reuses tools/plot_fluxemergence_vtu.py).
 
-   python3 tools/plot_orszagtang_vtu.py --timegrid --res 256 512 --rowvars rho mu_dsgs_rho_Bx_By_Bz_psi
+   python3 tools/plot_orszagtang_vtu.py --timegrid --res 256 512 --rowvars rho mu_dsgs
 
 Pressure cuts at y = 0.3125 and y = 0.4277, t = 0.5, against Athena (Babbar & Ranocha, JCP 563 (2026) 115060, Fig. 15):
-  python3 tools/plot_orszagtang_vtu.py --cuts [--res 128 256 512 | --dirs RUN ...] [--time 0.5] [--nop 4]
+  python3 tools/plot_orszagtang_vtu.py --cuts [--res 128 256 512 | --dirs RUN ...] [--time 0.5] [--nop 4] --base output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization
+
+  python3 tools/plot_orszagtang_vtu.py --cuts --res 128 256 512 --base output/MHD/orszagTangBormanis2024/Omega-element-by-element-normalization
 """
 import argparse, os, re, sys
 import numpy as np
