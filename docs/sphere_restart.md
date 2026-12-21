@@ -77,6 +77,11 @@ tensor nodes. It checks all three coordinates and shared copies. This also
 works when a partition's element IDs are noncontiguous. Each rank reads the
 field arrays of the pieces that overlap its elements.
 
+A fixed, uniformly refined shell retains the original Gmsh cell order in
+`gel_id`. Each root owns a consecutive block of `4^level` IDs in child Morton
+order, even if p4est stores the roots in spatial order. Dynamic AMR uses the
+global quadrant order restored from the matching forest checkpoint.
+
 With shell DynSGS, the output includes two previous states in
 `dsgs_qnm1_*` and `dsgs_qnm2_*`, the history count `dsgs_nhist` and the
 actual fixed step `dsgs_dt`. The first RHS evaluation after restart uses

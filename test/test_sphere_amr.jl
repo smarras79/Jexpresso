@@ -24,6 +24,20 @@ function shell_inputs()
     return inputs
 end
 
+@testset "Fixed shell restart IDs follow input roots" begin
+    opts = shell_inputs()
+    opts[:lamr] = opts[:ladapt] = false
+    opts[:init_refine_lvl] = 2
+    mesh, model = JE.mod_mesh_mesh_driver(opts, np, partition)
+    function original_id(c)
+        x, y = c.x .÷ JE.JeGeom.cell_length(2)
+        child = (x & 1) + 2*(y & 1) + 4*(x >> 1) + 8*(y >> 1)
+        return 16 * (c.tree - 1) + child + 1
+    end
+    @test mesh.el2gel == original_id.(model.local_cells)
+    @test mesh.gnelem == 600 * 16
+end
+
 @testset "Curved initial refinement and hanging edges" begin
     opts = shell_inputs()
     mesh, model = JE.mod_mesh_mesh_driver(opts, np, partition)

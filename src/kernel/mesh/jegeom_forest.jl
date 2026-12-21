@@ -280,6 +280,15 @@ function _je_build_forest_local(model::JeForestModel{D,Dp}, cells, face_code,
     gfp = JeGeom.global_first_quadrant(model.forest)
     base_gid = Int64(gfp[rank + 1])
     cell_gids = Int64[base_gid + i for i = 1:nlc]
+    # Fixed shell VTK files have no forest. Keep the original root and child
+    # numbering even when a rank starts partway through a uniform tree.
+    if get(inputs, :lspherical_shell, false) && inputs[:linitial_refine] &&
+       !inputs[:lamr] && !inputs[:lpreadapt]
+        width = 4^Int(inputs[:init_refine_lvl])
+        for (i, c) in enumerate(cells)
+            cell_gids[i] = (Int64(c.tree) - 1) * width + mod(base_gid + i - 1, width) + 1
+        end
+    end
     ncell_global = Int64(MPI.Allreduce(Int64(nlc), MPI.SUM, comm))
 
     # --- vertices -------------------------------------------------------------
