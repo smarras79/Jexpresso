@@ -794,6 +794,25 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if !haskey(inputs, :lEL_Sample)
         inputs[:lEL_Sample] = false
     end
+
+    #
+    # Static condensation benchmark (Full vs Condensed Lx = RHS solve)
+    #
+    if !haskey(inputs, :lstatic_condensation)
+        inputs[:lstatic_condensation] = false
+    end
+    if !haskey(inputs, :sc_solver)
+        inputs[:sc_solver] = "cholesky"
+    end
+    if !haskey(inputs, :sc_cg_rtol)
+        inputs[:sc_cg_rtol] = 1.0e-12
+    end
+    if !haskey(inputs, :sc_cg_maxit)
+        inputs[:sc_cg_maxit] = 3000
+    end
+    if !haskey(inputs, :sc_nreps)
+        inputs[:sc_nreps] = 3
+    end
         
     #
     # DifferentialEquations.jl is used to solved the ODEs resulting from the method-of-lines

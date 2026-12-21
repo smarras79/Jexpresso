@@ -548,9 +548,9 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
         end
     end
 
-    if inputs[:lelementLearning]
+    if inputs[:lelementLearning] || inputs[:lstatic_condensation]
         #
-        # Element learning
+        # Element learning / static condensation node sets
         #
         new_matrix      = remove_arrays!(mesh.poin_in_edge, mesh.poin_in_bdy_edge)
         new_no_bdy_poin = replace_shared_values!(new_matrix, mesh.poin_in_bdy_edge)

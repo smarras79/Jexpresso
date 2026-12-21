@@ -1,0 +1,498 @@
+#---------------------------------------------------------------------------------------
+# Static condensation benchmark (standalone Lx = RHS path, 2D quadrilaterals).
+#
+# Solves  -∇²u = f,  u = g on Γ  twice on the same spectral-element space and
+# times the two solves stage by stage:
+#
+#   Full       assemble A, restrict to the free nodes O, solve A_OO u_O = f_O - A_OΓ g_Γ
+#   Condensed  eliminate the interior nodes of every element, solve the Schur
+#              system on the internal skeleton ∂O, recover the interiors
+#
+# The Condensed solve is the exact (no neural network) elementwise algorithm of
+# the element-learning module, eqs. (1.6)-(1.9) of
+# docs/ElementLearning/...-implementation.pdf:
+#
+#   (1.6a) Tie = A_oo⁻¹ A_ob          (1.6b) tie = A_oo⁻¹ f_o
+#   (1.7a) B_bb ← B_bb - A_bo Tie     (1.7b) f̂_b ← f̂_b - A_bo tie
+#   (1.4)  u_∂O = B_∂O∂O⁻¹ (f̂_∂O - B_∂OΓ g_Γ)
+#   (1.9)  u_o  = tie - Tie u_b
+#
+# It uses the element-learning node sets (mesh.Γ, mesh.∂O, mesh.∂τ, mesh.O) and
+# the element-local ordering mesh.conn (boundary nodes first, interior last).
+# Unlike elementLearning_Axb!, it carries the volume source through (1.6b) and
+# (1.7b), and it takes the local blocks from the element matrices instead of
+# from the assembled global matrix.
+#
+# Timing stages (the total is their sum):
+#   assembly      element Laplace matrices, load vector M f, global sparse matrix
+#                 (A for Full with Jexpresso's DSS_laplace_sparse, the skeleton
+#                 Schur matrix B for Condensed)
+#   condensation  local factorisations, Tie, tie, element Schur blocks (Condensed only)
+#   preparation   restriction to the free unknowns and Dirichlet lifting
+#   setup         factorisation / preconditioner construction
+#   solve         solution of the restricted system
+#   recovery      scatter to the global vector and interior recovery (1.9)
+#
+# Mesh and basis construction, validation and file output are outside the total.
+#
+# Enabled with  :lstatic_condensation => true  (plus :llinsolve, :ldss_laplace,
+# :lsparse). Options:
+#   :sc_solver    "cholesky"  sparse Cholesky (CHOLMOD)
+#                 "jacobi"    CG of Krylov.jl preconditioned with the inverse matrix diagonal
+#                 "amg"       CG of Krylov.jl preconditioned with one smoothed-aggregation
+#                             V-cycle of AlgebraicMultigrid.jl
+#   :sc_nreps     number of timed repetitions
+#   :sc_cg_rtol   relative residual tolerance of CG (default 1e-12, zero absolute tolerance)
+#   :sc_cg_maxit  maximum number of CG iterations (default 3000)
+#---------------------------------------------------------------------------------------
+
+import Krylov
+import AlgebraicMultigrid
+
+const SC_STAGES = (:assembly, :condensation, :preparation, :setup, :solve, :recovery)
+
+sc_new_timings() = Dict{Symbol,Float64}(s => 0.0 for s in SC_STAGES)
+sc_total(t)      = sum(t[s] for s in SC_STAGES)
+
+#
+# Element-local maps: for every element and every local node l of mesh.conn
+# (boundary first, interior last) the tensor index I = m + (n-1)*ngl of the same
+# node in mesh.connijk, which is how the element matrices Le are indexed.
+#
+function sc_local_maps(mesh)
+
+    ngl   = Int(mesh.ngl)
+    nelem = Int(mesh.nelem)
+    nloc  = ngl^2
+    nint  = (ngl - 2)^2
+    nbdy  = nloc - nint
+
+    perm = zeros(Int, nloc, nelem)
+    lut  = Dict{Int,Int}()
+    for iel = 1:nelem
+        empty!(lut)
+        for n = 1:ngl, m = 1:ngl
+            lut[Int(mesh.connijk[iel, m, n])] = m + (n - 1)*ngl
+        end
+        for l = 1:nloc
+            perm[l, iel] = lut[Int(mesh.conn[iel, l])]
+        end
+        # the last nint local nodes must be the tensor-interior nodes
+        for l = nbdy+1:nloc
+            I = perm[l, iel]
+            m = (I - 1) % ngl + 1
+            n = (I - 1) ÷ ngl + 1
+            (1 < m < ngl && 1 < n < ngl) ||
+                error(" static condensation: mesh.conn is not ordered boundary-first/interior-last in element $iel")
+        end
+    end
+
+    return perm, nbdy, nint
+end
+
+#
+# Element matrices and load vector (shared by Full and Condensed).
+#
+function sc_element_matrices(sem, f_nodal)
+    N  = size(sem.basis.ψ, 1) - 1
+    Q  = size(sem.basis.ψ, 2) - 1
+    Le = build_laplace_matrix(sem.mesh.SD, sem.basis.ψ, sem.basis.dψ, sem.ω,
+                              sem.mesh.nelem, sem.mesh, sem.metrics, N, Q, Float64)
+    b  = sem.matrix.M .* f_nodal
+    return Le, b
+end
+
+#
+# Linear solvers for the restricted SPD systems.
+# Returns (x, t_setup, t_solve, iterations, converged).
+#   setup: factorisation (Cholesky) / preconditioner construction (CG)
+#
+function sc_solve(solver::AbstractString, A::SparseMatrixCSC{Float64,Int}, rhs::Vector{Float64},
+                  rtol::Float64, maxit::Int)
+    if solver == "cholesky"
+        t0 = time_ns()
+        F  = cholesky(Symmetric(A))
+        t1 = time_ns()
+        x  = F \ rhs
+        t2 = time_ns()
+        return x, (t1 - t0)/1e9, (t2 - t1)/1e9, 0, true
+    elseif solver == "jacobi"
+        t0   = time_ns()
+        dinv = 1.0 ./ Vector(diag(A))
+        t1   = time_ns()
+        x, stats = Krylov.cg(A, rhs; M = Diagonal(dinv), ldiv = false,
+                             atol = 0.0, rtol = rtol, itmax = maxit)
+        t2   = time_ns()
+        return x, (t1 - t0)/1e9, (t2 - t1)/1e9, Int(stats.niter), Bool(stats.solved)
+    elseif solver == "amg"
+        # Smoothed aggregation with the report's settings: constant candidate,
+        # symmetric strength (θ = 0), standard aggregation, Jacobi prolongation
+        # smoothing (ω = 4/3), symmetric Gauss-Seidel relaxation, pseudoinverse
+        # coarse solve, V-cycle, at most 15 levels, coarse size 25.
+        AMG = AlgebraicMultigrid
+        t0  = time_ns()
+        ml  = AMG.smoothed_aggregation(A;
+                                       strength     = AMG.SymmetricStrength(0.0),
+                                       aggregate    = AMG.StandardAggregation(),
+                                       smooth       = AMG.JacobiProlongation(4.0/3.0),
+                                       presmoother  = AMG.GaussSeidel(),
+                                       postsmoother = AMG.GaussSeidel(),
+                                       max_levels   = 15,
+                                       max_coarse   = 25,
+                                       coarse_solver = AMG.Pinv)
+        P   = AMG.aspreconditioner(ml, AMG.V())
+        t1  = time_ns()
+        x, stats = Krylov.cg(A, rhs; M = P, ldiv = true,
+                             atol = 0.0, rtol = rtol, itmax = maxit)
+        t2  = time_ns()
+        return x, (t1 - t0)/1e9, (t2 - t1)/1e9, Int(stats.niter), Bool(stats.solved)
+    else
+        error(" static condensation: :sc_solver => \"$solver\" is not implemented (available: \"cholesky\", \"jacobi\", \"amg\")")
+    end
+end
+
+#
+# Full solve.
+#
+function sc_full_solve(sem, f_nodal, gΓ, solver, opts)
+
+    mesh  = sem.mesh
+    npoin = Int(mesh.npoin)
+
+    t0 = time_ns()
+    Le, b = sc_element_matrices(sem, f_nodal)
+    A     = DSS_laplace_sparse(mesh, Le)
+    t_assembly = (time_ns() - t0)/1e9
+
+    r = _sc_full_solve(A, b, mesh.O, mesh.Γ, gΓ, solver, npoin, opts.rtol, opts.maxit)
+    r.t[:assembly] = t_assembly
+
+    return (; r..., A, b)
+end
+
+function _sc_full_solve(A::SparseMatrixCSC{Float64,Int}, b::Vector{Float64}, free, Γ, gΓ::Vector{Float64},
+                        solver, npoin::Int, rtol::Float64, maxit::Int)
+
+    t = sc_new_timings()
+
+    t0 = time_ns()
+    Aff = A[free, free]
+    rhs = b[free] - A[free, Γ]*gΓ
+    t[:preparation] = (time_ns() - t0)/1e9
+
+    x, t[:setup], t[:solve], iters, converged = sc_solve(solver, Aff, rhs, rtol, maxit)
+
+    t0 = time_ns()
+    u = zeros(Float64, npoin)
+    u[free] .= x
+    u[Γ]    .= gΓ
+    t[:recovery] = (time_ns() - t0)/1e9
+
+    res = norm(Aff*x - rhs)/norm(rhs)
+
+    return (; u, t, ndof = length(free), nnzA = nnz(Aff), res, iters, converged)
+end
+
+#
+# Condensed solve.
+#
+function sc_condensed_solve(sem, f_nodal, gΓ, solver, perm, nbdy, nint, opts)
+
+    mesh = sem.mesh
+
+    t0 = time_ns()
+    Le, b = sc_element_matrices(sem, f_nodal)
+    t_assembly = (time_ns() - t0)/1e9
+
+    r = _sc_condensed_solve(Le, b, mesh.conn, mesh.∂τ, mesh.∂O, mesh.Γ, gΓ, solver, perm, nbdy, nint,
+                            Int(mesh.nelem), Int(mesh.npoin), Int(mesh.lengthΓ), opts.rtol, opts.maxit)
+    r.t[:assembly] += t_assembly
+
+    return r
+end
+
+function _sc_condensed_solve(Le::Array{Float64,5}, b::Vector{Float64}, conn, ∂τ, ∂O, Γ, gΓ::Vector{Float64},
+                             solver, perm::Matrix{Int}, nbdy::Int, nint::Int,
+                             nelem::Int, npoin::Int, lengthΓ::Int, rtol::Float64, maxit::Int)
+
+    t    = sc_new_timings()
+    nloc = nbdy + nint
+    nτ   = length(∂τ)
+    nO   = length(∂O)
+
+    # node -> position in ∂τ (the "find i′ such that TB(i′) = vb_i" lookup); index data, not timed
+    τpos = zeros(Int, npoin)
+    @inbounds for i = 1:nτ
+        τpos[∂τ[i]] = i
+    end
+
+    #
+    # Local condensation, eqs. (1.6)-(1.7) at the element level
+    #
+    t0  = time_ns()
+    Tie = zeros(Float64, nint, nbdy, nelem)   # (1.6a)
+    tie = zeros(Float64, nint, nelem)         # (1.6b)
+    Se  = zeros(Float64, nbdy, nbdy, nelem)   # A_bb - A_bo Tie
+    ge  = zeros(Float64, nbdy, nelem)         # A_bo tie
+    Aoo = zeros(Float64, nint, nint)
+    Aob = zeros(Float64, nint, nbdy)
+    @inbounds for iel = 1:nelem
+        for j = 1:nbdy
+            J = perm[j, iel]
+            for i = 1:nbdy
+                I = perm[i, iel]
+                Se[i, j, iel] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
+            end
+            for i = 1:nint
+                I = perm[nbdy + i, iel]
+                Aob[i, j] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
+            end
+        end
+        for j = 1:nint
+            J = perm[nbdy + j, iel]
+            for i = 1:nint
+                I = perm[nbdy + i, iel]
+                Aoo[i, j] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
+            end
+            tie[j, iel] = b[conn[iel, nbdy + j]]
+        end
+
+        C  = cholesky!(Symmetric(Aoo))
+        Te = @view Tie[:, :, iel]
+        te = @view tie[:, iel]
+        copyto!(Te, Aob)
+        ldiv!(C, Te)                                              # (1.6a)
+        ldiv!(C, te)                                              # (1.6b)
+        mul!(@view(Se[:, :, iel]), transpose(Aob), Te, -1.0, 1.0)  # A_bb - A_bo Tie
+        mul!(@view(ge[:, iel]), transpose(Aob), te)               # A_bo tie
+    end
+    t[:condensation] = (time_ns() - t0)/1e9
+
+    #
+    # Global skeleton system, eqs. (1.7a)-(1.7b)
+    #
+    t0 = time_ns()
+    nnzmax = nbdy*nbdy*nelem
+    Iv = Vector{Int}(undef, nnzmax)
+    Jv = Vector{Int}(undef, nnzmax)
+    Vv = Vector{Float64}(undef, nnzmax)
+    f̂  = b[∂τ]
+    k  = 0
+    @inbounds for iel = 1:nelem
+        for j = 1:nbdy
+            jτ = τpos[conn[iel, j]]
+            f̂[jτ] -= ge[j, iel]
+            for i = 1:nbdy
+                val = Se[i, j, iel]
+                if abs(val) > eps(Float64)
+                    k += 1
+                    Iv[k] = τpos[conn[iel, i]]
+                    Jv[k] = jτ
+                    Vv[k] = val
+                end
+            end
+        end
+    end
+    resize!(Iv, k); resize!(Jv, k); resize!(Vv, k)
+    B = sparse(Iv, Jv, Vv, nτ, nτ)
+    t[:assembly] = (time_ns() - t0)/1e9
+
+    #
+    # Restriction, eq. (1.4): ∂τ = [Γ; ∂O]
+    #
+    t0  = time_ns()
+    iΓ  = 1:lengthΓ
+    iO  = lengthΓ+1:nτ
+    BOO = B[iO, iO]
+    rhs = f̂[iO] - B[iO, iΓ]*gΓ
+    t[:preparation] = (time_ns() - t0)/1e9
+
+    x, t[:setup], t[:solve], iters, converged = sc_solve(solver, BOO, rhs, rtol, maxit)
+
+    #
+    # Recovery, eq. (1.9)
+    #
+    t0 = time_ns()
+    u  = zeros(Float64, npoin)
+    u[∂O] .= x
+    u[Γ]  .= gΓ
+    ub = zeros(Float64, nbdy)
+    uo = zeros(Float64, nint)
+    @inbounds for iel = 1:nelem
+        for j = 1:nbdy
+            ub[j] = u[conn[iel, j]]
+        end
+        copyto!(uo, @view(tie[:, iel]))
+        mul!(uo, @view(Tie[:, :, iel]), ub, -1.0, 1.0)
+        for i = 1:nint
+            u[conn[iel, nbdy + i]] = uo[i]
+        end
+    end
+    t[:recovery] = (time_ns() - t0)/1e9
+
+    res = norm(BOO*x - rhs)/norm(rhs)
+
+    return (; u, t, ndof = nO, nnzA = nnz(BOO), res, iters, converged)
+end
+
+#
+# Driver: validation, timed repetitions, report.
+#
+function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
+
+    mesh = sem.mesh
+    mesh.SD isa NSD_2D || error(" static condensation: only 2D quadrilateral meshes are supported")
+    inputs[:lsparse]   || error(" static condensation: requires :lsparse => true")
+
+    npoin  = Int(mesh.npoin)
+    N      = Int(mesh.ngl) - 1
+    solver = String(inputs[:sc_solver])
+    nreps  = Int(inputs[:sc_nreps])
+    opts   = (rtol  = Float64(inputs[:sc_cg_rtol]),
+              maxit = Int(inputs[:sc_cg_maxit]))
+
+    (Int(mesh.lengthΓ) + Int(mesh.length∂O) + Int(mesh.lengthIo) == npoin) ||
+        error(" static condensation: Γ, ∂O and Io do not partition the mesh nodes")
+
+    println(BLUE_FG(string(" # STATIC CONDENSATION BENCHMARK: nop = ", N, ", solver = ", solver, " .......")))
+
+    #-----------------------------------------------------
+    # Nodal source and Dirichlet data
+    #-----------------------------------------------------
+    f_nodal = zeros(Float64, npoin)
+    for ip = 1:npoin
+        f_nodal[ip] = user_source!(f_nodal[ip],
+                                   params.qp.qn[ip],
+                                   params.qp.qe[ip],
+                                   npoin,
+                                   inputs[:CL], inputs[:SOL_VARS_TYPE];
+                                   neqs=1, x=mesh.coords[1,ip], y=mesh.coords[2,ip],
+                                   xmax=mesh.xmax, xmin=mesh.xmin,
+                                   ymax=mesh.ymax, ymin=mesh.ymin)
+    end
+
+    # Jexpresso's standard Ax=b path (Dirichlet rows + sparse LU): gives g_Γ and an
+    # independent reference solution. Not timed.
+    RHSbc = sem.matrix.M .* f_nodal
+    apply_boundary_conditions_lin_solve!(sem.matrix.L,
+                                         0.0, params.qp.qe,
+                                         params.mesh.coords,
+                                         params.metrics.nx,
+                                         params.metrics.ny,
+                                         params.metrics.nz,
+                                         npoin,
+                                         params.mesh.npoin_linear,
+                                         params.mesh.poin_in_bdy_edge,
+                                         params.mesh.poin_in_bdy_face,
+                                         params.mesh.nedges_bdy,
+                                         params.mesh.nfaces_bdy,
+                                         params.mesh.ngl, params.mesh.ngr,
+                                         params.mesh.nelem_semi_inf,
+                                         params.basis.ψ, params.basis.dψ,
+                                         0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                         RHSbc, 0.0, params.ubdy,
+                                         params.mesh.connijk_lag,
+                                         params.mesh.bdy_edge_in_elem,
+                                         params.mesh.bdy_edge_type,
+                                         params.ω, qp.neqs,
+                                         params.inputs, params.AD, mesh.SD)
+    gΓ    = RHSbc[mesh.Γ]
+    u_std = sem.matrix.L \ RHSbc
+
+    perm, nbdy, nint = sc_local_maps(mesh)
+
+    #-----------------------------------------------------
+    # Timed repetitions (single-threaded BLAS; one untimed warm-up for the JIT)
+    #-----------------------------------------------------
+    nblas = BLAS.get_num_threads()
+    BLAS.set_num_threads(1)
+    full = nothing
+    cond = nothing
+    tF   = Vector{Dict{Symbol,Float64}}()
+    tC   = Vector{Dict{Symbol,Float64}}()
+    try
+        for irep = 0:nreps
+            GC.gc()
+            full = sc_full_solve(sem, f_nodal, gΓ, solver, opts)
+            GC.gc()
+            cond = sc_condensed_solve(sem, f_nodal, gΓ, solver, perm, nbdy, nint, opts)
+            if irep > 0
+                push!(tF, full.t)
+                push!(tC, cond.t)
+            end
+        end
+    finally
+        BLAS.set_num_threads(nblas)
+    end
+
+    #-----------------------------------------------------
+    # Validation (not timed)
+    #-----------------------------------------------------
+    Mw      = sem.matrix.M
+    l2(v)   = sqrt(sum(Mw .* v.^2))
+    uex     = params.qp.qe[1:npoin, 1]
+    free    = mesh.O
+    resfull = norm(full.A[free, :]*cond.u - full.b[free])/norm(full.b[free])   # recovered Condensed solution in the full system
+    pairL2  = l2(full.u - cond.u)
+    stdL2   = l2(full.u - u_std)
+    errF    = l2(full.u - uex)
+    errC    = l2(cond.u - uex)
+
+    #-----------------------------------------------------
+    # Report
+    #-----------------------------------------------------
+    mean_t(ts, s) = sum(t[s] for t in ts)/length(ts)
+    totF   = [sc_total(t) for t in tF]
+    totC   = [sc_total(t) for t in tC]
+    ratios = sort(totF ./ totC)
+    ratio  = isodd(nreps) ? ratios[(nreps + 1) ÷ 2] : (ratios[nreps ÷ 2] + ratios[nreps ÷ 2 + 1])/2
+
+    @printf(" # Free DOFs   Full/Condensed : %d / %d\n", full.ndof, cond.ndof)
+    @printf(" # nnz         Full/Condensed : %d / %d\n", full.nnzA, cond.nnzA)
+    @printf(" # %-14s %12s %12s\n", "stage [s]", "Full", "Condensed")
+    for s in SC_STAGES
+        @printf(" # %-14s %12.5f %12.5f\n", String(s), mean_t(tF, s), mean_t(tC, s))
+    end
+    @printf(" # %-14s %12.5f %12.5f\n", "total (mean)", sum(totF)/nreps, sum(totC)/nreps)
+    @printf(" # Full/Condensed total time, median of %d paired ratios: %.3f (range %.3f - %.3f)\n",
+            nreps, ratio, ratios[1], ratios[end])
+    if solver != "cholesky"
+        @printf(" # CG iterations  Full/Condensed         : %d / %d  (converged: %s / %s)\n",
+                full.iters, cond.iters, full.converged, cond.converged)
+    end
+    @printf(" # solve-system residual  Full/Condensed : %.3e / %.3e\n", full.res, cond.res)
+    @printf(" # recovered full residual (Condensed)   : %.3e\n", resfull)
+    @printf(" # L2 difference Full - Condensed        : %.3e\n", pairL2)
+    @printf(" # L2 difference Full - Jexpresso Ax=b   : %.3e\n", stdL2)
+    @printf(" # L2 error vs exact  Full/Condensed     : %.3e / %.3e\n", errF, errC)
+
+    fname = joinpath(OUTPUT_DIR, string("static_condensation_nop", N, "_", solver, ".csv"))
+    open(fname, "w") do io
+        println(io, "nop,solver,mode,rep,", join(String.(SC_STAGES), ","), ",total,ndof,nnz,iterations,converged,solve_residual,recovered_residual,pair_L2,std_L2,L2_error")
+        for (mode, ts, r, err) in (("full", tF, full, errF), ("condensed", tC, cond, errC))
+            for (irep, t) in enumerate(ts)
+                println(io, join((N, solver, mode, irep, (t[s] for s in SC_STAGES)..., sc_total(t),
+                                  r.ndof, r.nnzA, r.iters, r.converged, r.res, resfull, pairL2, stdL2, err), ","))
+            end
+        end
+    end
+    println(" # Timings written to ", fname)
+
+    println(BLUE_FG(string(" # STATIC CONDENSATION BENCHMARK ....... DONE")))
+
+    #-----------------------------------------------------
+    # Write the Condensed solution
+    #-----------------------------------------------------
+    args = (params.SD, cond.u, params.uaux, 1, 1,
+            mesh, nothing,
+            nothing, nothing,
+            0.0, 0.0, 0.0,
+            OUTPUT_DIR, inputs,
+            params.qp.qvars,
+            params.qp.qoutvars,
+            inputs[:outformat])
+
+    write_output(args...; nvar=params.qp.neqs, qexact=params.qp.qe)
+
+    return nothing
+end

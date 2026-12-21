@@ -317,6 +317,8 @@ function driver(nparts,
         if (inputs[:backend] == CPU())
             if inputs[:lelementLearning]
                 element_learning_linsolve!(sem, params, qp, inputs, OUTPUT_DIR, TFloat, rank)
+            elseif inputs[:lstatic_condensation]
+                static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
             else
                 standard_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
             end
