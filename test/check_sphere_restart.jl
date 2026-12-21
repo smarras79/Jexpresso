@@ -1,4 +1,5 @@
 # julia --project=. test/check_sphere_restart.jl [--amr] continuous4 restart1 restart4 restart8
+# julia --project=. test/check_sphere_restart.jl --jacc cpu1 gpu1 gpu2
 using Test, Printf
 using Jexpresso: _sphere_pieces, read_vtu_point_data, read_vtu_cell_data, _vtu_connectivity
 
@@ -9,7 +10,7 @@ const adaptive = !isempty(ARGS) && first(ARGS) == "--amr"
 forest(dir, i) = joinpath(dir, i == 0 ? "sphere_grid_ho.p4est" : @sprintf("sphere_%04d.p4est", i))
 
 # Compare by global element and VTK corner, independent of the reader's node map.
-function frame(dir, index, ranks, step)
+function frame(dir, index, ranks, step; dt=100.0, viscosity=false)
     files = _sphere_pieces(dir, index)
     @test length(files) == ranks
     nelem = sum(last(read_vtu_cell_data(file, String[])) for file in files) ÷ 16
@@ -20,15 +21,16 @@ function frame(dir, index, ranks, step)
         @test nelem == 26968
     end
     seen = falses(nelem)
-    out = Array{Float64}(undef, 25, nelem, 3 + length(fields))
+    names = viscosity ? [fields; "mu_dsgs"] : fields
+    out = Array{Float64}(undef, 25, nelem, 3 + length(names))
     for file in files
         meta, _ = read_vtu_point_data(file, ["TimeValue","restart_nparts","restart_nop",
                                             "dsgs_nhist","dsgs_dt"]; field_data=true)
-        @test only(meta["TimeValue"]) == 100step
+        @test only(meta["TimeValue"]) == dt*step
         @test only(meta["restart_nparts"]) == ranks
         @test only(meta["restart_nop"]) == 4
         @test only(meta["dsgs_nhist"]) == step + 1
-        @test only(meta["dsgs_dt"]) == 100.0
+        @test only(meta["dsgs_dt"]) == dt
         c, nc = read_vtu_cell_data(file, ["gel_id"])
         gids = Int.(c["gel_id"][1:16:end])
         @test repeat(gids; inner=16) == c["gel_id"]
@@ -37,13 +39,13 @@ function frame(dir, index, ranks, step)
         conn = reshape(_vtu_connectivity(file, 4nc), 4, 16, :) .+ 1
         # First corners, east edge, north edge, then the far corner.
         nodes = vcat(conn[1,:,:], conn[2,4:4:16,:], conn[4,13:16,:], conn[3,16:16,:])
-        data, n = read_vtu_point_data(file, [fields; "__coords__"])
+        data, n = read_vtu_point_data(file, [names; "__coords__"])
         @test sort!(unique(vec(nodes))) == 1:n
         xyz = reshape(data["__coords__"], 3, :)
         for d in 1:3
             out[:,gids,d] = xyz[d,nodes]
         end
-        for (v,k) in enumerate(fields)
+        for (v,k) in enumerate(names)
             out[:,gids,v+3] = data[k][nodes]
         end
     end
@@ -88,6 +90,34 @@ function compare(dirs)
     end
 end
 
-@testset "North Atlantic shell restart" begin
-    compare(adaptive ? ARGS[2:end] : ARGS)
+function compare_jacc(dirs)
+    length(dirs) == 3 || error("Expected cpu1 gpu1 gpu2 output directories")
+    for i in 0:4
+        ref = frame(dirs[1], i, 1, 25i; dt=500.0, viscosity=i > 0)
+        for (rank_count, dir) in enumerate(dirs[2:3])
+            trial = frame(dir, i, rank_count, 25i; dt=500.0, viscosity=i > 0)
+            err = [maximum(abs, view(trial,:,:,k) .- view(ref,:,:,k)) for k in axes(ref,3)]
+            println("frame=$i GPUs=$rank_count max |Δh|=$(err[8]) max |Δvelocity|=$(maximum(err[9:11])) max |Δq|=$(maximum(err[4:7])) max |Δhistory|=$(maximum(err[12:19]))")
+            @test maximum(err[1:3]) < 1e-6
+            @test maximum(err[4:7]) < 1e-10
+            @test err[8] < 1e-8
+            @test maximum(err[9:11]) < 1e-10
+            @test maximum(err[12:19]) < 1e-10
+            if i > 0
+                @test maximum(abs, @view trial[:,:,9:11]) > 0
+                @test err[20] < 1e-8
+                @test maximum(@view trial[:,:,20]) > 0
+            end
+        end
+    end
+end
+
+if !isempty(ARGS) && first(ARGS) == "--jacc"
+    @testset "North Atlantic fixed-grid JACC" begin
+        compare_jacc(ARGS[2:end])
+    end
+else
+    @testset "North Atlantic shell restart" begin
+        compare(adaptive ? ARGS[2:end] : ARGS)
+    end
 end

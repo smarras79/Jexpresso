@@ -21,3 +21,8 @@ function user_source!(S, q, qe, npoin::TInt, cl::CL, svt::TOTAL;
     S[4] -= ATLANTIC_DRAG*q[4]
     return nothing
 end
+
+@inline function user_source_gpu(q, qe, x, y, z, constants, lpert)
+    a, b, c, d = AtlanticShell.user_source_gpu(q, qe, x, y, z, constants, lpert)
+    return a, b - ATLANTIC_DRAG*q[2], c - ATLANTIC_DRAG*q[3], d - ATLANTIC_DRAG*q[4]
+end

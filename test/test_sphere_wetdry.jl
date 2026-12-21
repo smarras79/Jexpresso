@@ -7,6 +7,31 @@ using Jexpresso
 
 MPI.Initialized() || MPI.Init()
 
+if "--jacc" in ARGS
+    import CUDA, JACC
+    CUDA.allowscalar(false)
+    Jexpresso._sphere_bind_device!()
+
+    @testset "fixed-order JACC partial reductions" begin
+        # Exercise a short last group and reuse the buffers with different statistics.
+        n = 2051
+        r = Jexpresso._sphere_jacc_reductions(Float64, n)
+        data = [Float64(mod(i * j, 211) - 105) for i in 1:n, j in 1:5]
+        copyto!(r.work, data)
+        rows = size(r.partial, 1)
+        @test rows < n && n % rows != 0
+        for ops in ((max, max, +, +, +), (+, +, min, min), (min, +, +, +), (max, max))
+            JACC.parallel_for(r.fold, rows, Jexpresso._sphere_fold_partials!, r.partial, r.work, ops)
+            JACC.synchronize()
+            copyto!(r.host, r.partial)
+            for (j, op) in enumerate(ops)
+                expected = [reduce(op, @view data[k:rows:end,j]) for k in 1:rows]
+                @test r.host[:,j] == expected
+            end
+        end
+    end
+end
+
 @testset "spherical conservative wet/dry limiter" begin
     g = 0.015
     hmin = 1.0e-3
@@ -62,7 +87,7 @@ end
     end
     mesh = (npoin=15, nelem=2, ngl=ngl, connijk=connijk, gip2owner=zeros(Int, 15))
     metrics = (M=M, Minv=1 ./ M, ω=ω, Je=Je)
-    sp = (acc=zeros(15, 4), dss=nothing)
+    sp = (acc=zeros(15, 4), dss=nothing, nc=nothing)
     inputs = Dict{Symbol,Any}(:swe_limiter => "conservative", :swe_hmin => hmin,
                               :swe_limiter_froude => 2.0,
                               :swe_conserve_volume => true, :sphere_gravity => g)
@@ -89,6 +114,30 @@ end
     speed = [sqrt(sum(abs2, u[ip,2:4]))/u[ip,1] for ip in 1:15]
     @test maximum(speed) <= 0.1 + 2*sqrt(g*10.0)
     @test all(iszero, u[:,5])
+
+    if "--jacc" in ARGS
+        upload = Jexpresso._sphere_upload
+        c = (; n=15, ng=ngl, conn=upload(connijk), Je=upload(Je), ω=upload(ω),
+             mass=upload(M), invmass=upload(metrics.Minv), owner=upload(mesh.gip2owner),
+             p2e=map(upload, Jexpresso._jacc_build_p2e(connijk, 15, 2, ngl)),
+             exchange=nothing, elem=JACC.zeros(Float64, 2, ngl, ngl, 4),
+             correction=JACC.zeros(Float64, 15, 4), nodes=Jexpresso._sphere_launch(),
+             reductions=Jexpresso._sphere_jacc_reductions(Float64, 15),
+             crd=JACC.zeros(Float64, 3, 15), wn=JACC.zeros(Float64, 3, 15),
+             corner=upload(fill(false,15)))
+        for strategy in ("conservative", "clip")
+            opts = merge(inputs, Dict(:swe_limiter => strategy))
+            wet = Jexpresso.build_sphere_wetdry(opts, Float64; verbose=false)
+            expected = copy(before)
+            Jexpresso.sphere_wetdry_limit!(expected, deepcopy(wet), mesh, metrics, 0.0, sp)
+            host = (; wetdry=wet, dsgs=(rank=0,), lproject=false,
+                    driftmax=Ref(0.0), walls=(removed=Ref(0.0),))
+            state = upload(before)
+            Jexpresso._sphere_stage_limiter!(state, nothing, Jexpresso.St_sphere_jacc(host,c), 0.0)
+            @test Array(state) ≈ expected atol=1e-13 rtol=0
+            @test strategy == "conservative" ? wet.limited_elems == 2 : wet.corrected_nodes == 1
+        end
+    end
 
     # Applying it again still conserves and keeps the floor. (It may contract a
     # little more: the element means, and with them the velocity bounds, moved.)

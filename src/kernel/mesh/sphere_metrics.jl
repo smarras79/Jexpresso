@@ -824,7 +824,13 @@ function _project_momentum_kernel!(u::AbstractMatrix{TF}, crd::AbstractMatrix{TF
     dmax = zero(TF)
 
     @inbounds for ip = 1:npoin
+        dmax = max(dmax, _sphere_project_node!(ip, u, crd, ivar))
+    end
+    return dmax
+end
 
+@inline function _sphere_project_node!(ip, u, crd, ivar)
+    @inbounds begin
         x, y, z = crd[1, ip], crd[2, ip], crd[3, ip]
         r2      = x*x + y*y + z*z
 
@@ -840,10 +846,8 @@ function _project_momentum_kernel!(u::AbstractMatrix{TF}, crd::AbstractMatrix{TF
         u[ip, ivar+1] = my + μ*y
         u[ip, ivar+2] = mz + μ*z
 
-        dmax = max(dmax, abs(mdotx)/sqrt(r2))
+        return abs(mdotx)/sqrt(r2)
     end
-
-    return dmax
 end
 
 """

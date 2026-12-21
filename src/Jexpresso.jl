@@ -31,6 +31,7 @@ if ccall(:jl_generating_output, Cint, ()) == 0
     MPI.Init()
 end
 using KernelAbstractions
+import JACC
 # PERF: the following five `using`s eagerly load big package binaries
 # on every MPI rank (Revise ~150 MB, BenchmarkTools, SnoopCompile,
 # UnicodePlots, Geodesy) and were not referenced anywhere in the source
@@ -279,6 +280,8 @@ include(joinpath( "kernel", "rom", "pod.jl"))
 include(joinpath( "kernel", "solvers", "sphere_walls.jl"))
 include(joinpath( "kernel", "solvers", "sphere_time_loop.jl"))
 include(joinpath( "kernel", "solvers", "sphere_amr.jl"))
+include(joinpath("kernel", "operators", "sphere_rhs_jacc.jl"))
+include(joinpath("kernel", "solvers", "sphere_jacc.jl"))
 
 include(joinpath("kernel", "operators", "Axb_rad_mpi.jl"))
 

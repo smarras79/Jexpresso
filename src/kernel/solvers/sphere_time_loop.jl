@@ -287,12 +287,9 @@ end
 # counted (`mean below floor` on the wet/dry line) and left to the clip floor
 # that follows, as the MHD limiter leaves its own to cpos_floor!.
 #---------------------------------------------------------------------------------
-function _sphere_cpos_elements!(A::AbstractMatrix{T}, u::AbstractMatrix{T},
-                                connijk, ω, Je, nelem::Int, ngl::Int,
-                                φmin::T, Fr::T) where {T}
+@inline function _sphere_cpos_factors(ie, u, connijk, ω, Je, ngl, φmin::T, Fr) where {T}
     s = T(64)
-    nlim = 0; nfail = 0; θφmin = one(T); θumin = one(T)
-    @inbounds for ie = 1:nelem
+    @inbounds begin
         W = zero(T); Sφ = zero(T); S1 = zero(T); S2 = zero(T); S3 = zero(T)
         φlo = T(Inf); R = zero(T)
         for j = 1:ngl, i = 1:ngl
@@ -304,8 +301,7 @@ function _sphere_cpos_elements!(A::AbstractMatrix{T}, u::AbstractMatrix{T},
         end
         φ̄ = Sφ/W; m̄1 = S1/W; m̄2 = S2/W; m̄3 = S3/W
         if !(isfinite(φ̄) && φ̄ > zero(T))
-            nfail += 1
-            continue
+            return false, one(T), one(T), φ̄, m̄1, m̄2, m̄3
         end
         # the floor the element is contracted to, a roundoff above the one that
         # triggers it, so the assembled node does not land a bit below φ_min
@@ -313,8 +309,7 @@ function _sphere_cpos_elements!(A::AbstractMatrix{T}, u::AbstractMatrix{T},
         θφ  = one(T)
         if φlo < φmin
             if !(φ̄ > φfl)
-                nfail += 1
-                continue
+                return false, one(T), one(T), φ̄, m̄1, m̄2, m̄3
             end
             θφ = clamp((φ̄ - φfl)/(φ̄ - φlo), zero(T), one(T))
         end
@@ -335,6 +330,20 @@ function _sphere_cpos_elements!(A::AbstractMatrix{T}, u::AbstractMatrix{T},
             D = sqrt(max(b*b - 4*a*c, zero(T)))
             t = 2c/(D - b)
             θu = min(θu, (isfinite(t) && t >= zero(T)) ? min(t, one(T)) : zero(T))
+        end
+    end
+    return true, θφ, θu, φ̄, m̄1, m̄2, m̄3
+end
+
+function _sphere_cpos_elements!(A::AbstractMatrix{T}, u::AbstractMatrix{T},
+                                connijk, ω, Je, nelem::Int, ngl::Int,
+                                φmin::T, Fr::T) where {T}
+    nlim = 0; nfail = 0; θφmin = one(T); θumin = one(T)
+    @inbounds for ie = 1:nelem
+        ok, θφ, θu, φ̄, m̄1, m̄2, m̄3 = _sphere_cpos_factors(ie, u, connijk, ω, Je, ngl, φmin, Fr)
+        if !ok
+            nfail += 1
+            continue
         end
         (θφ < one(T) || θu < one(T)) || continue
         nlim += 1
@@ -707,9 +716,11 @@ function (due::St_sphere_monitor_due)(u, t, integrator)
            pod_due(mon.pod, t, integrator.dt)
 end
 
+_sphere_monitor_state!(mon, u, ::St_sphere_ode_params) = u
+
 function (mon::St_sphere_monitor)(integrator)
 
-    u     = integrator.u
+    u     = _sphere_monitor_state!(mon, integrator.u, integrator.p)
     t     = integrator.t
     istep = integrator.stats.naccept
 
@@ -771,7 +782,8 @@ function (mon::St_sphere_monitor)(integrator)
         extra = mon.dsgs === nothing ? ("vorticity" => mon.ζ,) :
                 ("vorticity" => mon.ζ,
                  "mu_dsgs" => sphere_dsgs_nodal!(mon.dsgs, mon.mesh.connijk,
-                                                 Int(mon.mesh.nelem), Int(mon.mesh.ngl)))
+                                                 Int(mon.mesh.nelem), Int(mon.mesh.ngl),
+                                                 mon.sp.dss1))
         _sphere_write!(mon.q, mon.mesh, mon.inputs, mon.OUTPUT_DIR, mon.iout, t, mon.SVT;
                        verbose = mon.verbose, extra = extra, dsgs = mon.dsgs)
         mon.tnext += mon.outdt
@@ -1018,8 +1030,12 @@ function _sphere_march!(mesh::St_mesh,
     cb = DiscreteCallback(St_sphere_monitor_due(monitor), monitor;
                           save_positions = (false, false))
 
-    prob = ODEProblem{true, FullSpecialize}(_sphere_ode_rhs!,
-                                            copy(q.qn), (t, tend), params)
+    u0, ode_params = if get(inputs, :ljacc, false)
+        _sphere_jacc_setup(params, q.qn, inputs)
+    else
+        copy(q.qn), params
+    end
+    prob = ODEProblem{true, FullSpecialize}(_sphere_ode_rhs!, u0, (t, tend), ode_params)
 
     solution = solve(prob, alg;
                      dt             = Δt,
