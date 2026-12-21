@@ -54,7 +54,9 @@ using Jexpresso
 using Jexpresso: mod_mesh_mesh_driver, build_sphere_metrics, build_sphere_params,
                  build_sphere_forcing, sphere_forcing_step!, sphere_forcing_apply!,
                  sphere_relative_vorticity!, _forcing_stream_kernel!
-using PartitionedArrays, MPI, Printf
+using MPI, Printf
+
+MPI.Initialized() || MPI.Init()
 
 @eval Jexpresso begin
     parsed_equations           = "ShallowWater"
@@ -84,7 +86,7 @@ inputs = Dict{Symbol,Any}(
 Jexpresso.mod_inputs_user_inputs!(inputs, 1)
 
 const R = Ref{Any}()
-with_mpi() do distribute
+let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
     nparts  = MPI.Comm_size(MPI.COMM_WORLD)
     m, _    = mod_mesh_mesh_driver(inputs, nparts, distribute)
     mt      = build_sphere_metrics(m, inputs; verbose = false)

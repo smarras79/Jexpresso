@@ -9,8 +9,11 @@ The full `Pkg.test()` run also measures shallow-water wave speed and runs
 [`ci_amr.jl`](ci_amr.jl). The latter checks restart scheduling and
 repartitioning on synthetic snapshots, then runs the geometry and adaptive
 time-step tests with one and four ranks. It uses `MPI.mpiexec()` and checks
-the actual communicator size. Long 3D restart trajectories are separate
-experiments. Run the short checks with `julia --project=. test/ci_amr.jl`.
+the actual communicator size. Run these short checks with
+`julia --project=. test/ci_amr.jl`. The separate
+[3D restart regressions](../docs/amr_setup.md#full-3d-restart-regressions)
+use the original problem meshes and compare a four-rank run against
+one- and eight-rank restarts.
 
 ### JeGeom checkout
 

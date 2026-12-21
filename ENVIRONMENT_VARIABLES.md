@@ -212,11 +212,9 @@ test, so you rarely set it by hand.
 
 ### `JEXPRESSO_PREFETCHED_MESH_CACHE` and `JEXPRESSO_PREFETCHED_SEM_CACHE`
 
-These are *not* shell environment variables — they are Julia-level
-`Ref`s set by `je_prefetch_caches!` during the coupling handshake to
-ship pre-loaded mesh / SEM-preprocess caches into the `with_mpi`
-block. Listed here so a `grep` for `JEXPRESSO_` finds them, but
-nothing about them is settable from outside Julia.
+During the coupling handshake, `je_prefetch_caches!` stores the mesh and
+SEM preprocessing data in these Julia `Ref`s for the driver to reuse.
+They are internal to Julia and cannot be set from the shell.
 
 ---
 
@@ -282,7 +280,7 @@ before `ONNXRunTime.load_inference`:
 |---------------------------|--------|------------------------------------------------------|
 | `OMP_NUM_THREADS`         | `1`    | Prevent oversubscription when MPI ranks share cores. |
 | `ORT_NUM_THREADS`         | `1`    | Same, for the ONNXRunTime inference session.         |
-| `OPENBLAS_NUM_THREADS`    | `1`    | Same, for the BLAS inside Gridap / LinearAlgebra.    |
+| `OPENBLAS_NUM_THREADS`    | `1`    | Limit OpenBLAS to one thread per MPI process.        |
 
 These are written to `ENV[...]` rather than read from it; they
 override whatever the user had configured, and unlike `FI_PROVIDER`

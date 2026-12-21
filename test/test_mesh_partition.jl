@@ -44,8 +44,10 @@ using Test
 using Jexpresso
 using Jexpresso: mod_mesh_mesh_driver, build_sphere_metrics, build_sphere_walls,
                  build_sphere_params, sphere_rhs!, sphere_filter!
-using PartitionedArrays, MPI
+using MPI
 using Printf
+
+MPI.Initialized() || MPI.Init()
 
 const CASE_MSH = joinpath(@__DIR__, "..", "problems", "ShallowWater", "NorthAtlanticTsunami",
                           "north_atlantic_100km.msh")
@@ -248,7 +250,7 @@ function discretize(lxy::Bool, nparts, distribute, comm)
 end
 
 
-with_mpi() do distribute
+let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
 
     comm   = MPI.COMM_WORLD
     rank   = MPI.Comm_rank(comm)

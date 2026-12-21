@@ -63,8 +63,10 @@ using Jexpresso: mod_mesh_mesh_driver, build_sphere_metrics,
                  pod_project, pod_reconstruct, pod_truncation_error,
                  pod_rank_for_energy, pod_save, pod_load,
                  equirectangular_raster, St_pod
-using PartitionedArrays, MPI
+using MPI
 using Printf
+
+MPI.Initialized() || MPI.Init()
 
 const CASE_MSH = joinpath(@__DIR__, "..", "problems", "ShallowWater", "SWsphere",
                           "cubed_sphere.msh")
@@ -141,7 +143,7 @@ end
 
 isfile(CASE_MSH) || error("missing $CASE_MSH — it ships with the SWsphere case")
 
-with_mpi() do distribute
+let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
 
     comm   = MPI.COMM_WORLD
     rank   = MPI.Comm_rank(comm)
@@ -323,11 +325,11 @@ with_mpi() do distribute
         for k = 1:P.nsnap
             qk = pod_reconstruct(P, P.a[k,:])
             @test maximum(abs, qk[:,1] .- rec.X[1][:,1,k]) < 1e-9
+
+            # The area-weighted coefficients scale with the sphere radius.
+            aproj = pod_project(P, w, rec.X[1][:,:,k]; reducer! = reduce_sum!)
+            @test aproj ≈ P.a[k,:] rtol=64eps(Float64)
         end
-        # …and the reduced coordinates are the projections, once the inner
-        # product has been completed across ranks
-        aproj = pod_project(P, w, rec.X[1][:,:,3]; reducer! = reduce_sum!)
-        @test maximum(abs, aproj .- P.a[3,:]) < 1e-9
 
         #-------------------------------------------------------------------------
         # (4) the partition must not show
@@ -470,4 +472,4 @@ with_mpi() do distribute
 
 end # testset
 
-end # with_mpi
+end

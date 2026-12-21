@@ -57,7 +57,9 @@ The Jexpresso core team uses Claude whereas some external developers have been s
   - [Non-hydrostatic mountain waves: comparison against WRF](#non-hydrostatic-mountain-waves-comparison-against-wrf)
 
 # Installation:
-Follow the instructins in [INSTALL.md](INSTALL.md)
+Follow the [installation guide](INSTALL.md) to set up Jexpresso with
+[JeGeom.jl](https://github.com/Jexpresso/JeGeom.jl) and the sample meshes.
+See the [AMR guide](docs/amr_setup.md) for refinement and restart examples.
 
 Run into trouble? Check the [FAQ.md](FAQ.md) for common installation and run errors.
 

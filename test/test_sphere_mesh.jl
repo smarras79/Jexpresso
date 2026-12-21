@@ -12,9 +12,8 @@
 #
 #   1. MSH 4.1 WITH PARAMETRIC NODES loads.  gmsh writes `x y z u v` for nodes
 #      that sit on a CAD surface — which is every node of a cubed sphere built
-#      with `In Sphere {1}`. The hand-rolled parser this replaced rejected
-#      those files outright ("MSH 4.1 files with parametric nodes are not
-#      supported"). GridapGmsh reads them because it *is* gmsh.
+#      with `In Sphere {1}`. The reader must keep the three
+#      physical coordinates and skip the surface parameters.
 #
 #   2. The node count is EXACT and nothing is duplicated.  On a closed shell
 #      every edge is interior and shared by exactly two elements, so
@@ -36,7 +35,9 @@
 using Test
 using Jexpresso
 using Jexpresso: mod_mesh_mesh_driver
-using PartitionedArrays, MPI
+using MPI
+
+MPI.Initialized() || MPI.Init()
 
 const CASE_MSH = joinpath(@__DIR__, "..", "problems", "ShallowWater", "SWsphere",
                           "cubed_sphere.msh")
@@ -114,7 +115,7 @@ end
     f41, nlin_expected, nelem_expected =
         msh22_to_msh41_parametric(CASE_MSH, joinpath(tmp, "cubed_sphere_41.msh"))
 
-    with_mpi() do distribute
+    let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
         for (label, fname) in (("MSH 2.2", CASE_MSH), ("MSH 4.1 parametric", f41))
             for nop in (2, 4, 5)
                 @testset "$label nop=$nop" begin
@@ -178,7 +179,9 @@ end
                     shell_inputs(flat, 4; lspherical = false),
                     1, distribute)
                 @test mesh.lmanifold == false
-                @test size(mesh.coords, 1) == 2      # no third row on a flat grid
+                @test mesh.nsd == 2
+                @test size(mesh.coords) == (3, mesh.npoin)
+                @test all(iszero, mesh.coords[3, :])
             end
         end
     end

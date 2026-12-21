@@ -1,7 +1,7 @@
 # Run from the repository root:
 # julia --project=. test/test_shallow_water_restart.jl
 # Also supports mpiexec -n 2 with the same command.
-using Test, Jexpresso, MPI, PartitionedArrays
+using Test, Jexpresso, MPI
 
 const CASE_DIR = joinpath(@__DIR__, "..", "problems", "ShallowWater", "ReducedGravityDSGS")
 @eval Jexpresso begin
@@ -14,16 +14,19 @@ for file in ("user_inputs.jl", "initialize.jl", "user_flux.jl", "user_source.jl"
              "user_bc.jl", "user_primitives.jl")
     Base.include(Jexpresso, joinpath(CASE_DIR, file))
 end
-MPI.Init()
+MPI.Initialized() || MPI.Init()
 const comm = MPI.COMM_WORLD
 const rank = MPI.Comm_rank(comm)
 const root = MPI.bcast(rank == 0 ? mktempdir(; prefix="swe_restart_test_") : "", 0, comm)
 
 function deck(directory; restart=false, checkpoint=joinpath(directory, "restart"), tend=2400.0, outformat="hdf5")
     inputs = Jexpresso.user_inputs()
+    # Only read snapshots produced by this test.
+    delete!(inputs, :restart_vtk_iout)
+    delete!(inputs, :restart_vtk_input_dir)
     merge!(inputs, Dict(
-        :nop => 2, :tend => tend, :diagnostics_at_times => [0.0, 1200.0, 2400.0],
-        :output_dir => directory, :lrestart => restart,
+        :nop => 2, :Δt => 300.0, :tend => tend, :diagnostics_at_times => [0.0, 1200.0, 2400.0],
+        :output_dir => directory, :lrestart => restart, :lrestart_vtk => false,
         :restart_time => 1200.0, :restart_input_file_path => checkpoint,
         :restart_output_file_path => joinpath(directory, "restart"),
         :outformat => outformat, :lwrite_initial => false,
@@ -37,7 +40,7 @@ function deck(directory; restart=false, checkpoint=joinpath(directory, "restart"
 end
 
 @testset "ReducedGravityDSGS HDF5 and VTK restart" begin
-    with_mpi() do distribute
+    let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
         continuous = deck(joinpath(root, "continuous"))
         sem, model = Jexpresso.sem_setup(continuous, MPI.Comm_size(comm), distribute)
         function run(inputs)
