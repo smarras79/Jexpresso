@@ -89,6 +89,7 @@ ILUZero = "0.2.0"
 IncompleteLU = "0.2.1"
 JACC = "1.0.0"
 Jansson_jll = "2.14.1"
+JeGeom = "0.1"
 KrylovPreconditioners = "0.3.7"
 LinearOperators = "2.13.0"
 LinearSolve = "3.72.0"
@@ -124,7 +125,6 @@ julia = "1.11.5"
 #   ArgumentError: Package Test not found in current path
 # Everything else the suite needs (HDF5) is a regular dependency above.
 [extras]
-P4est = "7d669430-f675-4ae7-b43e-fab78ec5a902"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]

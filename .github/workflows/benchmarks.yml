@@ -102,6 +102,7 @@ jobs:
 
       - uses: julia-actions/cache@v2
 
+      - uses: ./.github/actions/setup-jegeom
       - uses: julia-actions/julia-buildpkg@v1
 
       - name: Simulate

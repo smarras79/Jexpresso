@@ -1,25 +1,27 @@
 # The Jexpresso CI test suite
 
-Everything CI runs is declared in **one file**: [`test/ci_cases.jl`](ci_cases.jl).
-No workflow file ever has to change — the GitHub Actions job matrices are
-generated from that registry. And you do not edit it by hand either: adding a
-test to CI is one command,
-`julia --project=. test/generate_ci_ref.jl <EQS>/<CASE>`
-([details below](#add-a-new-test-to-ci)).
+[`test/ci_cases.jl`](ci_cases.jl) lists the HDF5 regression cases.
+Run `julia test/ci_cases.jl list` to see the current set. Each case has a
+deck in `test/CI-runs/` and a reference solution in `test/CI-ref/`.
+See [Add a new test to CI](#add-a-new-test-to-ci) to register another case.
 
-The suite currently contains:
+The full `Pkg.test()` run also measures shallow-water wave speed and runs
+[`ci_amr.jl`](ci_amr.jl). The latter checks restart scheduling and
+repartitioning on synthetic snapshots, then runs the geometry and adaptive
+time-step tests with one and four ranks. It uses `MPI.mpiexec()` and checks
+the actual communicator size. Long 3D restart trajectories are separate
+experiments. Run the short checks with `julia --project=. test/ci_amr.jl`.
 
-| Case | Dim | Timeout | Tolerance | VTK check |
-|---|---|---|---|---|
-| `CompEuler/theta` | 2D | 40 min | `atol = 1e-5` | off |
-| `CompEuler/sod1d` | 1D | 10 min | `atol = 1e-5` | n/a (1D has no VTK writer) |
-| `AdvDiff/Wave_Train` | 1D | 10 min | `atol = 1e-5` | n/a (1D has no VTK writer) |
+### JeGeom checkout
 
-The other cases that used to be in the suite are listed, commented out, at the
-bottom of `CI_CASES` in `test/ci_cases.jl`. Re-enabling one is uncommenting its
-line and running `test/generate_ci_ref.jl` for it — that recreates the CI deck
-from `problems/` if it is no longer under `test/CI-runs/`, and generates the
-reference solution.
+CI, benchmarks, reference generation and documentation use the
+[shared setup action](../.github/actions/setup-jegeom/action.yml) to check out
+[JeGeom.jl](https://github.com/Jexpresso/JeGeom.jl) at a fixed commit.
+Update the full commit SHA in the action's `ref` to change the revision
+for all four workflows. For local runs, follow the
+[installation guide](../INSTALL.md).
+
+The registry and standalone POD tests run without this checkout.
 
 ### A reference nobody runs against is an error
 
@@ -27,7 +29,7 @@ reference solution.
 no failure, no warning, no line in the test summary — and committing its
 reference solution does not change that. So the dangerous state is not a
 missing reference, it is a **present reference with no registry entry**: the
-deck, the golden files and this table all say the case is covered, and CI
+deck and the golden files all say the case is covered, and CI
 reports "all passed" without ever having evaluated it. That is exactly what
 happened to `CompEuler/sod1d`, disabled in place ("commented out sod1d for
 now") while its reference stayed committed, so a deliberately broken 1D RHS

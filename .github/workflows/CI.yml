@@ -3,7 +3,8 @@
 #
 # Runs `Pkg.test()`, i.e. test/runtests.jl, which runs every case registered
 # in test/ci_cases.jl with CI_MODE=true and compares the HDF5 output against
-# the reference solution in test/CI-ref/.
+# the reference solution in test/CI-ref/. The full suite also checks AMR,
+# adaptive MPI time steps and shallow-water wave speed.
 #
 # To add a case to this workflow, add one line to test/ci_cases.jl.
 # Nothing in this file has to change.
@@ -79,6 +80,7 @@ jobs:
       # Caches ~/.julia/artifacts, packages and the precompile cache, keyed
       # on Project.toml/Manifest.toml.
       - uses: julia-actions/cache@v2
+      - uses: ./.github/actions/setup-jegeom
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
         with:

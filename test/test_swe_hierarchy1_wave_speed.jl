@@ -1,6 +1,6 @@
 # Gaussian-bell propagation-speed regression for SWE_Hierarchy_1.
 # Run from the repository root, normally through test/runtests.jl.
-using Test, Jexpresso, MPI, PartitionedArrays
+using Test, Jexpresso, MPI
 
 const CASE_DIR = joinpath(@__DIR__, "..", "problems", "ShallowWater", "SWE_Hierarchy_1")
 include(joinpath(CASE_DIR, "wave_speed_analysis.jl"))
@@ -18,7 +18,7 @@ for file in ("user_inputs.jl", "user_flux.jl", "user_source.jl", "user_bc.jl",
     Base.include(Jexpresso, joinpath(CASE_DIR, file))
 end
 
-MPI.Init()
+MPI.Initialized() || MPI.Init()
 const comm = MPI.COMM_WORLD
 const rank = MPI.Comm_rank(comm)
 const project_root = normpath(joinpath(@__DIR__, ".."))
@@ -43,7 +43,7 @@ end
 
 @testset "SWE_Hierarchy_1 cross-section wave speed" begin
     cd(project_root) do
-        with_mpi() do distribute
+        let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
             inputs = Jexpresso.user_inputs()
             merge!(inputs, Dict(
                 :tend => last(SAMPLE_TIMES),
