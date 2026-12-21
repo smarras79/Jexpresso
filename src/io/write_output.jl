@@ -885,6 +885,7 @@ function write_vtk_sphere_grid(mesh::St_mesh,
                                q       = nothing,
                                extra   = nothing,
                                time    = nothing,
+                               dsgs    = nothing,
                                verbose = true)
 
     if !isdir(OUTPUT_DIR)
@@ -955,6 +956,10 @@ function write_vtk_sphere_grid(mesh::St_mesh,
     if time !== nothing
         vtkf["TimeValue", VTKFieldData()] = Float64(time)
         vtkf["restart_nparts", VTKFieldData()] = Float64(nparts)
+        vtkf["restart_nop", VTKFieldData()] = Float64(ngl - 1)
+        vtkf["gel_id", VTKCellData()] = repeat(Float64.(mesh.el2gel); inner=(ngl - 1)^2)
+        vtkf["ad_lvl", VTKCellData()] = repeat(Float64.(mesh.ad_lvl); inner=(ngl - 1)^2)
+        dsgs === nothing || _write_sphere_history!(vtkf, dsgs)
     end
 
     # The GLOBAL node number, not the local one: across a panel seam — or a
@@ -1215,14 +1220,14 @@ end
 
 function _vtu_header(filename)
     raw_start, hdr = open(filename, "r") do f
-        buf    = read(f, 8192)
-        needle = codeunits("<AppendedData")
-        idx    = findfirst(needle, buf)
-        idx === nothing && error("No <AppendedData> section in $filename")
-        gt  = findnext(==(UInt8('>')), buf, last(idx))
-        pos = findnext(==(UInt8('_')), buf, gt)
-        pos === nothing && error("No '_' marker after <AppendedData> in $filename")
-        pos, String(buf[1:gt-1])
+        # Restart history can make the XML header longer than a single block.
+        header = readuntil(f, "<AppendedData")
+        eof(f) && error("No <AppendedData> section in $filename")
+        skipchars(isspace, f)
+        readuntil(f, '>')
+        skipchars(isspace, f)
+        read(f, UInt8) == UInt8('_') || error("No '_' marker after <AppendedData> in $filename")
+        position(f), header
     end
 
     m = match(r"header_type=\"(\w+)\"", hdr)

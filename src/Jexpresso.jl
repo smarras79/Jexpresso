@@ -278,6 +278,7 @@ include(joinpath( "kernel", "rom", "pod.jl"))
 # applied at every stage.
 include(joinpath( "kernel", "solvers", "sphere_walls.jl"))
 include(joinpath( "kernel", "solvers", "sphere_time_loop.jl"))
+include(joinpath( "kernel", "solvers", "sphere_amr.jl"))
 
 include(joinpath("kernel", "operators", "Axb_rad_mpi.jl"))
 

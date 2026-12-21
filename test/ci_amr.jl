@@ -3,6 +3,8 @@ using MPI, Test
 
 @testset verbose = true "AMR and MPI" begin
     for (file, ranks) in (("test_amr_restart.jl", 1),
+                          ("test_sphere_restart.jl", 1), ("test_sphere_restart.jl", 2),
+                          ("test_sphere_amr.jl", 2),
                           ("test_amr_geometry.jl", 1), ("test_amr_geometry.jl", 4),
                           ("test_mpi_adaptive.jl", 1), ("test_mpi_adaptive.jl", 4))
         @testset "$file (n=$ranks)" begin

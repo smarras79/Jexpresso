@@ -367,7 +367,7 @@ function _sphere_cpos_limit!(u::AbstractMatrix{T}, wetdry, mesh, metrics, sp) wh
     comm = get_mpi_comm()
     nany = MPI.Comm_size(comm) > 1 ? MPI.Allreduce(nlim, MPI.SUM, comm) : nlim
     nany > 0 || return nothing
-    _sphere_dss_scale!(A, metrics.Minv, npoin, 4, sp.dss)
+    _sphere_dss_scale!(A, metrics.Minv, npoin, 4, sp.dss, sp.nc)
     @inbounds for q = 1:4, ip = 1:npoin
         u[ip,q] += A[ip,q]
     end
@@ -574,6 +574,7 @@ function _sphere_stage_limiter!(u, integrator, p::St_sphere_ode_params, t)
         p.driftmax[] = max(p.driftmax[], d)
     end
     apply_sphere_walls!(u, p.walls; ivar = 2)
+    _sphere_conform_state!(u, p.sp, p.mesh, p.lproject)
     return nothing
 end
 
@@ -591,6 +592,7 @@ function _sphere_step_limiter!(u, integrator, p::St_sphere_ode_params, t)
     sphere_wetdry_limit!(u, p.wetdry, p.mesh, p.metrics, t, p.sp)
     p.lproject && project_momentum_to_sphere!(u, p.mesh; ivar = 2)
     apply_sphere_walls!(u, p.walls; ivar = 2)
+    _sphere_conform_state!(u, p.sp, p.mesh, p.lproject)
     #
     # Redraw the forcing for the NEXT step, on the state this one just finished
     # — which is the state the next one starts from, so the amplitude of Eq. (5)
@@ -771,7 +773,7 @@ function (mon::St_sphere_monitor)(integrator)
                  "mu_dsgs" => sphere_dsgs_nodal!(mon.dsgs, mon.mesh.connijk,
                                                  Int(mon.mesh.nelem), Int(mon.mesh.ngl)))
         _sphere_write!(mon.q, mon.mesh, mon.inputs, mon.OUTPUT_DIR, mon.iout, t, mon.SVT;
-                       verbose = mon.verbose, extra = extra)
+                       verbose = mon.verbose, extra = extra, dsgs = mon.dsgs)
         mon.tnext += mon.outdt
     end
 
@@ -866,7 +868,8 @@ function _sphere_march!(mesh::St_mesh,
         Δt = Float64(inputs[:Δt])
     end
 
-    nsteps::Int = max(1, ceil(Int, (tend - t)/Δt))
+    step_count = (tend - t)/Δt
+    nsteps::Int = max(1, haskey(inputs, :_sphere_forest) ? round(Int, step_count) : ceil(Int, step_count))
     Δt          = (tend - t)/nsteps     # land exactly on tend
 
     #
@@ -880,6 +883,11 @@ function _sphere_march!(mesh::St_mesh,
                      " #   Set :lcfl_dt => true to take the CFL step (",
                      @sprintf("%.2f", sphere_cfl_dt(q.qn, mesh, metrics; cfl = cfl, μmax = μmax)),
                      " s here), or raise :max_steps if you really mean it."))
+
+    history = haskey(inputs, :_sphere_dsgs_history) ? pop!(inputs, :_sphere_dsgs_history) : nothing
+    if history !== nothing && !isapprox(Δt, history.h; rtol=1e-12, atol=0)
+        error("DynSGS BDF2 restart requires the saved step $(history.h) s, got $Δt s")
+    end
 
     #--- the integrator, with the projection and the filter installed
     haskey(inputs, :ode_solver) ||
@@ -896,7 +904,9 @@ function _sphere_march!(mesh::St_mesh,
 
     #--- output times
     nout   = Int(get(inputs, :ndiagnostics_outputs, 10))
-    outdt  = nout > 0 ? (tend - t)/nout : Inf
+    outdt  = get(inputs, :_sphere_outdt, nout > 0 ? (tend - t)/nout : Inf)
+    tnext  = get(inputs, :_sphere_tnext, t + outdt)
+    iout   = get(inputs, :_sphere_iout, 0)
     nprint = Int(get(inputs, :ndiagnostics_prints, max(1, nsteps ÷ 20)))
 
     # With a fixed Δt (:lcfl_dt => false) :cfl plays no part: report the Courant
@@ -949,7 +959,9 @@ function _sphere_march!(mesh::St_mesh,
     # the initial condition
     sphere_relative_vorticity!(ζ, q.qn, mesh, metrics, sp)
     copyto!(ζ0, ζ)
-    _sphere_write!(q, mesh, inputs, OUTPUT_DIR, 0, t, SVT; verbose = verbose,
+    initial = ldsgs && history === nothing ?
+              (qnm1=q.qn, qnm2=q.qn, nhist=1, h=Δt) : history
+    _sphere_write!(q, mesh, inputs, OUTPUT_DIR, 0, t, SVT; verbose = verbose, dsgs = initial,
                    lwrite = get(inputs, :lwrite_initial, true) == true,
                    extra = ("vorticity" => ζ,))
 
@@ -982,6 +994,7 @@ function _sphere_march!(mesh::St_mesh,
     #
     dsgs = build_sphere_dsgs(mesh, metrics, inputs, q.qn, Δt, walls;
                              TF = eltype(q.qn), neqs = neqs, verbose = verbose)
+    _restore_sphere_history!(dsgs, history; verbose=verbose)
     dsgs === nothing || dsgs_run_stats_reset!()
 
     params = St_sphere_ode_params(mesh, metrics, sp, q.qe, SVT, lproject, Ref(0.0),
@@ -997,7 +1010,7 @@ function _sphere_march!(mesh::St_mesh,
 
     monitor = St_sphere_monitor(q, mesh, metrics, sp, inputs, SVT, OUTPUT_DIR,
                                 ζ, ζ0, mass0, ener0, npoin, nsteps, nprint,
-                                nout, outdt, t + outdt, 0, verbose, pod, forcing,
+                                nout, outdt, tnext, iout, verbose, pod, forcing,
                                 wetdry, dsgs)
 
     # save_positions = (false,false): the monitor only reads the state, so there
@@ -1025,6 +1038,13 @@ function _sphere_march!(mesh::St_mesh,
                            st[1], st[2])
     end
 
+    if haskey(inputs, :_sphere_forest)
+        inputs[:_sphere_iout] = monitor.iout
+        inputs[:_sphere_tnext] = monitor.tnext
+        if dsgs !== nothing
+            inputs[:_sphere_dsgs_history] = (qnm1=dsgs.qnm1, qnm2=dsgs.qnm2, nhist=dsgs.nhist, h=dsgs.h)
+        end
+    end
     copyto!(q.qn, solution.u[end])
     tfinal = Float64(solution.t[end])
 
@@ -1083,7 +1103,7 @@ function _sphere_march!(mesh::St_mesh,
         get(inputs, :lwrite_initial, true) == true &&
             println(" #   sphere_grid_ho", ext, "   grid + initial condition")
         @printf(" #   sphere_0001..%04d%s   %d output time%s\n",
-                nout, ext, nout, nout == 1 ? "" : "s")
+                monitor.iout, ext, monitor.iout, monitor.iout == 1 ? "" : "s")
     end
 
     return tfinal
@@ -1096,7 +1116,7 @@ end
 #
 function _sphere_write!(q, mesh::St_mesh, inputs, OUTPUT_DIR::String,
                         iout::Int, t::Float64, SVT; verbose = true, lwrite = true,
-                        extra = nothing)
+                        extra = nothing, dsgs = nothing)
 
     lwrite || return nothing
 
@@ -1108,8 +1128,11 @@ function _sphere_write!(q, mesh::St_mesh, inputs, OUTPUT_DIR::String,
     end
 
     fname = iout == 0 ? "sphere_grid_ho" : @sprintf("sphere_%04d", iout)
+    if haskey(inputs, :_sphere_forest)
+        JeGeom.save_forest(inputs[:_sphere_forest], joinpath(OUTPUT_DIR, fname * ".p4est"))
+    end
     write_vtk_sphere_grid(mesh, fname, OUTPUT_DIR; q = q, extra = extra,
-                          time = t, verbose = false)
+                          time = t, dsgs = dsgs, verbose = false)
 
     # Print the FULL path, as the flat cases do in write_output (" # writing
     # <OUTPUT_DIR>/iter_N.pvtu ... DONE"). `abspath` because :output_dir is

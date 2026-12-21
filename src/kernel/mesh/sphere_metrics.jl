@@ -549,7 +549,7 @@ end
 #                              exact for :cross_product, O(hᴺ) for :radial.
 #---------------------------------------------------------------------------------
 function check_sphere_metrics(mesh::St_mesh, metrics::St_sphere_metrics;
-                              verbose = true, atol_area = 1.0e-6, atol_normal = 1.0e-6,
+                              verbose = true, reference_area = nothing, atol_area = 1.0e-6, atol_normal = 1.0e-6,
                               atol_curvature = nothing, atol_geometry = 5.0e-2)
 
     crd = mesh.coords          # (x,y,z); @view(mesh.coords[1,:])/y/z are deprecated
@@ -701,9 +701,10 @@ function check_sphere_metrics(mesh::St_mesh, metrics::St_sphere_metrics;
     # summing all local nodes would count the shared ones once per rank that
     # mirrors them and report an area larger than the sphere.
     area  = gsum(_owned_mass_sum(metrics.M, mesh.gip2owner, rank))
-    aref  = 4π*mesh.radius^2
+    aref  = something(reference_area, 4π*mesh.radius^2)
+    label = reference_area === nothing ? "4πR²" : "basin area"
     aerr  = abs(area - aref)/aref
-    allok &= line("M4 Σ M[ip] = 4πR² (SEM quadrature of the area)", aerr < atol_area,
+    allok &= line("M4 Σ M[ip] = $label (SEM quadrature of the area)", aerr < atol_area,
                   @sprintf("rel err = %.3e", aerr))
 
     #--- M5 the CURVED-SURFACE metric identity.

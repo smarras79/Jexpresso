@@ -58,7 +58,7 @@ end
 
 # Map by global leaf and tensor node. The VTK writer visits i, j, then k
 # (fastest) and orders each quad face counterclockwise.
-function _amr_copy_piece!(dest, filled, mesh, file, first_gid, elements)
+function _amr_copy_piece!(dest, filled, mesh, file, elements; shell=false)
     n = mesh.ngl - 1
     nz = mesh.nsd == 3 ? n : 1
     stride = n*n*nz
@@ -70,9 +70,9 @@ function _amr_copy_piece!(dest, filled, mesh, file, first_gid, elements)
     out = [dest[name] for name in names]
     cells, nc = read_vtu_cell_data(file, ["gel_id", "ad_lvl"])
     conn = _vtu_connectivity(file, nc * corners)
-    for e in elements
+    for (e, slot) in elements
         gid = mesh.el2gel[e]
-        start = (gid - first_gid) * stride
+        start = (slot - 1) * stride
         if haskey(cells, "gel_id")
             cells["gel_id"][start+1] == gid || error("Unexpected global element $gid in $file")
         end
@@ -81,20 +81,26 @@ function _amr_copy_piece!(dest, filled, mesh, file, first_gid, elements)
         end
         for i in 1:n+1, j in 1:n+1, k in 1:(mesh.nsd == 3 ? n+1 : 1)
             ip = mesh.connijk[e,i,j,k]
-            cell = start + ((min(i,n)-1)*n + min(j,n)-1)*nz + min(k,nz)-1
+            # The shell writer visits i fastest. The volume writer visits k fastest.
+            a, b = shell ? (j, i) : (i, j)
+            cell = start + ((min(a,n)-1)*n + min(b,n)-1)*nz + min(k,nz)-1
             corner = j > n ? (i > n ? 3 : 4) : (i > n ? 2 : 1)
             idx = 1 + conn[cell * corners + corner + (k > nz ? 4 : 0)]
             1 <= idx <= np || error("Invalid VTU point index in $file")
-            for d in 1:mesh.nsd
+            for d in 1:(shell ? 3 : mesh.nsd)
                 isapprox(xyz[3*(idx-1)+d], mesh.coords[d,ip]; atol=1e-8, rtol=1e-12) ||
                     error("Coordinate mismatch for element $gid, point $ip in $file")
             end
-            if !filled[ip]
-                for v in eachindex(src)
-                    out[v][ip] = src[v][idx]
+            filled[ip] && !shell && continue
+            for v in eachindex(src)
+                value = src[v][idx]
+                if shell
+                    isfinite(value) || error("Non-finite $(names[v]) in $file")
+                    filled[ip] && out[v][ip] != value && error("Conflicting copies of $(names[v]) in $file")
                 end
-                filled[ip] = true
+                out[v][ip] = value
             end
+            filled[ip] = true
         end
     end
 end
@@ -110,7 +116,8 @@ function _amr_local_fields(mesh, files, ends, varnames)
             lo = part == 1 ? 1 : ends[part-1] + 1
             a = max(1, lo - first(gids) + 1)
             b = min(mesh.nelem, ends[part] - first(gids) + 1)
-            a <= b && _amr_copy_piece!(dest, filled, mesh, files[part], lo, a:b)
+            elements = ((e, gids[e] - lo + 1) for e in a:b)
+            a <= b && _amr_copy_piece!(dest, filled, mesh, files[part], elements)
         end
     end
     all(filled) || error("Missing checkpoint values for $(count(!, filled)) local points")

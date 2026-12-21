@@ -1410,7 +1410,7 @@ end
 # that function, where it is filled FROM x/y/z. The projection therefore
 # propagates into coords automatically. Everything downstream of the grid —
 # sphere_metrics.jl, sphere_rhs.jl, the VTK writer — reads mesh.coords.
-function project_nodes_to_shell!(mesh::St_mesh, inputs::Dict{Symbol,Any})
+function project_nodes_to_shell!(mesh::St_mesh, inputs::Dict{Symbol,Any}; root_radius=nothing)
 
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
@@ -1423,7 +1423,7 @@ function project_nodes_to_shell!(mesh::St_mesh, inputs::Dict{Symbol,Any})
     rmin = MPI.Allreduce(rmin, MPI.MIN, comm)
     rmax = MPI.Allreduce(rmax, MPI.MAX, comm)
 
-    if rmin <= 0.0 || (rmax - rmin) > 1.0e-6*rmax
+    if rmin <= 0.0 || (root_radius === nothing && (rmax - rmin) > 1.0e-6*rmax)
         # Not a sphere: an embedded surface of some other shape. Keep the
         # interpolated coordinates and skip both the snap and (lon, lat).
         println_rank(string(" #   embedded surface is not a sphere (r ∈ [", rmin, ", ", rmax,
@@ -1433,7 +1433,7 @@ function project_nodes_to_shell!(mesh::St_mesh, inputs::Dict{Symbol,Any})
     end
 
     R = get(inputs, :sphere_radius, nothing)
-    mesh.radius = (R === nothing) ? 0.5*(rmin + rmax) : TFloat(R)
+    mesh.radius = TFloat(something(R, root_radius, 0.5*(rmin + rmax)))
 
     lproject = get(inputs, :lproject_to_sphere, true)
 
@@ -2365,7 +2365,10 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     # element; on a shell that puts them on the chord, inside the sphere. Snap
     # them back out and fill (lon, lat). Nothing here runs for a flat grid.
     if mesh.lmanifold
-        project_nodes_to_shell!(mesh, inputs)
+        # Subdivision creates chord vertices. Test sphericity on the Gmsh roots.
+        root_radius = model isa JeForestModel{2,3} && get(inputs, :lspherical_shell, false) ?
+                      JeGeom.shell_radius(JeGeom.domain(model.md)) : nothing
+        project_nodes_to_shell!(mesh, inputs; root_radius)
         # Optionally slide the nodes along the shell onto a DIFFERENT
         # cube-face → sphere map (equiangular, conformal). Connectivity and the
         # panel decomposition are untouched; only where the nodes sit within
@@ -3132,7 +3135,12 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     # projection and snaps a boundary along a parallel of latitude (a great
     # circle is exact by then), putting the nodes it moves back on the sphere.
     # No-op unless :exact_geometry is set.
-    snap_nodes_to_exact_geometry!(mesh, lgl, inputs, mesh.SD)
+    if mesh.lmanifold && model isa JeForestModel{2,3}
+        snap_nodes_to_exact_geometry!(mesh, lgl, inputs, mesh.SD, model)
+        _sync_shell_nodes!(mesh, comm)
+    else
+        snap_nodes_to_exact_geometry!(mesh, lgl, inputs, mesh.SD)
+    end
 
     if (inputs[:extra_dimensions] > 0)
         println(" # constructing extra grids for extra dimensions ...................... IN PROGRESS")

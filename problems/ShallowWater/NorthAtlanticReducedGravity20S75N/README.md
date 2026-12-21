@@ -24,3 +24,8 @@ For example, run on eight MPI processes with:
 
 Output is written beneath
 `output/ShallowWater/NorthAtlanticReducedGravity20S75N/`.
+
+Set `lvl = 1` for one uniform refinement. Set `adaptive = true` to adapt
+locally using the element depth range. Both switches are in `user_inputs.jl`.
+See [curved shell AMR and restart](../../../docs/sphere_restart.md) for
+the short four-rank run and restart on one, four or eight ranks.

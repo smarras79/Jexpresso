@@ -12,6 +12,7 @@ struct JeForestNcf
     half2::Int
     fine_owner::Int      # 0-based rank
     coarse_owner::Int    # 0-based rank
+    fine_facet::Int      # local face on the fine side (2D)
 end
 
 mutable struct JeForestModel{D,Dp,CT,TF}
@@ -510,7 +511,7 @@ function _je_build_forest_local(model::JeForestModel{D,Dp}, cells, face_code,
                     half = 3 - half
                 end
                 push!(ncf, JeForestNcf(cell_gids[e], nb.gid, parent_facet, half, 0,
-                                       rank, Int(nb.owner)))
+                                       rank, Int(nb.owner), _JE_P4_TO_GRIDAP_2D[f+1]))
             end
         else
             hf = _je_decode_face_code_3d(fc)
@@ -523,7 +524,7 @@ function _je_build_forest_local(model::JeForestModel{D,Dp}, cells, face_code,
                 parent_facet = _JE_P4_TO_GRIDAP_3D[Int(nb.face) + 1]
                 h1, h2 = _je_half3(parent_facet, h + 1)
                 push!(ncf, JeForestNcf(cell_gids[e], nb.gid, parent_facet, h1, h2,
-                                       rank, Int(nb.owner)))
+                                       rank, Int(nb.owner), 0))
             end
         end
     end
@@ -537,13 +538,13 @@ function _je_build_forest_local(model::JeForestModel{D,Dp}, cells, face_code,
             off = Int[nbcell.x[j] > c.x[j] ? 2 : 1 for j = 1:2]
             half = _je_half2(parent_facet, off)
             push!(ncf, JeForestNcf(nb.gid, cell_gids[li], parent_facet, half, 0,
-                                   Int(nb.owner), rank))
+                                   Int(nb.owner), rank, _JE_P4_TO_GRIDAP_2D[Int(nb.face)+1]))
         else
             parent_facet = _JE_P4_TO_GRIDAP_3D[Int(f) + 1]
             off = Int[nbcell.x[j] > c.x[j] ? 2 : 1 for j = 1:3]
             h1, h2 = _je_quarter3(parent_facet, off)
             push!(ncf, JeForestNcf(nb.gid, cell_gids[li], parent_facet, h1, h2,
-                                   Int(nb.owner), rank))
+                                   Int(nb.owner), rank, 0))
         end
     end
 

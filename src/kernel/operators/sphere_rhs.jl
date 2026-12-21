@@ -69,7 +69,7 @@ export sphere_relative_vorticity!
 #---------------------------------------------------------------------------------
 # Scratch space, allocated once and reused every stage of every step.
 #---------------------------------------------------------------------------------
-mutable struct St_sphere_params{TFloat, TDSS, TDSS1}
+mutable struct St_sphere_params{TFloat, TDSS, TDSS1, TNC}
     neqs ::Int
     F    ::Array{TFloat, 3}    # ngl × ngl × neqs
     G    ::Array{TFloat, 3}
@@ -119,11 +119,12 @@ mutable struct St_sphere_params{TFloat, TDSS, TDSS1}
     # either way.
     dss  ::TDSS
     dss1 ::TDSS1
+    nc   ::TNC
 end
 
 
 function build_sphere_params(mesh::St_mesh, metrics::St_sphere_metrics, inputs;
-                             neqs = 4, TF = TFloat)
+                             neqs = 4, TF = TFloat, nc = nothing)
 
     ngl = Int(mesh.ngl)
 
@@ -171,7 +172,7 @@ function build_sphere_params(mesh::St_mesh, metrics::St_sphere_metrics, inputs;
                             zeros(TF, ngl, ngl, nsfa),
                             zeros(TF, ngl, ngl, nsfa),
                             nsf, lsrcder,
-                            dss, dss1)
+                            dss, dss1, nc)
 end
 
 
@@ -184,7 +185,7 @@ end
 # by M, i.e. exactly what the serial code had.
 #
 @inline function _sphere_dss_scale!(a::AbstractMatrix{TF}, Minv::AbstractVector{TF},
-                                    npoin::Int, m::Int, dss) where {TF}
+                                    npoin::Int, m::Int, dss, nc=nothing) where {TF}
     #
     # THE VIEW IS NOT COSMETIC. assemble_mpi! takes the number of columns to
     # exchange from `size(a, 2)` — from the ARRAY, not from the cache — while the
@@ -200,9 +201,17 @@ end
     # and write only 1:neqs.
     #
     dss === nothing || assemble_mpi!(view(a, :, 1:m), dss)
+    if nc !== nothing
+        _sphere_collect!(nc, a, m)
+        _sphere_fold!(nc, m)
+        for j in 1:m, k in eachindex(nc.inverse)
+            nc.values[k,j] *= nc.inverse[k]
+        end
+    end
     @inbounds for j = 1:m, ip = 1:npoin
         a[ip,j] *= Minv[ip]
     end
+    nc === nothing || _sphere_scatter!(a, nc, m)
     return a
 end
 
@@ -302,7 +311,7 @@ function sphere_rhs!(RHS, q, qe,
                         ds)
 
     # cross-rank DSS (a no-op on one rank), then M⁻¹
-    _sphere_dss_scale!(RHS, metrics.Minv, Int(mesh.npoin), Int(sp.neqs), sp.dss)
+    _sphere_dss_scale!(RHS, metrics.Minv, Int(mesh.npoin), Int(sp.neqs), sp.dss, sp.nc)
 
     return RHS
 end
@@ -602,7 +611,7 @@ function sphere_filter!(q, mesh::St_mesh, metrics::St_sphere_metrics, sp::St_sph
     # cross-rank DSS (a no-op on one rank), then M⁻¹ — the mass-weighted average
     # that makes the filtered field continuous has to see the WHOLE stencil of a
     # node, and on a partition boundary half of it lives on another rank.
-    _sphere_dss_scale!(sp.acc, metrics.Minv, npoin, neqs, sp.dss)
+    _sphere_dss_scale!(sp.acc, metrics.Minv, npoin, neqs, sp.dss, sp.nc)
 
     @inbounds for ieq = 1:neqs, ip = 1:npoin
         q[ip,ieq] = sp.acc[ip,ieq]
@@ -686,7 +695,7 @@ function sphere_relative_vorticity!(ζ, q, mesh::St_mesh,
 
     # One column, hence sp.dss1 rather than sp.dss: the assembler cache is sized
     # by the column count of the array it exchanges.
-    _sphere_dss_scale!(view(sp.acc, :, 1:1), metrics.Minv, npoin, 1, sp.dss1)
+    _sphere_dss_scale!(view(sp.acc, :, 1:1), metrics.Minv, npoin, 1, sp.dss1, sp.nc)
 
     @inbounds for ip = 1:npoin
         ζ[ip] = sp.acc[ip,1]

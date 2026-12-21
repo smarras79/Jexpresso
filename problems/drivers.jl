@@ -88,7 +88,8 @@ function driver(nparts,
             flush(stdout)
         end
 
-        smesh, _ = mod_mesh_mesh_driver(inputs, nparts, distribute)
+        run_start = inputs[:tinit]
+        smesh, smodel = _sphere_mesh(inputs, nparts, distribute, OUTPUT_DIR)
 
         smesh.lmanifold || error(" # ERROR drivers.jl: :lspherical_shell => true but ",
                                  inputs[:gmsh_filename], " is not a curved 2D surface embedded in 3D.")
@@ -113,7 +114,8 @@ function driver(nparts,
         #
         smetrics = build_sphere_metrics(smesh, inputs; verbose = (rank == 0))
         if get(inputs, :lcheck_grid, true) == true
-            ok = check_sphere_metrics(smesh, smetrics; verbose = (rank == 0))
+            ok = check_sphere_metrics(smesh, smetrics; verbose = (rank == 0),
+                                      reference_area=get(inputs, :sphere_area, nothing))
             if !ok && get(inputs, :lstop_on_bad_grid, true) == true
                 error(" # ERROR drivers.jl: the spherical shell metrics failed their consistency checks.")
             end
@@ -167,6 +169,10 @@ function driver(nparts,
         # then one VTK file per output time, and applies the Lagrange projection
         # after every RK stage.
         #
+        if inputs[:lamr]
+            return sphere_amr_loop!(smesh, smodel, smetrics, qsphere, inputs, OUTPUT_DIR,
+                                    nparts, distribute, run_start)
+        end
         sparams = build_sphere_params(smesh, smetrics, inputs; neqs = qsphere.neqs)
 
         @time tfinal = sphere_time_loop!(smesh, smetrics, sparams, qsphere,
