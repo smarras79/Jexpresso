@@ -122,7 +122,7 @@ end
 
 # File order follows global leaves. Expand each subcell in VTK corner order
 # so each partition can number shared points independently.
-function amr_snapshot(dir, fields)
+function amr_snapshot(dir, fields; corners=8)
     stem = basename(normpath(dir))
     iout = parse(Int, last(split(stem, '_')))
     files = _amr_piece_files(dirname(normpath(dir)), iout)
@@ -130,9 +130,12 @@ function amr_snapshot(dir, fields)
         t, _ = read_vtu_point_data(file, ["TimeValue"]; field_data=true)
         c, nc = read_vtu_cell_data(file, ["gel_id", "ad_lvl"])
         q, _ = read_vtu_point_data(file, [fields; "__coords__"])
-        p = _vtu_connectivity(file, 8nc) .+ 1
+        if corners == 8
+            @test haskey(c, "gel_id") && haskey(c, "ad_lvl")
+        end
+        p = _vtu_connectivity(file, corners*nc) .+ 1
         xyz = reshape(q["__coords__"], 3, :)[:, p]
-        (; time=only(t["TimeValue"]), ids=c["gel_id"], levels=c["ad_lvl"], xyz,
+        (; time=only(t["TimeValue"]), ids=get(c, "gel_id", Float64[]), levels=get(c, "ad_lvl", Float64[]), xyz,
            local_xyz=q["__coords__"],
            values=Dict(key => q[key][p] for key in fields))
     end
@@ -160,11 +163,11 @@ function check_periodic_pulse(snapshot, t)
     @test minimum(u) > -0.1
 end
 
-function compare_amr_outputs(dirs, fields; periodic_time=nothing)
-    ref = amr_snapshot(first(dirs), fields)
+function compare_amr_outputs(dirs, fields; corners=8, periodic_time=nothing)
+    ref = amr_snapshot(first(dirs), fields; corners)
     isnothing(periodic_time) || check_periodic_pulse(ref, periodic_time)
     @testset "AMR restart vs $dir" for dir in dirs[2:end]
-        resumed = amr_snapshot(dir, fields)
+        resumed = amr_snapshot(dir, fields; corners)
         isnothing(periodic_time) || check_periodic_pulse(resumed, periodic_time)
         @test ref.time == resumed.time
         @test isequal(ref.forest, resumed.forest)
@@ -192,6 +195,12 @@ if !isempty(ARGS) && first(ARGS) == "--periodic"
     @testset "AdvDiff/3d_periodic at $t s" for t in 6:10
         dirs = joinpath.(ARGS[2:end], "iter_$t")
         compare_amr_outputs(dirs, ["u"]; periodic_time=t)
+    end
+elseif !isempty(ARGS) && first(ARGS) == "--theta"
+    length(ARGS) >= 3 || error("Expected a reference and at least one restarted output directory")
+    @testset "CompEuler/theta_amr at $(100*(i-1)) s" for i in 6:11
+        dirs = joinpath.(ARGS[2:end], "iter_$i")
+        compare_amr_outputs(dirs, ["ρ", "u", "w", "θ", "p"]; corners=4)
     end
 elseif length(ARGS) >= 2
     compare_amr_outputs(ARGS, ["ρ", "u", "v", "w", "θ", "p"])

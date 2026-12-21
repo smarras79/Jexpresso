@@ -7,10 +7,13 @@ and the most feature-complete AMR case in the tree
 (`problems/CompEuler/giga_les_MOST_amr`, which additionally uses pre-adaptation
 and VTK/p4est-forest restart).
 
-AMR is built on a p4est forest (`JeGeom.P4estForest`): the mesh is a forest of
-octrees, and refining/coarsening an element replaces it with a p4est octree
-operation rather than a full remesh. Leaves are rebalanced across MPI ranks
-after every adapt step, and the state is transferred to the new partition.
+`JeGeom.P4estForest` uses quadtrees for 2D elements and octrees for 3D
+elements. Each adaptation rebalances the leaves across MPI ranks and
+transfers the state to the new partition.
+
+For a spherical surface in 3D, see [curved shell AMR and restart](sphere_restart.md).
+Its surface equations use a separate marking hook and time loop. The
+following input examples apply to the planar and volume solvers.
 
 For a local JeGeom checkout, run `Pkg.develop(path="/path/to/JeGeom.jl")`
 in Julia with the Jexpresso project active, then run `Pkg.instantiate()`.
@@ -299,7 +302,19 @@ and every subsequent output. For this mesh and order the maximum absolute
 nodal error must stay below 0.25 and the minimum above -0.1. These bounds
 catch loss of the pulse or growing oscillations even when all runs agree.
 
-### Full 3D restart regressions
+### Two-dimensional thermal bubble
+
+`CompEuler/theta_amr` writes a checkpoint at 400 s in `iter_5`. The test
+restarts on one, four and eight ranks, repeating the adaptation due at
+400 s. At each of the next six outputs through 1000 s it compares the
+forest, quadrilateral coordinates and all five output fields
+(`ρ`, `u`, `w`, `θ`, `p`) against the continuous four-rank run.
+
+```bash
+julia --project=. test/test_amr_restart.jl --theta saved4 resumed1 resumed4 resumed8
+```
+
+### Full restart regressions
 
 Link the [sample meshes](../INSTALL.md#2-link-the-sample-meshes) and
 allow eight MPI ranks on the same host. Start one Julia process in the
@@ -308,10 +323,12 @@ repository root. The script launches each run with `MPI.mpiexec()`.
 ```bash
 julia --project=. test/run_amr_restart.jl 3d_amr
 julia --project=. test/run_amr_restart.jl 3d_periodic
+julia --project=. test/run_amr_restart.jl theta_amr
 ```
 
-Omit the case name to run both tests. Each case runs continuously on four
+Omit the case name to run all three tests. Each case runs continuously on four
 ranks, then resumes the same `iter_5` checkpoint on one and eight ranks.
+The 2D case also checks a four-rank restart.
 The script compares the resulting fields and meshes using the checks above.
 It keeps a fresh directory under `TMPDIR` for each case and prints the
 log paths. The input decks and existing simulation outputs stay untouched.

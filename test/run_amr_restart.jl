@@ -1,8 +1,8 @@
-# julia --project=. test/run_amr_restart.jl [3d_amr | 3d_periodic]
+# julia --project=. test/run_amr_restart.jl [3d_amr | 3d_periodic | theta_amr]
 using MPI
 
 const ROOT = dirname(@__DIR__)
-const CASES = (("CompEuler", "3d_amr"), ("AdvDiff", "3d_periodic"))
+const CASES = (("CompEuler", "3d_amr"), ("AdvDiff", "3d_periodic"), ("CompEuler", "theta_amr"))
 const JULIA = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project())`
 
 function simulate(work, eqs, name, ranks; checkpoint=nothing)
@@ -44,7 +44,7 @@ function simulate(work, eqs, name, ranks; checkpoint=nothing)
     if !isnothing(checkpoint) && isdir(joinpath(output, "iter_5"))
         error("The resumed run rewrote the checkpoint in $output")
     end
-    last_frame = name == "3d_amr" ? 6 : 10
+    last_frame = name == "3d_amr" ? 6 : name == "theta_amr" ? 11 : 10
     for i in (isnothing(checkpoint) ? 5 : 6):last_frame
         frame = joinpath(output, "iter_$i")
         isfile(joinpath(frame, "iter_$i.p4est")) || error("Missing forest in $frame")
@@ -56,15 +56,15 @@ end
 function regression(eqs, name)
     work = mktempdir(; prefix="jexpresso_$(name)_", cleanup=false)
     saved = simulate(work, eqs, name, 4)
-    one = simulate(work, eqs, name, 1; checkpoint=saved)
-    eight = simulate(work, eqs, name, 8; checkpoint=saved)
-    dirs = [saved, one, eight]
-    args = name == "3d_amr" ? joinpath.(dirs, "iter_6") : ["--periodic"; dirs]
+    ranks = name == "theta_amr" ? (1, 4, 8) : (1, 8)
+    dirs = [saved; [simulate(work, eqs, name, n; checkpoint=saved) for n in ranks]]
+    args = name == "3d_amr" ? joinpath.(dirs, "iter_6") :
+           [name == "theta_amr" ? "--theta" : "--periodic"; dirs]
     run(`$JULIA $(joinpath(@__DIR__, "test_amr_restart.jl")) $args`)
 end
 
 length(ARGS) <= 1 && (isempty(ARGS) || only(ARGS) in last.(CASES)) ||
-    error("Expected no arguments, 3d_amr or 3d_periodic")
+    error("Expected no arguments, 3d_amr, theta_amr or 3d_periodic")
 for (eqs, name) in CASES
     isempty(ARGS) || only(ARGS) == name || continue
     regression(eqs, name)
