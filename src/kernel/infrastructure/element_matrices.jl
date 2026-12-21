@@ -373,35 +373,70 @@ end
 
 
 function build_laplace_matrix(SD::NSD_2D, ψ, dψ, ω, nelem, mesh, metrics, N, Q, T)
-    
-    Le = zeros(nelem, Q+1, Q+1, N+1, N+1)
 
-    for iel = 1:nelem
+    Le = zeros(nelem, N+1, N+1, N+1, N+1)
+
+    # Function barrier: the fields of St_metrics are untyped, so reading them
+    # inside the quadrature loops is a dynamic lookup at every iteration. Hand
+    # the arrays to a kernel that is compiled for their concrete types.
+    _build_laplace_matrix_2d!(Le, ψ, dψ, ω,
+                              metrics.dξdx, metrics.dξdy,
+                              metrics.dηdx, metrics.dηdy,
+                              metrics.Je, nelem, N, Q)
+
+    return Le
+end
+
+#
+# Le[iel,m,n,i,j] = Σ_kl ω_k ω_l Je_kl (∂x Ψ_mn ∂x Ψ_ij + ∂y Ψ_mn ∂y Ψ_ij)
+#
+# written per element as Ke = Gxᵀ W Gx + Gyᵀ W Gy, where row q = (k,l) of Gx, Gy
+# holds the physical gradient of every basis function at quadrature point q.
+# The two products are dense matrix-matrix multiplications (BLAS).
+#
+function _build_laplace_matrix_2d!(Le, ψ, dψ, ω, dξdx, dξdy, dηdx, dηdy, Je, nelem, N, Q)
+
+    nloc = (N + 1)^2
+    nq   = (Q + 1)^2
+    Gx   = zeros(nq, nloc)
+    Gy   = zeros(nq, nloc)
+    WGx  = zeros(nq, nloc)
+    WGy  = zeros(nq, nloc)
+    Ke   = zeros(nloc, nloc)
+
+    @inbounds for iel = 1:nelem
         for l = 1:Q+1, k = 1:Q+1
-            
-            dξdx_kl = metrics.dξdx[iel,k,l]
-            dξdy_kl = metrics.dξdy[iel,k,l]
-            dηdx_kl = metrics.dηdx[iel,k,l]
-            dηdy_kl = metrics.dηdy[iel,k,l]            
-            for j = 1:N+1, i = 1:N+1
-                
-                dΨJKdx = dψ[i,k]*ψ[j,l]*dξdx_kl + ψ[i,k]*dψ[j,l]*dηdx_kl
-                dΨJKdy = dψ[i,k]*ψ[j,l]*dξdy_kl + ψ[i,k]*dψ[j,l]*dηdy_kl
+            q   = k + (l - 1)*(Q + 1)
+            ξx  = dξdx[iel,k,l]
+            ξy  = dξdy[iel,k,l]
+            ηx  = dηdx[iel,k,l]
+            ηy  = dηdy[iel,k,l]
+            wq  = ω[k]*ω[l]*Je[iel,k,l]
+            for n = 1:N+1, m = 1:N+1
+                I    = m + (n - 1)*(N + 1)
+                dΨdξ = dψ[m,k]*ψ[n,l]
+                dΨdη = ψ[m,k]*dψ[n,l]
+                gx   = dΨdξ*ξx + dΨdη*ηx
+                gy   = dΨdξ*ξy + dΨdη*ηy
+                Gx[q,I]  = gx
+                Gy[q,I]  = gy
+                WGx[q,I] = wq*gx
+                WGy[q,I] = wq*gy
+            end
+        end
 
-                for n = 1:N+1, m = 1:N+1
+        mul!(Ke, transpose(Gx), WGx)
+        mul!(Ke, transpose(Gy), WGy, 1.0, 1.0)
 
-                    dΨIKdx = dψ[m,k]*ψ[n,l]*dξdx_kl + ψ[m,k]*dψ[n,l]*dηdx_kl
-                    dΨIKdy = dψ[m,k]*ψ[n,l]*dξdy_kl + ψ[m,k]*dψ[n,l]*dηdy_kl
-                    
-                    Le[iel,m,n,i,j] += ω[k]*ω[l]*metrics.Je[iel,k,l]*(dΨIKdx*dΨJKdx + dΨIKdy*dΨJKdy)
-                end
+        for j = 1:N+1, i = 1:N+1
+            J = i + (j - 1)*(N + 1)
+            for n = 1:N+1, m = 1:N+1
+                I = m + (n - 1)*(N + 1)
+                Le[iel,m,n,i,j] = Ke[I,J]
             end
         end
     end
-    
-    #@info size(L)
-    #show(stdout, "text/plain", L)
-    
+
     return Le
 end
 
@@ -683,38 +718,40 @@ end
 
 # Alternative version with pre-computed element matrices for better performance
 function DSS_laplace_sparse(mesh, Lel)
+    # Function barrier: the fields of mesh are not concretely typed, so the
+    # assembly loop runs in a kernel that receives the arrays as arguments.
+    return _DSS_laplace_sparse(Lel, mesh.connijk, Int(mesh.nelem), Int(mesh.ngl))
+end
 
-    # Pre-allocate arrays for triplet format
-    # Estimate size: ngl^2 entries per element * number of elements
-    max_entries = mesh.ngl^2 * mesh.ngl^2 * mesh.nelem
-    
-    I_vec = Vector{Int}()
-    J_vec = Vector{Int}()
-    V_vec = Vector{Float64}()
-    
-    # Reserve space to avoid frequent reallocations
-    sizehint!(I_vec, max_entries)
-    sizehint!(J_vec, max_entries)
-    sizehint!(V_vec, max_entries)
-    
+function _DSS_laplace_sparse(Lel::AbstractArray{T,5}, connijk::AbstractArray{<:Integer},
+                             nelem::Int, ngl::Int) where {T}
+
+    # Triplet format; at most ngl^2 * ngl^2 entries per element
+    max_entries = ngl^2 * ngl^2 * nelem
+
+    I_vec = Vector{Int}(undef, max_entries)
+    J_vec = Vector{Int}(undef, max_entries)
+    V_vec = Vector{Float64}(undef, max_entries)
+
     # Assembly loop
-    for iel = 1:mesh.nelem
-        for j = 1:mesh.ngl, i = 1:mesh.ngl
-            JP = mesh.connijk[iel, i, j]
-            
-            for n = 1:mesh.ngl, m = 1:mesh.ngl
-                IP = mesh.connijk[iel, m, n]
-                
+    k = 0
+    @inbounds for iel = 1:nelem
+        for j = 1:ngl, i = 1:ngl
+            JP = Int(connijk[iel, i, j, 1])
+
+            for n = 1:ngl, m = 1:ngl
                 val = Lel[iel, m, n, i, j]
                 if abs(val) > eps(Float64)  # Skip near-zero entries
-                    push!(I_vec, IP)
-                    push!(J_vec, JP)
-                    push!(V_vec, val)
+                    k += 1
+                    I_vec[k] = Int(connijk[iel, m, n, 1])
+                    J_vec[k] = JP
+                    V_vec[k] = val
                 end
             end
         end
     end
-    
+    resize!(I_vec, k); resize!(J_vec, k); resize!(V_vec, k)
+
     # Create sparse matrix and sum duplicate entries automatically
     return sparse(I_vec, J_vec, V_vec)
 end
