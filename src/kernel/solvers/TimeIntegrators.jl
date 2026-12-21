@@ -310,10 +310,24 @@ function _conservation_write(io::IOStream, t::Real, n::Integer, tot::Vector{Floa
     flush(io)
 end
 
+# Use one RMS error for the entire solve. Shared nodes count once per rank.
+function _ode_step_options(adaptive, comm)
+    if !adaptive || MPI.Comm_size(comm) == 1
+        return (; adaptive)
+    end
+    function mpi_internalnorm(u, t)
+        u isa Number && return abs(u)
+        sums = MPI.Allreduce([Float64(sum(abs2, u)), Float64(length(u))], +, comm)
+        return sqrt(sums[1] / sums[2])
+    end
+    return (; adaptive, internalnorm = mpi_internalnorm)
+end
+
 function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_amr])
 
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
+    step_options = _ode_step_options(inputs[:ode_adaptive_solver], comm)
     partitioned_model = args[1]
     # Optional coupled-mode positional args: args[2] = is_coupled::Bool,
     # args[3] = coupling::CouplingData. Both default to "off" when callers
@@ -990,11 +1004,11 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
             with_logger(NullLogger()) do
                 try
                     solve(warmup_prob,
-                          ode_alg, dt = dt,
+                          ode_alg; dt = dt,
                           callback = callbacks_main,
                           tstops = [t0_w + Δt_w],
                           save_everystep = false,
-                          adaptive = inputs[:ode_adaptive_solver],
+                          step_options...,
                           unstable_check = mpi_unstable_check,   # same type as the real solve: no recompile
                           saveat = warm_saveat)
                 catch e
@@ -1097,11 +1111,11 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
 
         solution = with_logger(solve_logger) do
             solve(prob,
-                  ode_alg, dt=dt,
+                  ode_alg; dt=dt,
                   #callback = CallbackSet(cb,cb_rad), tstops = dosetimes,
                   callback = callbacks_main, tstops = tstops_all,
                   save_everystep = false,
-                  adaptive=inputs[:ode_adaptive_solver],
+                  step_options...,
                   unstable_check = mpi_unstable_check,
                   saveat = range(inputs[:tinit],
                                  inputs[:tend],
@@ -1166,11 +1180,11 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
             cb_min_h !== nothing && push!(_amr_cbs, cb_min_h)
             cb_mass !== nothing && push!(_amr_cbs, cb_mass)
             @mpi_time solution = solve(prob,
-                                ode_alg, dt=Float32(dt),
+                                ode_alg; dt=Float32(dt),
                                 callback = CallbackSet(_amr_cbs...),
                                 tstops = dosetimes,
                                 save_everystep = false,
-                                adaptive=inputs[:ode_adaptive_solver],
+                                step_options...,
                                 saveat = []);
             MPI.Barrier(comm)
             report_all_timers(prob.p.timers)

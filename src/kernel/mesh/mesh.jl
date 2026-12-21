@@ -2143,7 +2143,7 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     mesh.x      = KernelAbstractions.zeros(backend, TFloat, Int64(mesh.npoin))
     mesh.y      = KernelAbstractions.zeros(backend, TFloat, Int64(mesh.npoin))
     mesh.z      = KernelAbstractions.zeros(backend, TFloat, Int64(mesh.npoin))
-    mesh.coords = KernelAbstractions.zeros(backend, TFloat, 3, Int64(mesh.npoin))   # 3 rows always — see the note at the gmsh fill
+    mesh.coords = KernelAbstractions.zeros(backend, TFloat, 3, Int64(mesh.npoin))   # 3 rows, as in fill_coords_from_xyz!
     
     mesh.ip2gip    = KernelAbstractions.zeros(backend, TInt, Int64(mesh.npoin))
     mesh.gip2owner = KernelAbstractions.ones(backend, TInt, Int64(mesh.npoin))*TInt(rank + 1)
@@ -5383,7 +5383,7 @@ function mod_mesh_build_mesh!(mesh::St_mesh, interpolation_nodes, backend)
         mesh.x = x
         #mesh.coords[1, :] = x[:]
     end 
-    mesh.coords = KernelAbstractions.zeros(CPU(), TFloat, 3, Int64(mesh.npoin))     # 3 rows always — see the note at the gmsh fill
+    mesh.coords = KernelAbstractions.zeros(CPU(), TFloat, 3, Int64(mesh.npoin))     # 3 rows, as in fill_coords_from_xyz!
     mesh.coords[1, :] = mesh.x[:]
     #plot_1d_grid(mesh)
     resize!(mesh.y, (mesh.npoin))
@@ -5391,6 +5391,16 @@ function mod_mesh_build_mesh!(mesh::St_mesh, interpolation_nodes, backend)
     
 end
 
+
+# Keep three coordinate rows, including zero rows for unused directions.
+function fill_coords_from_xyz!(mesh)
+    n = Int(mesh.npoin)
+    mesh.coords = zeros(eltype(mesh.x), 3, n)
+    for (axis, values) in enumerate((mesh.x, mesh.y, mesh.z))
+        length(values) >= n && (@views mesh.coords[axis, :] .= values[1:n])
+    end
+    return mesh
+end
 
 function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
     
@@ -5429,6 +5439,7 @@ function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
                                             ngr=TInt(inputs[:nop_laguerre]+1),
                                             SD=NSD_1D())
                     preadapt_flags = KernelAbstractions.zeros(CPU(), TInt, Int64(mesh_r_o.nelem))
+                    fill_coords_from_xyz!(mesh_r_o)
                     do_preadapt!(preadapt_flags, inputs, mesh_r_o)
                     mesh_r_o.lneed_redistribute = false
                     p_model_r, n2o_ele_map_tmp = mod_mesh_read_gmsh!(mesh_r, inputs, nparts, distribute, preadapt_flags, p_model_r_o, mesh_r_o)
@@ -5513,30 +5524,8 @@ function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
         end
 
 
-        #
-        # coords ALWAYS HAS THREE ROWS, whatever nsd is.
-        #
-        # It used to be (nsd, npoin), except for a 2D manifold which needed
-        # three. That made coords a NON-drop-in replacement for the deprecated
-        # mesh.x/y/z: those are zero arrays in the unused directions, so
-        # mesh.z[ip] reads 0.0 on a 2D grid, while coords[3,ip] was a
-        # BoundsError. Every consumer migrated off x/y/z then had to know the
-        # dimension to stay in bounds, and one that did not — squall_line_2D,
-        # which read an unused z — turned into a crash on the first node.
-        #
-        # Three rows costs one extra Float64 column per node on a 2D grid and
-        # removes that entire class of hazard. Nothing infers the dimension
-        # from size(coords, 1); mesh.nsd is what says how many are meaningful.
-        #
-        ncoord = 3
-        mesh.coords = KernelAbstractions.zeros(CPU(), TFloat, ncoord, Int64(mesh.npoin))
-        # Guard on the SOURCE arrays, not on ncoord: a 1D or 2D grid leaves
-        # mesh.y/mesh.z short or empty, and the unfilled rows stay zero, which
-        # is exactly what mesh.y/mesh.z read as there.
-        length(mesh.x) >= mesh.npoin && (mesh.coords[1, :] = mesh.x[1:mesh.npoin])
-        length(mesh.y) >= mesh.npoin && (mesh.coords[2, :] = mesh.y[1:mesh.npoin])
-        length(mesh.z) >= mesh.npoin && (mesh.coords[3, :] = mesh.z[1:mesh.npoin])
-        
+        fill_coords_from_xyz!(mesh)
+
         println_rank(" # Read gmsh grid and populate with high-order points ........................ DONE"; msg_rank = rank, suppress = mesh.msg_suppress)
         
     else

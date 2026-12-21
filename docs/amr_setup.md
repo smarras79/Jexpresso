@@ -31,21 +31,19 @@ delay. The last time span ends at `:tend`, even for a partial interval.
 See `_initial_time_window` in `src/io/mod_inputs.jl` and `amr_strategy!` in
 `src/kernel/Adaptivity/Projection.jl`.
 
-`:Δt` in `user_inputs.jl` is the *base* (unrefined, level-0) timestep, not the
-actual one used at runtime. The actual `dt` is rescaled every step by the
-mesh's current maximum refinement level (`ad_lvl_max`, MPI-reduced across all
-ranks):
+`:Δt` is the base step on the coarsest mesh. Each time window starts
+with a step scaled by the maximum refinement level across all ranks.
 
 ```julia
 dt = Δt / 2^ad_lvl_max
 ```
 
-i.e. `ad_lvl_max = 0` → `dt = Δt`, `ad_lvl_max = 1` → `dt = Δt/2`,
-`ad_lvl_max = 2` → `dt = Δt/4`, and so on (`src/kernel/solvers/TimeIntegrators.jl`,
-computed right before each CFL check). This keeps the CFL number stable as
-elements shrink under refinement — set `:Δt` for your coarsest (level-0)
-resolution and let AMR shrink it automatically as `amr_max_level`/
-`preadapt_max_level` push the mesh finer.
+With `:ode_adaptive_solver => true` and an adaptive integrator, the solver
+can then adjust the step. MPI ranks in the same simulation use a common
+root mean square error. The sum of squared errors and the number of entries
+are reduced together, so a shared node contributes once per rank holding it.
+This synchronizes step decisions within a run. Changing the partition can
+change the weights of shared nodes and hence the time steps.
 
 You also need a genuinely `N`-dimensional coarse mesh — set `:gmsh_filename`
 to a mesh whose vertices carry exactly `Dc` coordinates for a `Dc`-dimensional
@@ -119,32 +117,32 @@ resolution without writing a finer mesh file.
 :preadapt_max_level => 2,
 ```
 
-Unlike `:linitial_refine`, pre-adaptation is *spatially selective*: before
-t=0, Jexpresso repeatedly calls a user-supplied flag function and refines
-only the flagged elements, iterating until no new refinement occurs or
-`preadapt_max_level` is reached (`mod_mesh_mesh_driver` in
-`src/kernel/mesh/mesh.jl:5163-5199`). This is how `giga_les_MOST_amr` puts
-extra resolution in, say, the boundary layer and lower troposphere from the
-very first timestep, without wasting resolution near the domain top.
+Before initialization the mesh driver fills `mesh.coords` on each pass
+and calls `user_get_preadapt_flags!` from the case's `initialize.jl`.
+The three rows hold x, y and z. Unused directions are zero. The function
+can use the current geometry and level. Solution fields become available
+later, in `user_get_adapt_flags!`. Refinement stops when the mesh stops
+changing or reaches `:preadapt_max_level`.
 
-Requires a second user function, also in `initialize.jl`:
+In `CompEuler/3d_amr` any node strictly inside the x-z box marks its
+element for refinement. The combined loop exits at the first hit.
+`CompEuler/theta_amr` uses the corresponding x-y box in 2D.
 
 ```julia
 function user_get_preadapt_flags!(adapt_flags, inputs, mesh, old_ad_lvl, connijk, nelem, ngl, max_level)
     for iel = 1:nelem
-        for i = 1:ngl, j = 1:ngl, k = 1:ngl   # k loop only for 3D
-            ips = connijk[iel, i, j, k]
-            x, y, z = mesh.x[ips], mesh.y[ips], mesh.z[ips]
-            # ... set adapt_flags[iel] based on geometry alone (no solution
-            #     fields exist yet — this runs before initialize())
+        adapt_flags[iel] = nothing_flag
+        old_ad_lvl[iel] >= max_level && continue
+        for i = 1:ngl, j = 1:ngl, k = 1:ngl
+            ip = connijk[iel, i, j, k]
+            if abs(mesh.coords[1, ip]) < 1500 && abs(mesh.coords[3, ip] - 5000) < 1500
+                adapt_flags[iel] = refine_flag
+                break
+            end
         end
     end
 end
 ```
-
-Note the criterion here can only depend on **geometry** (`mesh.x/y/z`), since
-there is no solution field yet at pre-adaptation time — that's the key
-difference from `user_get_adapt_flags!`, which sees `q`/`qe`.
 
 `:lamr`, `:lpreadapt`, and `:linitial_refine` are independent switches and can
 combine (e.g. pre-adapt to bias the initial mesh, then let runtime AMR take
@@ -167,6 +165,23 @@ shared nodes synchronized across ranks. After the transfer, coincident
 copies of a node use the value from the highest global element ID. This
 also applies on one rank, where coarse and fine elements can have separate
 local copies of the same node.
+
+### Interpolation on hanging faces
+
+For 3D spatial constraints each parent node line uses the coordinate
+with the largest span. Local and remote parent coordinates use the same rule.
+Remote faces are matched by their ordered list of global node IDs. Each
+position retains its physical coordinates even if periodic endpoints
+share a global ID. For a face flattened at `(i-1)*ngl+j`, the first matrix
+acts on `j` and the second on `i`. The lines must have distinct dominant
+axes and each projected parent line must have distinct nodes.
+
+Run the geometry and MPI step checks with the MPI launcher for this project.
+
+```bash
+mpiexecjl -n 4 julia --project=. test/test_amr_geometry.jl
+mpiexecjl -n 4 julia --project=. test/test_mpi_adaptive.jl
+```
 
 ## 4. Restart with AMR: `:lrestart_amr`
 

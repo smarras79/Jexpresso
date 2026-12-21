@@ -240,17 +240,15 @@ function user_get_preadapt_flags!(adapt_flags, inputs, mesh, old_ad_lvl, connijk
     hy = 1500.0   # half-width of the preadapt box in y
 
     for iel = 1:nelem
-        for i = 1:ngl
-            for j = 1:ngl
-                ips = connijk[iel, i, j]
-                x = mesh.coords[1,ips]
-                y = mesh.coords[2,ips]
-
-                if abs(x - xc) < hx && abs(y - yc) < hy && old_ad_lvl[iel] < max_level
-                    adapt_flags[iel] = refine_flag
-                else
-                    adapt_flags[iel] = nothing_flag
-                end
+        adapt_flags[iel] = nothing_flag
+        old_ad_lvl[iel] >= max_level && continue
+        for i = 1:ngl, j = 1:ngl
+            ips = connijk[iel, i, j]
+            x = mesh.coords[1, ips]
+            y = mesh.coords[2, ips]
+            if abs(x - xc) < hx && abs(y - yc) < hy
+                adapt_flags[iel] = refine_flag
+                break
             end
         end
     end
