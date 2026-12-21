@@ -1,12 +1,12 @@
-# Fixed-grid North Atlantic integration with JACC
+# North Atlantic integration with JACC
 
 The `NorthAtlanticReducedGravity20S75N` case supports one GPU per MPI rank.
 The default run uses the CPU. For a GPU run, set `:ljacc => true` in the
 case inputs and keep `:backend` at its CPU default for FP64 mesh setup.
-Use the supplied fixed grid, SSPRK54, domain DynSGS norms, seasonal wind,
-coastal walls and conservative wet/dry settings. Dynamic AMR, hanging
-interfaces, modal filtering, stochastic forcing, element-local norms and
-a separate velocity cap are outside this path.
+Use SSPRK54, domain DynSGS norms, seasonal wind, coastal walls and the
+conservative wet/dry settings. The fixed mesh and dynamic AMR use the
+same device kernels. Modal filtering, stochastic forcing, element-local
+norms and a separate velocity cap are outside this path.
 
 ## Environment
 
@@ -58,9 +58,37 @@ rank worked better than pinning all its threads to one core. Julia and
 BLAS each used one thread. Check the device topology and rank affinity
 on the target system before comparing throughput.
 
+## Dynamic refinement
+
+In the North Atlantic input file, set `adaptive = true` and `:ljacc => true`.
+Keep `:lcfl_dt => false`. The deck computes the fixed time step from the
+maximum level. `lvl` controls the initial uniform refinement. For a short
+test that triggers mesh changes, use the standalone AMR regression below.
+
+JeGeom and MPI handle marking, refinement, coarsening and repartitioning
+on the host. At each mesh change Jexpresso transfers the state, reference
+fields and both DynSGS histories using the same interpolation and projection
+as the CPU run. Volume correction uses compensated local mass sums before
+the MPI reduction to limit partition-dependent roundoff. The solver rebuilds
+the device arrays, wall data, wind and communication buffers on the new
+partition. An unchanged mesh reuses the JACC cache across time windows.
+Keep the matching forest and VTK files together for [restart](sphere_restart.md).
+
+The GPU constraint operators use the interpolation rows and inverse
+constrained mass from the host mesh. Each rank includes the ancestors of
+its local interface nodes and the descendants needed for residuals.
+Only remote dependencies pass through the host MPI assembler. After
+ordinary DSS the device folds fine residuals onto coarse nodes in reverse
+dependency order, applies the constrained inverse mass and interpolates
+back to the fine side. The conservative limiter uses this same operation
+for corrections. After each stage, the device interpolates the constrained
+state after wall treatment and projects the momentum onto the sphere.
+Each destination has a single writer, including corners shared by several
+edges.
+
 ## Execution and memory
 
-The solver builds the JACC cache once after the CPU mesh and physical
+The solver builds a JACC cache per mesh after the CPU mesh and physical
 parameters are ready. OrdinaryDiffEq advances the device state with the
 same SSPRK54 algorithm and stage order as the CPU. The first RHS of a step
 computes the DynSGS coefficient from the surface divergence, wind forcing
@@ -89,7 +117,7 @@ The six domain means retain their original summation order. Sums of
 viscosity and redistributed water can differ in the last bits because
 the two passes group terms differently.
 
-## Standalone regression
+## Fixed-mesh regression
 
 Use a fresh working directory for each launch. The test builds a short
 input deck, leaving the case files untouched. It runs 100 steps of 500 s
@@ -128,3 +156,33 @@ calls. A separate 1 MiB allocation checks the counter. This measurement
 excludes solver setup, stage limiters, integrator internals, host
 allocations, driver internals and output. The synchronization used for
 this test affects timing.
+
+## Dynamic AMR regression
+
+Run in a fresh directory with the same environment. The regression uses
+eight 100 s steps, an adaptation interval of two steps, a maximum level
+of one and a depth range threshold of 0.001 m. These settings exercise the
+interface kernels and transfers in a short run.
+
+```bash
+export JE_RUN="$(mktemp -d)"
+for job in cpu1 gpu1 gpu2; do
+    mkdir "$JE_RUN/$job"
+    (cd "$JE_RUN/$job" && JE_JOB=$job julia --startup-file=no --project="$JE_GPU" -e '
+        using MPI
+        job = ENV["JE_JOB"]
+        ranks = job == "gpu2" ? 2 : 1
+        flags = job == "cpu1" ? ["--cpu", "--amr"] : ["--amr"]
+        script = joinpath(ENV["JE_ROOT"], "test", "test_sphere_jacc.jl")
+        run(`$(MPI.mpiexec()) -n $ranks $(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $script $flags`)
+    ') || exit 1
+done
+out=output/ShallowWater/NorthAtlanticReducedGravity20S75N
+julia --startup-file=no --project="$JE_GPU" "$JE_ROOT/test/check_sphere_restart.jl" --jacc-amr \
+    "$JE_RUN/cpu1/$out"/output-* "$JE_RUN/gpu1/$out"/output-* "$JE_RUN/gpu2/$out"/output-*
+```
+
+The check compares all nine forests and their state, history and viscosity
+fields. The RHS allocation check includes the first call after every
+adaptation. To exercise nested interfaces and a partition with no local
+constraints, run `test/test_sphere_amr.jl --jacc` on one and two ranks.

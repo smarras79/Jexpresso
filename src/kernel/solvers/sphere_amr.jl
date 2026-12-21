@@ -198,6 +198,7 @@ function _sphere_adapt(mesh, model, met, sp, q, opts, nparts, distribute, interp
         return mesh, met, sp, q
     end
 
+    delete!(opts, :_sphere_jacc_cache)
     hist = get(opts, :_sphere_dsgs_history, nothing)
     fields = hcat(q.qn[:,1:4], q.qe[:,1:4])
     hist === nothing || (fields = hcat(fields, hist.qnm1, hist.qnm2))

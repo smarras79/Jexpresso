@@ -1,12 +1,13 @@
 # julia --project=. test/check_sphere_restart.jl [--amr] continuous4 restart1 restart4 restart8
 # julia --project=. test/check_sphere_restart.jl --jacc cpu1 gpu1 gpu2
+# julia --project=. test/check_sphere_restart.jl --jacc-amr cpu1 gpu1 gpu2
 using Test, Printf
 using Jexpresso: _sphere_pieces, read_vtu_point_data, read_vtu_cell_data, _vtu_connectivity
 
 const state_names = ["phi", "phiu", "phiv", "phiw"]
 const fields = [state_names; "h"; "u"; "v"; "w";
                 ["dsgs_$(lag)_$v" for lag in ("qnm1", "qnm2") for v in state_names]]
-const adaptive = !isempty(ARGS) && first(ARGS) == "--amr"
+const adaptive = !isempty(ARGS) && first(ARGS) in ("--amr", "--jacc-amr")
 forest(dir, i) = joinpath(dir, i == 0 ? "sphere_grid_ho.p4est" : @sprintf("sphere_%04d.p4est", i))
 
 # Compare by global element and VTK corner, independent of the reader's node map.
@@ -92,10 +93,17 @@ end
 
 function compare_jacc(dirs)
     length(dirs) == 3 || error("Expected cpu1 gpu1 gpu2 output directories")
-    for i in 0:4
-        ref = frame(dirs[1], i, 1, 25i; dt=500.0, viscosity=i > 0)
+    dt, stride, frames = adaptive ? (100.0, 1, 8) : (500.0, 25, 4)
+    sizes = Int[]
+    for i in 0:frames
+        ref = frame(dirs[1], i, 1, stride*i; dt, viscosity=i > 0)
+        push!(sizes, size(ref,2))
         for (rank_count, dir) in enumerate(dirs[2:3])
-            trial = frame(dir, i, rank_count, 25i; dt=500.0, viscosity=i > 0)
+            trial = frame(dir, i, rank_count, stride*i; dt, viscosity=i > 0)
+            if adaptive
+                @test read(forest(dirs[1],i)) == read(forest(dir,i))
+                @test size(trial) == size(ref)
+            end
             err = [maximum(abs, view(trial,:,:,k) .- view(ref,:,:,k)) for k in axes(ref,3)]
             println("frame=$i GPUs=$rank_count max |Δh|=$(err[8]) max |Δvelocity|=$(maximum(err[9:11])) max |Δq|=$(maximum(err[4:7])) max |Δhistory|=$(maximum(err[12:19]))")
             @test maximum(err[1:3]) < 1e-6
@@ -106,14 +114,20 @@ function compare_jacc(dirs)
             if i > 0
                 @test maximum(abs, @view trial[:,:,9:11]) > 0
                 @test err[20] < 1e-8
-                @test maximum(@view trial[:,:,20]) > 0
+                if stride*i > 2
+                    @test maximum(@view trial[:,:,20]) > 0
+                end
             end
         end
     end
+    if adaptive
+        @test sizes[1:3] == fill(26968,3)
+        @test all(i -> sizes[i+1] > sizes[i], (3,5,7))
+    end
 end
 
-if !isempty(ARGS) && first(ARGS) == "--jacc"
-    @testset "North Atlantic fixed-grid JACC" begin
+if !isempty(ARGS) && first(ARGS) in ("--jacc", "--jacc-amr")
+    @testset "North Atlantic JACC" begin
         compare_jacc(ARGS[2:end])
     end
 else

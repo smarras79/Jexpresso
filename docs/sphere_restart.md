@@ -46,8 +46,9 @@ and `:amr_start_time` must be whole numbers of steps. The first pass
 occurs after the delay plus `:amr_freq` steps. Later passes are separated
 by `:amr_freq` steps. The seasonal wind is rebuilt for the new grid.
 POD recording and stochastic shell forcing require a fixed mesh. The
-current CPU implementation uses collective MPI exchanges for the
-hanging-edge data.
+CPU implementation uses collective MPI exchanges for the hanging-edge
+data. The [JACC path](sphere_jacc.md) applies these constraints on the GPU
+and exchanges the required interface values through host MPI buffers.
 
 ## Continue a run
 

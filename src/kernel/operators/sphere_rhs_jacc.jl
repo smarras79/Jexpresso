@@ -247,6 +247,40 @@ function _sphere_unpack!(k, buf, a, ids)
     return nothing
 end
 
+# A missing local source is filled by the owner exchange.
+function _sphere_interface_gather!(k, values, a, source)
+    @inbounds for j in 1:4
+        ip = source[k]
+        values[k,j] = ip == 0 ? zero(eltype(a)) : a[ip,j]
+    end
+    return nothing
+end
+
+# One writer per row, including when multiple fine edges meet at a vertex.
+function _sphere_interface_rows!(i, values, dst, ptr, src, weights, add)
+    @inbounds for j in 1:4
+        k = dst[i]
+        v = add ? values[k,j] : zero(eltype(values))
+        for l in ptr[i]:ptr[i+1]-1
+            v += weights[l] * values[src[l],j]
+        end
+        values[k,j] = v
+    end
+    return nothing
+end
+
+function _sphere_interface_scatter!(i, a, values, nodes, slots)
+    @inbounds for j in 1:4
+        a[nodes[i],j] = values[slots[i],j]
+    end
+    return nothing
+end
+
+function _sphere_reproject!(i, u, crd)
+    _sphere_project_node!(i, u, crd, 2)
+    return nothing
+end
+
 function _sphere_mass_scale!(i, a, invmass)
     @inbounds for j in 1:4
         a[i,j] *= invmass[i]

@@ -120,7 +120,7 @@ end
         c = (; n=15, ng=ngl, conn=upload(connijk), Je=upload(Je), ω=upload(ω),
              mass=upload(M), invmass=upload(metrics.Minv), owner=upload(mesh.gip2owner),
              p2e=map(upload, Jexpresso._jacc_build_p2e(connijk, 15, 2, ngl)),
-             exchange=nothing, elem=JACC.zeros(Float64, 2, ngl, ngl, 4),
+             exchange=nothing, nc=nothing, constrained=false, elem=JACC.zeros(Float64, 2, ngl, ngl, 4),
              correction=JACC.zeros(Float64, 15, 4), nodes=Jexpresso._sphere_launch(),
              reductions=Jexpresso._sphere_jacc_reductions(Float64, 15),
              crd=JACC.zeros(Float64, 3, 15), wn=JACC.zeros(Float64, 3, 15),

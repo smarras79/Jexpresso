@@ -17,7 +17,11 @@ const bytes = zeros(Int, 2)
 const root = dirname(dirname(pathof(Jexpresso)))
 const basin = "NorthAtlanticReducedGravity20S75N"
 const source = joinpath(root, "problems", "ShallowWater", basin)
-const steps = parse(Int, get(ENV, "SPHERE_STEPS", "100"))
+const adaptive = "--amr" in ARGS
+const steps = adaptive ? 8 : parse(Int, get(ENV, "SPHERE_STEPS", "100"))
+const sizes = Int[]
+const constrained = Ref(0)
+const remote = Ref(0)
 @assert steps >= 4 && steps % 4 == 0
 
 # Count both the first stage with DynSGS and the four stages that reuse it.
@@ -26,6 +30,15 @@ if gpu
                                         p::Jexpresso.St_sphere_jacc, t)
         idx = p.host.dsgs.due ? 1 : 2
         calls[idx] += 1
+        nc = p.cache.nc
+        if idx == 1
+            push!(sizes, p.host.mesh.gnelem)
+            rows = nc === nothing ? 0 : length(nc.source)
+            halo = nc === nothing || nc.exchange === nothing ? 0 : length(nc.exchange.ids)
+            println("JACC_STEP rank=$rank t=$t elements=$(last(sizes)) slots=$rows halo=$halo")
+            remote[] = max(remote[], halo)
+        end
+        nc === nothing || (constrained[] += 1)
         CUDA.synchronize()
         before = copy(CUDA.alloc_stats)
         invoke(Jexpresso._sphere_ode_rhs!, Tuple{Any,Any,Jexpresso.St_sphere_jacc,Any}, du, u, p, t)
@@ -51,14 +64,21 @@ if rank == 0
     end
     write(joinpath(deck, "user_inputs.jl"), """
         include($(repr(joinpath(source, "user_inputs.jl"))))
-        const fixed = user_inputs()
-        @assert !fixed[:lamr] && !fixed[:linitial_refine] && !fixed[:lcfl_dt]
-        @assert fixed[:Δt] == 500.0 && fixed[:tinit] == 0.0
-        fixed[:ljacc] = $gpu
-        fixed[:tend] = $(500.0*steps)
-        fixed[:ndiagnostics_outputs] = 4
-        fixed[:ndiagnostics_prints] = $(steps ÷ 4)
-        user_inputs() = copy(fixed)
+        const trial = user_inputs()
+        @assert !trial[:lamr] && !trial[:linitial_refine] && !trial[:lcfl_dt]
+        @assert trial[:Δt] == 500.0 && trial[:tinit] == 0.0
+        trial[:ljacc] = $gpu
+        if $adaptive
+            trial[:lamr] = true
+            trial[:amr_freq] = 2
+            trial[:amr_depth_range] = 0.001
+            trial[:amr_max_level] = 1
+            trial[:Δt] = 100.0
+        end
+        trial[:tend] = trial[:Δt]*$steps
+        trial[:ndiagnostics_outputs] = $(adaptive ? steps : 4)
+        trial[:ndiagnostics_prints] = $(adaptive ? 1 : steps ÷ 4)
+        user_inputs() = copy(trial)
     """)
 end
 MPI.Barrier(comm)
@@ -72,8 +92,19 @@ if gpu
     detected = (CUDA.alloc_stats - before).alloc_bytes
     println("JACC_TEST rank=$rank uuid=$(CUDA.uuid(CUDA.device())) calls=$calls allocs=$allocs bytes=$bytes control=$detected")
     @test calls == [steps, 4*steps]
+    if adaptive
+        @test length(unique(sizes)) == 4
+        @test MPI.Allreduce(constrained[], MPI.MAX, comm) == 5*(steps - 2)
+        if MPI.Comm_size(comm) > 1
+            @test MPI.Allreduce(remote[], MPI.MAX, comm) > 0
+        end
+    end
     @test control isa CUDA.CuArray && detected >= 1048576
     @test all(iszero, allocs) && all(iszero, bytes)
+end
+if adaptive
+    @test mesh.gnelem > 26968
+    @test maximum(mesh.ad_lvl) == 1
 end
 @test all(isfinite, q.qn)
 @test minimum(q.qn[:,1]) > 0

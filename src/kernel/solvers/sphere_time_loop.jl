@@ -183,12 +183,18 @@ end
 function _sphere_integrals(q::AbstractMatrix{TF}, M::AbstractVector{TF},
                            gip2owner, rank::Int, npoin::Int) where {TF}
     mass = zero(TF)
+    correction = zero(TF)
     ener = zero(TF)
     @inbounds for ip = 1:npoin
         gip2owner[ip] == rank || continue
         φ  = q[ip,1]
         m2 = q[ip,2]^2 + q[ip,3]^2 + q[ip,4]^2
-        mass += M[ip]*φ
+        # AMR rescales the depth by the ratio of two global masses.
+        # Compensate the local sum before reducing across partitions.
+        term = M[ip]*φ - correction
+        total = mass + term
+        correction = (total - mass) - term
+        mass = total
         ener += M[ip]*(0.5*m2/φ + 0.5*φ*φ)
     end
     return mass, ener

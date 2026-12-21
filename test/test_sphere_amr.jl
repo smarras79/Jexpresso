@@ -13,6 +13,46 @@ const partition = JE.je_partition(comm)
     user_input_file = "test/test_sphere_amr.jl"
 end
 
+@testset "Shell mass used for volume correction" begin
+    q = ones(6,4)
+    weights = [1.0; fill(eps()/4, 4); 1.0]
+    owners = [fill(rank,5); rank+1]
+    mass, _ = JE._sphere_integrals(q, weights, owners, rank, length(weights))
+    @test mass == nextfloat(1.0)
+end
+
+if "--jacc" in ARGS
+    import CUDA, JACC
+    CUDA.allowscalar(false)
+    JE._sphere_bind_device!()
+    @testset "Nested constraints and ranks without interfaces" begin
+        rows = [(4,[1,2],[0.25,0.75]), (5,[2,3],[0.75,0.25]),
+                (6,[4,5],[0.5,0.5]), (7,[4,3],[0.125,0.875])]
+        for distributed in (true, false)
+            ids = [k for k in 1:7 if rank == (distributed ? mod(k,np) : 0)]
+            nodes = collect(enumerate(ids))
+            nc = JE.SphereConstraints(nodes, nodes, rows, zeros(7,4),
+                                      [0.5,0.25,0.75,0.0,0.0,0.0,0.0])
+            invmass = fill(0.2, length(ids)+1)
+            c = (; nc=JE._sphere_jacc_constraints(nc), n=length(invmass),
+                   invmass=JE._sphere_upload(invmass), nodes=JE._sphere_launch())
+            @test (c.nc === nothing) == isempty(ids)
+            for residual in (true, false)
+                a = [sin(k*j) for k in [ids;8], j in 1:5]
+                device = JE._sphere_upload(a)
+                if residual
+                    JE._sphere_dss_scale!(a, invmass, c.n, 4, nothing, nc)
+                else
+                    JE._sphere_conform!(a, nc, 4)
+                end
+                JE._sphere_jacc_constrain!(device, c, residual)
+                JACC.synchronize()
+                @test Array(device) ≈ a atol=1e-14 rtol=0
+            end
+        end
+    end
+end
+
 function shell_inputs()
     file = joinpath(@__DIR__, "..", "problems", "ShallowWater", "SWsphere", "cubed_sphere.msh")
     inputs = Dict{Symbol,Any}(:lspherical_shell=>true, :lproject_to_sphere=>true,

@@ -66,7 +66,7 @@ function user_inputs()
         # Spherical-shell geometry and solid basin walls.
         #-----------------------------------------------------------------------
         :lspherical_shell      => true,
-        :ljacc                 => false,  # fixed mesh, one GPU per MPI rank
+        :ljacc                 => false,  # one GPU per MPI rank on fixed or adaptive meshes
         :sphere_radius         => 6.37122e6,
         :lproject_to_sphere    => true,
         :cubed_sphere_map      => :none,

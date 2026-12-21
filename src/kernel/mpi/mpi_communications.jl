@@ -80,8 +80,6 @@ function setup_assembler(SD, a, index_a, owner_a)
     rank = MPI.Comm_rank(comm)
     rank_sz = MPI.Comm_size(comm)
 
-    global_max_index = maximum(index_a)
-
     m = size(a, 2)
 
 

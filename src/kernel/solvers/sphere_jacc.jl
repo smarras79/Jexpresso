@@ -1,4 +1,4 @@
-# Host metadata and device storage live for one fixed mesh.
+# Host metadata and device storage are reused until the mesh changes.
 struct St_sphere_jacc{H,C}
     host::H
     cache::C
@@ -53,17 +53,129 @@ function _sphere_jacc_exchange(dss, n, T)
             host = zeros(T, length(ids), 4), cache, launch = _sphere_launch())
 end
 
+# A row reads only previously resolved levels. Keep the CPU summation order
+# within each destination and use the opposite level order for the transpose.
+function _sphere_interface_levels(rows, depth)
+    function level(d)
+        dst = findall(k -> depth[k] == d && !isempty(rows[k]), eachindex(rows))
+        ptr = Int[1]
+        src = Int[]
+        weights = Float64[]
+        for k in dst
+            for (id, w) in rows[k]
+                push!(src, id)
+                push!(weights, w)
+            end
+            push!(ptr, length(src)+1)
+        end
+        return (; data=map(_sphere_upload, (dst, ptr, src, weights)), launch=_sphere_launch())
+    end
+    return [level(d) for d in sort!(unique(depth[findall(!isempty, rows)]))]
+end
+
+function _sphere_jacc_constraints(nc)
+    nc === nothing && return nothing
+    comm = get_mpi_comm()
+    n = length(nc.inverse)
+    owner = fill(-1, n)
+    source = zeros(Int, n)
+    for (ip,k) in nc.owned
+        owner[k] = MPI.Comm_rank(comm)
+        source[k] = ip
+    end
+    MPI.Allreduce!(owner, MPI.MAX, comm)
+    all(>=(0), owner) || error("Missing owner for a shell interface node")
+
+    # Close local interpolation stencils towards the coarse side, then include
+    # fine residuals needed by the transpose, even across a partition boundary.
+    interpolate = falses(n)
+    for (_,k) in nc.nodes
+        interpolate[k] = true
+    end
+    for (k,parents,_) in Iterators.reverse(nc.rows)
+        interpolate[k] && (interpolate[parents] .= true)
+    end
+    needed = copy(interpolate)
+    depth = zeros(Int, n)
+    for (k,parents,_) in nc.rows
+        any(p -> needed[p], parents) && (needed[k] = true)
+        depth[k] = 1 + maximum(p -> depth[p], parents)
+    end
+    ids = findall(needed)
+    count = length(ids)
+    dss = MPI.Comm_size(comm) == 1 ? nothing :
+          setup_assembler(NSD_2D(), nc.values, ids, owner[ids])
+    isempty(ids) && return nothing
+    slot = zeros(Int, n)
+    slot[ids] = eachindex(ids)
+    forward = [Tuple{Int,Float64}[] for _ in ids]
+    transpose = [Tuple{Int,Float64}[] for _ in ids]
+    for (k,parents,w) in nc.rows
+        interpolate[k] || continue
+        for (p,weight) in zip(parents,w)
+            push!(forward[slot[k]], (slot[p],weight))
+        end
+    end
+    for (k,parents,w) in Iterators.reverse(nc.rows)
+        for (p,weight) in zip(parents,w)
+            needed[p] && push!(transpose[slot[p]], (slot[k],weight))
+        end
+    end
+    levels = depth[ids]
+    return (; gather=_sphere_launch(), scatter=_sphere_launch(),
+            source=_sphere_upload(source[ids]), values=JACC.zeros(Float64, count, 4),
+            inverse=_sphere_upload(nc.inverse[ids]), exchange=_sphere_jacc_exchange(dss, count, Float64),
+            nodes=_sphere_upload(first.(nc.nodes)), slots=_sphere_upload([slot[k] for (_,k) in nc.nodes]),
+            fold=reverse(_sphere_interface_levels(transpose, levels)),
+            interp=_sphere_interface_levels(forward, levels))
+end
+
+function _sphere_interface_apply!(values, levels, add)
+    for level in levels
+        JACC.parallel_for(level.launch, length(first(level.data)), _sphere_interface_rows!,
+                          values, level.data..., add)
+    end
+    return nothing
+end
+
+function _sphere_jacc_constrain!(a, c, residual)
+    nc = c.nc
+    if nc !== nothing
+        JACC.parallel_for(nc.gather, length(nc.source), _sphere_interface_gather!,
+                          nc.values, a, nc.source)
+        _sphere_jacc_exchange!(nc.values, nc.exchange)
+        if residual
+            _sphere_interface_apply!(nc.values, nc.fold, true)
+            JACC.parallel_for(nc.gather, length(nc.source), _sphere_mass_scale!, nc.values, nc.inverse)
+        end
+        _sphere_interface_apply!(nc.values, nc.interp, false)
+    end
+    residual && JACC.parallel_for(c.nodes, c.n, _sphere_mass_scale!, a, c.invmass)
+    if nc !== nothing
+        JACC.parallel_for(nc.scatter, length(nc.nodes), _sphere_interface_scatter!,
+                          a, nc.values, nc.nodes, nc.slots)
+    end
+    return nothing
+end
+
 function _sphere_jacc_setup(p, u, inputs)
     get(inputs, :case, "") == "north_atlantic_reduced_gravity" ||
         error("The JACC shell path currently supports NorthAtlanticReducedGravity20S75N.")
-    !get(inputs, :lamr, false) && p.sp.nc === nothing ||
-        error("The JACC shell path requires a fixed conforming grid.")
     p.dsgs !== nothing && p.seasonal_wind !== nothing && p.wetdry !== nothing &&
         p.walls !== nothing && !p.sp.lfilter && p.forcing === nothing && !p.sp.lsrcder &&
         p.SVT isa TOTAL && !p.dsgs.lelement && p.wetdry.umax == 0 ||
         error("Use the North Atlantic DynSGS, seasonal wind, walls and wet/dry settings with no filter or speed cap.")
-    _sphere_bind_device!()
     mesh, mt, ds = p.mesh, p.metrics, p.dsgs
+    saved = get(inputs, :_sphere_jacc_cache, nothing)
+    if saved !== nothing && saved.sp === p.sp
+        c = saved.cache
+        copyto!(saved.u, u)
+        copyto!(c.qn, ds.qn)
+        copyto!(c.qnm1, ds.qnm1)
+        copyto!(c.qnm2, ds.qnm2)
+        return saved.u, St_sphere_jacc(p, c)
+    end
+    _sphere_bind_device!()
     n, ne, ng = Int(mesh.npoin), Int(mesh.nelem), Int(mesh.ngl)
     dims = (ne, ng, ng)
     T = eltype(u)
@@ -78,6 +190,7 @@ function _sphere_jacc_setup(p, u, inputs)
          Je = _sphere_upload(mt.Je), ω = _sphere_upload(mt.ω), dψ = _sphere_upload(mt.dψ),
          mass = _sphere_upload(mt.M), invmass = _sphere_upload(mt.Minv),
          exchange = _sphere_jacc_exchange(p.sp.dss, n, T),
+         nc = _sphere_jacc_constraints(p.sp.nc), constrained = p.sp.nc !== nothing,
          flux = JACC.zeros(T, dims..., 12), source = work(), gξ = work(), gη = work(),
          elem = work(), correction = JACC.zeros(T, n, 4), μ = _sphere_upload(p.sp.μ),
          wind = _sphere_upload(p.seasonal_wind.tau_cartesian), fnod = JACC.zeros(T, n, 4),
@@ -85,12 +198,14 @@ function _sphere_jacc_setup(p, u, inputs)
          ν = _sphere_upload(ds.ν), Δ = _sphere_upload(ds.Δ), cap = _sphere_upload(ds.μstab),
          xhat = _sphere_upload(ds.xhat), wn = _sphere_upload(ds.wn), corner = _sphere_upload(ds.corner),
          reductions = _sphere_jacc_reductions(T, n), sums = zeros(T, 6))
-    return _sphere_upload(u), St_sphere_jacc(p, c)
+    state = _sphere_upload(u)
+    if haskey(inputs, :_sphere_forest)
+        inputs[:_sphere_jacc_cache] = (; sp=p.sp, cache=c, u=state)
+    end
+    return state, St_sphere_jacc(p, c)
 end
 
-function _sphere_jacc_dss!(a, c)
-    JACC.parallel_for(c.nodes, c.n, _jacc_sphere_dss!, c.elem, a, c.p2e..., 4)
-    x = c.exchange
+function _sphere_jacc_exchange!(a, x)
     if x !== nothing
         JACC.parallel_for(x.launch, length(x.ids), _sphere_pack!, x.buf, a, x.ids)
         JACC.synchronize()
@@ -99,7 +214,13 @@ function _sphere_jacc_dss!(a, c)
         copyto!(x.buf, x.host)
         JACC.parallel_for(x.launch, length(x.ids), _sphere_unpack!, x.buf, a, x.ids)
     end
-    JACC.parallel_for(c.nodes, c.n, _sphere_mass_scale!, a, c.invmass)
+    return nothing
+end
+
+function _sphere_jacc_dss!(a, c)
+    JACC.parallel_for(c.nodes, c.n, _jacc_sphere_dss!, c.elem, a, c.p2e..., 4)
+    _sphere_jacc_exchange!(a, c.exchange)
+    _sphere_jacc_constrain!(a, c, true)
     return nothing
 end
 
@@ -220,6 +341,10 @@ function _sphere_stage_limiter!(u, integrator, p::St_sphere_jacc, t)
                           w.phimin, scale, lowest < w.phimin, host.lproject)
     host.driftmax[] = max(host.driftmax[], maximum(@view a[:,1]))
     host.walls.removed[] = max(host.walls.removed[], maximum(@view a[:,2]))
+    if c.constrained
+        _sphere_jacc_constrain!(u, c, false)
+        host.lproject && JACC.parallel_for(c.nodes, c.n, _sphere_reproject!, u, c.crd)
+    end
     return nothing
 end
 
