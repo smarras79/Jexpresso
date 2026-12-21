@@ -1,6 +1,3 @@
-using Gridap
-using GridapDistributed
-using PartitionedArrays
 using Base.Threads
 using Printf
 using JLD2
@@ -222,7 +219,7 @@ const _CACHE_FINGERPRINT_KEYS = (
 # rebuilt.
 # v4: cache identity reworked — per-case paths, adaptive runs never read a
 # cache, struct-shape signature added to the fingerprint.
-# v5: :lxy_partition => false no longer goes through GridapGmsh's distributed
+# v5: :lxy_partition => false no longer goes through the old distributed
 # constructor, whose local models carried a layer of ghost cells that were
 # cached as active elements (duplicated across ranks). It now builds the same
 # owned-cells-only models as :lxy_partition => true, on a p4est (Morton-curve)
@@ -286,6 +283,7 @@ function _cache_fingerprint(inputs, nparts::Int)
     fp["__struct_schema__"]  = _struct_schema_signature()
     fp["__case_tag__"]       = _case_tag(inputs)
     fp["__nparts__"] = nparts
+    fp["__mesh_backend__"]   = "jegeom"
     for k in _CACHE_FINGERPRINT_KEYS
         if haskey(inputs, k)
             v = inputs[k]

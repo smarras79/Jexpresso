@@ -7,9 +7,13 @@ and the most feature-complete AMR case in the tree
 (`problems/CompEuler/giga_les_MOST_amr`, which additionally uses pre-adaptation
 and VTK/p4est-forest restart).
 
-AMR is built on `GridapP4est`/p4est: the mesh is a forest of octrees, and
-refining/coarsening an element replaces it with a p4est octree operation
-rather than a full remesh.
+AMR is built on a p4est forest (`JeGeom.P4estForest`): the mesh is a forest of
+octrees, and refining/coarsening an element replaces it with a p4est octree
+operation rather than a full remesh. Leaves are rebalanced across MPI ranks
+after every adapt step, and the state is transferred to the new partition.
+
+For a local JeGeom checkout, run `Pkg.develop(path="/path/to/JeGeom.jl")`
+in Julia with the Jexpresso project active, then run `Pkg.instantiate()`.
 
 ## 1. Minimal setup: `:lamr`
 
@@ -21,12 +25,11 @@ The smallest AMR-enabled case needs three keys in `user_inputs.jl`:
 :amr_max_level => 1,      # maximum octree refinement level (each level halves Δx)
 ```
 
-`amr_freq` and `Δt` together define the AMR cadence: internally
-`Δt_amr = amr_freq * Δt`, and the ODE integrator is re-armed with a new
-`tspan` of length `Δt_amr` after every AMR pass (`build_tspan` in
-`src/io/mod_inputs.jl`, `amr_strategy!` in
-`src/kernel/Adaptivity/Projection.jl`). A smaller `amr_freq` means more
-frequent (and more expensive) remeshing.
+The interval between AMR passes is `amr_freq * Δt`. The first pass is due
+one interval after the original `:tinit` plus the optional `:amr_start_time`
+delay. The last time span ends at `:tend`, even for a partial interval.
+See `_initial_time_window` in `src/io/mod_inputs.jl` and `amr_strategy!` in
+`src/kernel/Adaptivity/Projection.jl`.
 
 `:Δt` in `user_inputs.jl` is the *base* (unrefined, level-0) timestep, not the
 actual one used at runtime. The actual `dt` is rescaled every step by the
@@ -46,9 +49,9 @@ resolution and let AMR shrink it automatically as `amr_max_level`/
 
 You also need a genuinely `N`-dimensional coarse mesh — set `:gmsh_filename`
 to a mesh whose vertices carry exactly `Dc` coordinates for a `Dc`-dimensional
-problem. If `GmshDiscreteModel` reports `Dp != Dc` (check with the snippet in
-the FAQ), AMR will fail with an `AssertionError` deep in `GridapP4est`, not a
-useful message about the mesh.
+problem. If the mesh model reports `Dp != Dc` (check with the snippet in
+the FAQ), AMR will fail with an `AssertionError` while building the forest,
+not a useful message about the mesh.
 
 ## 2. Required user code: `user_get_adapt_flags!`
 
@@ -83,8 +86,8 @@ element left unset defaults to `nothing_flag`.
   (`ngl*ngl` nodes per element).
 - 3D: `connijk[iel, i, j, k]` indexed with three loop indices
   (`ngl*ngl*ngl` nodes per element).
-- `coords` is `mesh.coords`, an `(npoin, Dc)` array — `coords[:,1]`/`[:,2]` are
-  x/y in both cases, `coords[:,3]` is z in 3D only.
+- `coords` is `mesh.coords`, a `3 × npoin` array — `coords[1, ip]` /
+  `coords[2, ip]` are x/y in both cases, `coords[3, ip]` is z in 3D only.
 
 `theta_amr`'s version is the simplest reference: it refines where a
 potential-temperature perturbation `θ - θ_ref` exceeds a tolerance, and
@@ -150,6 +153,21 @@ over), but a case using `:lpreadapt` must define
 `user_get_adapt_flags!` — both are simple `UndefVarError`/`MethodError`s at
 runtime if missing, not caught at setup time.
 
+## 3b. Periodic boundaries and load balancing
+
+Meshes with physical boundary tags `"periodicx"`, `"periodicy"` or
+`"periodicz"` use p4est periodic connectivity. AMR crosses a periodic seam
+with the standard nonconforming mortar constraints (`:ncf`); no extra deck
+keys are required. The 3D reference case is `problems/AdvDiff/3d_periodic`.
+
+After each refinement/coarsening pass, leaves are repartitioned across ranks
+(keeping sibling families together so they can coarsen later) and the nodal
+state is copied/interpolated from the old elements to their new owners, with
+shared nodes synchronized across ranks. After the transfer, coincident
+copies of a node use the value from the highest global element ID. This
+also applies on one rank, where coarse and fine elements can have separate
+local copies of the same node.
+
 ## 4. Restart with AMR: `:lrestart_amr`
 
 ```julia
@@ -159,17 +177,19 @@ runtime if missing, not caught at setup time.
                              # simulation.pvd (read_pvd_last_entry)
 ```
 
-This is the mechanism that actually resumes AMR runs correctly. On write
-(every diagnostic-output step, gated by `:lamr`), Jexpresso saves the p4est
-forest alongside the VTK output (`write_p4est_checkpoint`, called from the
-`affect!` callback in `src/kernel/solvers/TimeIntegrators.jl:413-418`,
-producing `iter_N/iter_N.p4est`). On restart:
+A diagnostic callback saves `iter_N/iter_N.p4est` and the matching VTK
+fields **before** any adaptation due at that time. Keep the original
+`:tinit`, `:amr_start_time`, `:amr_freq`, `:Δt` and diagnostic schedule in
+the restart deck. Set `:restart_vtk_input_dir` to the directory containing
+the original `iter_N` folders when writing to a separate output directory.
+The restart can use a different number of MPI ranks. Keep the same base
+mesh, polynomial order and fields. All ranks need access to the saved
+forest and VTU pieces. Keep `iter_N.pvtu` next to `iter_N/` so the reader
+can distinguish the saved pieces from stale files. Without the manifest
+the directory must contain exactly the original numbered pieces.
 
-1. `sem_setup.jl` (`src/kernel/infrastructure/sem_setup.jl:138-169`) loads the
-   forest via `load_p4est_checkpoint_model` and rebuilds the exact adapted
-   mesh — not just the coarse one — using `mod_mesh_mesh_driver` with
-   all-`nothing_flag` (no further adaptation, just reconstruction), then
-   restores `mesh.ad_lvl` from the loaded forest.
+1. `sem_setup` loads the saved JeGeom forest, reconstructs the mesh with
+   empty adapt flags and restores `mesh.ad_lvl`.
 2. Your case's `initialize.jl` must then read the matching solution data back
    in. Add this at the end of `initialize()`, after building/initializing
    `q` as normal:
@@ -184,8 +204,14 @@ producing `iter_N/iter_N.p4est`). On restart:
    `read_vtk_amr_restart!` (in `src/io/write_output.jl`) is a case-agnostic
    utility — it takes the point-data variable names to read as `varnames`
    (defaulting to giga_les's 7-variable moist set if omitted), so pass your
-   own case's `qoutvars` list here. It reads the VTK output at the resolved
-   `iter_N` and interpolates the requested fields onto the just-rebuilt mesh.
+   own case's `qoutvars` list here.
+
+   The saved pieces follow the global leaf order of the p4est forest.
+   Ranks share the work of reading the piece headers to determine their
+   leaf ranges. Each rank then reads solution data only from pieces that
+   overlap its new range. VTK cell connectivity maps tensor nodes to the
+   new local point numbers. The reader checks coordinates and, when
+   present, global element IDs and refinement levels against the forest.
 
 3. You must also define `user_read_vtu_point_data!` in the case's
    `user_primitives.jl` — it's how `read_vtk_amr_restart!` turns the primitive
@@ -193,10 +219,7 @@ producing `iter_N/iter_N.p4est`). On restart:
 
    ```julia
    function user_read_vtu_point_data!(q, vars, ip_map, mesh)
-       # vars is the Dict returned by read_vtu_point_data — keyed by the
-       # varnames you passed to read_vtk_amr_restart!.
-       # ip_map maps mesh point index -> VTK array index (handles any
-       # reordering between the write and this restart's rank/partition).
+       # Each field is already in local mesh order. ip_map is 1:mesh.npoin.
        for ip = 1:mesh.npoin
            j = ip_map[ip]
            ρ = vars["ρ"][j]
@@ -211,10 +234,55 @@ producing `iter_N/iter_N.p4est`). On restart:
    `read_vtk_amr_restart!` raises a clear error naming this function if it's
    missing, rather than failing deep inside VTK parsing.
 
-`theta_amr`/`3d_amr` don't use `:lrestart_amr` at all — they're the
-"AMR runs, no restart" reference. `theta_amr_hang` (2D) and
-`giga_les_MOST_amr` (3D) are the references for the full VTK/p4est restart
-path.
+4. The driver keeps the restored solution and computes the reference state
+   on the loaded mesh. At an AMR boundary with time left to integrate, it
+   calls `amr_strategy!` once before the first step. Between boundaries it
+   integrates on the saved mesh until the next scheduled pass.
+
+For `CompEuler/3d_amr`, the base step is 0.2 s and the interval is 50 s.
+Resuming `iter_5` at 400 s to reach 500 s runs AMR at 400 and 450 s.
+A snapshot at 425 s would first advance to 450 s.
+
+For a four-rank run that writes `iter_5` and continues to `iter_6`, set
+`:lrestart_amr => true`, `:restart_vtk_iout => 5` and
+`:restart_vtk_input_dir` to the four-rank output directory. Run the same
+case with one and eight ranks in separate output directories. Compare
+the three snapshots at 500 s with
+
+```bash
+julia --project=. test/test_amr_restart.jl saved4/iter_6 resumed1/iter_6 resumed8/iter_6
+```
+
+The test compares the forest, global element order, refinement levels,
+coordinates and six fields in VTK subcell and corner order. For equal
+rank counts it also checks local point numbering exactly. With different
+rank counts a shared node can be computed from a different element, so
+the coordinate tolerance is eight floating-point spacings at the domain
+scale. Without arguments the test checks scheduling and partition changes
+on a small mesh.
+
+### Periodic scalar advection
+
+`AdvDiff/3d_periodic` transports a compact scalar pulse at velocity
+`(0.2, 0.2, 0)` on a box of side length 2. The reference field is zero.
+On restart the case restores `u` directly from the VTU pieces. Keep
+`:tinit => 0.0`, `:tend => 10.0` and `:diagnostics_at_times => 1:1:10`.
+
+Run four ranks through 10 s. To resume at the periodic corner at 5 s,
+set `:lrestart_amr => true`, `:restart_vtk_iout => 5` and point
+`:restart_vtk_input_dir` at the directory containing `iter_5.pvtu`.
+Use separate output directories for one and eight ranks. Pass the three
+directories containing the `iter_N` folders to the regression test.
+
+```bash
+julia --project=. test/test_amr_restart.jl --periodic saved4 resumed1 resumed8
+```
+
+This compares the mesh and full scalar field at each second from 6 to 10.
+The test also checks the pulse against the exact translating cone at 5 s
+and every subsequent output. For this mesh and order the maximum absolute
+nodal error must stay below 0.25 and the minimum above -0.1. These bounds
+catch loss of the pulse or growing oscillations even when all runs agree.
 
 ## 5. Quick-reference: AMR-related `user_inputs.jl` keys
 

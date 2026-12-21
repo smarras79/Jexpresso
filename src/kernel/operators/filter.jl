@@ -438,8 +438,11 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_3D, ::PERT;
                                 params.q_el, params.q_el_pro, params.q_ghost_c,
                                 params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
                                 params.mesh.gip2ip, params.mesh.cgip_local,
-                                ngl-1, params.interp)
+                                ngl-1, params.interp, params.mesh.ip_dup_next)
         end
+    end
+    if ladapt == true
+        _nc_sync_ncf!(B, params.mesh)
     end
 
     @views uaux[:,1:neqs] .= B[:,1:neqs]
@@ -571,8 +574,11 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_3D, ::TOTAL;
                                 params.q_el, params.q_el_pro, params.q_ghost_c,
                                 params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
                                 params.mesh.gip2ip, params.mesh.cgip_local,
-                                ngl-1, params.interp)
+                                ngl-1, params.interp, params.mesh.ip_dup_next)
         end
+    end
+    if ladapt == true
+        _nc_sync_ncf!(B, params.mesh)
     end
 
     @views uaux[:,1:neqs] .= B[:,1:neqs]

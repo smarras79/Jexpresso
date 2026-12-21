@@ -1,3 +1,10 @@
+function user_read_vtu_point_data!(q, vars, ip_map, mesh)
+    u = vars["u"]
+    for ip in 1:mesh.npoin
+        q.qn[ip, 1] = u[ip_map[ip]]
+    end
+end
+
 function user_primitives!(u,qe,uprimitive,::TOTAL)
     uprimitive[1] = u[1]
     uprimitive[2] = u[2]/u[1]

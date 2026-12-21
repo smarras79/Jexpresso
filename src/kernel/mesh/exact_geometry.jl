@@ -163,7 +163,7 @@
 #     to build_metric_terms!.
 #
 #   * REFINEMENT NEEDS THE CIRCLE STATED, not fitted. Refinement happens on the
-#     straight-sided Gridap model and this routine then runs on the result, which
+#     straight-sided model and this routine then runs on the result, which
 #     is the right order — but it means each new boundary vertex arrives at the
 #     MIDPOINT OF A CHORD, a sagitta inside the circle (3.8e-3 on shock_circle at
 #     :init_refine_lvl => 1). The snap handles that: vertices are moved too, and

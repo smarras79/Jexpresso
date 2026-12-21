@@ -1,5 +1,4 @@
 using WriteVTK
-using P4est_wrapper
 
 include("./plotting/jeplots.jl")
 
@@ -484,7 +483,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
     # Write solution to vtk:
     #
     fout_name = string(OUTPUT_DIR, "/iter_", iout)
-    vtkfile = map(mesh.parts) do part
+    vtkfile = let part = _je_part(mesh.parts)
         vtkf = pvtk_grid(fout_name,
                          mesh.coords[1, 1:mesh.npoin],
                          mesh.coords[2, 1:mesh.npoin],
@@ -568,7 +567,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
         vtkf
     end
 
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
 
 end
 
@@ -639,7 +638,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_HEXAHEDRON, Int64[ip1, ip2, ip3, ip4, ip
     # Write solution:
     #
     fout_name = string(OUTPUT_DIR, "/iter_", iout)
-    vtkfile = map(mesh.parts) do part
+    vtkfile = let part = _je_part(mesh.parts)
         vtkf = pvtk_grid(fout_name,
                          mesh.coords[1, 1:mesh.npoin],
                          mesh.coords[2, 1:mesh.npoin],
@@ -705,7 +704,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_HEXAHEDRON, Int64[ip1, ip2, ip3, ip4, ip
         vtkf
     end
     
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
     
 end
 
@@ -754,7 +753,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
     #Reference values only (definied in initial conditions)
     fout_name = string(OUTPUT_DIR, "/", file_name, ".vtu")
     
-    vtkfile = map(parts) do part
+    vtkfile = let part = _je_part(parts)
         vtkf = pvtk_grid(file_name, view(mesh.coords,1,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin)*TFloat(0.0), cells, compress=false;
                         part=part, nparts=nparts, ismain=(part==1))
         vtkf["part", VTKCellData()] = ones(isel -1) * part
@@ -762,7 +761,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
     end
 
     
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
 end
 
 
@@ -806,13 +805,13 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_HEXAHEDRON, Int64[ip1, ip2, ip3, ip4, ip
     fout_name = string(OUTPUT_DIR, "/", file_name, ".vtu")
     
     # vtkfile = vtk_grid(fout_name, view(mesh.coords,1,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin)*TFloat(0.0), cells)
-    vtkfile = map(parts) do part
+    vtkfile = let part = _je_part(parts)
         vtkf = pvtk_grid(file_name, view(mesh.coords,1,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin), view(mesh.coords,3,1:mesh.npoin), cells, compress=false;
                         part=part, nparts=nparts, ismain=(part==1))
         vtkf["part", VTKCellData()] = ones(isel -1) * part
         vtkf
     end
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
     # outfiles = vtk_save(vtkfile)
 end
 
@@ -1214,15 +1213,7 @@ function read_hdf5(SD, INPUT_DIR::String, inputs, npoin, nvar)
     return q, qe
 end
 
-"""
-    read_vtu_cell_data(filename, varnames) -> (Dict{String,Vector{Float64}}, Int)
-
-Read cell-data arrays from a VTK unstructured grid file (.vtu) written in
-appended raw-binary format (as produced by WriteVTK.jl with `compress=false`).
-
-Returns `(data_dict, ncells)`.
-"""
-function read_vtu_cell_data(filename::String, varnames::Vector{String})
+function _vtu_header(filename)
     raw_start, hdr = open(filename, "r") do f
         buf    = read(f, 8192)
         needle = codeunits("<AppendedData")
@@ -1237,6 +1228,31 @@ function read_vtu_cell_data(filename::String, varnames::Vector{String})
     m = match(r"header_type=\"(\w+)\"", hdr)
     HeaderT = (m !== nothing && m[1] == "UInt32") ? UInt32 : UInt64
 
+    return raw_start, hdr, HeaderT
+end
+
+function _vtu_connectivity(filename, count)
+    raw, header, HeaderT = _vtu_header(filename)
+    m = match(r"""<DataArray[^>]*type="(Int32|Int64)"[^>]*Name="connectivity"[^>]*offset="(\d+)"[^>]*>""", header)
+    m === nothing && error("Missing VTU connectivity in $filename")
+    T = m[1] == "Int64" ? Int64 : Int32
+    open(filename, "r") do io
+        seek(io, raw + parse(Int, m[2]))
+        read(io, HeaderT) == count * sizeof(T) || error("Invalid connectivity size in $filename")
+        return read!(io, Vector{T}(undef, count))
+    end
+end
+
+"""
+    read_vtu_cell_data(filename, varnames) -> (Dict{String,Vector{Float64}}, Int)
+
+Read cell-data arrays from a VTK unstructured grid file (.vtu) written in
+appended raw-binary format (as produced by WriteVTK.jl with `compress=false`).
+
+Returns `(data_dict, ncells)`.
+"""
+function read_vtu_cell_data(filename::String, varnames::Vector{String})
+    raw_start, hdr, HeaderT = _vtu_header(filename)
     m = match(r"NumberOfCells=\"(\d+)\"", hdr)
     m === nothing && error("NumberOfCells not found in $filename")
     ncells = parse(Int, m[1])
@@ -1281,28 +1297,7 @@ the interleaved (x,y,z) array of length `3*npoin`.
 """
 function read_vtu_point_data(filename::String, varnames::Vector{String}; field_data=false)
 
-    # --- Read the XML header (everything before the binary AppendedData block) ---
-    # WriteVTK.jl always puts the XML header in the first few KB.
-    raw_start, hdr = open(filename, "r") do f
-        buf    = read(f, 8192)
-        needle = codeunits("<AppendedData")
-        idx    = findfirst(needle, buf)
-        idx === nothing &&
-            error("No <AppendedData> section found in first 8192 bytes of $filename")
-        gt  = findnext(==(UInt8('>')), buf, last(idx))
-        # The '_' marker may be separated from '>' by a newline; scan forward.
-        pos = findnext(==(UInt8('_')), buf, gt)
-        pos === nothing &&
-            error("Could not find '_' marker after <AppendedData ...> in $filename")
-        # pos is the 1-based index of '_'; first data byte is at 0-based file offset = pos
-        pos, String(buf[1:gt-1])
-    end
-
-    # --- Extract metadata from the XML header via regex ---
-    # header_type (UInt32 or UInt64)
-    m = match(r"header_type=\"(\w+)\"", hdr)
-    HeaderT = (m !== nothing && m[1] == "UInt32") ? UInt32 : UInt64
-
+    raw_start, hdr, HeaderT = _vtu_header(filename)
     # NumberOfPoints
     m = match(r"NumberOfPoints=\"(\d+)\"", hdr)
     m === nothing && error("NumberOfPoints not found in VTU header of $filename")
@@ -1533,20 +1528,21 @@ function write_p4est_checkpoint(output_dir::String, iter::Int, partitioned_model
         mkpath(dir)
     end
     MPI.Barrier(comm)
-    # save_data=0: no per-quadrant payload, forest topology only
-    # Dispatch on 2D (p4est_save) vs 3D (p8est_save) to avoid passing the wrong struct type.
-    if partitioned_model.pXest_type isa GridapP4est.P4estType
-        @outputrootonly P4est_wrapper.p4est_save(fname, partitioned_model.ptr_pXest, Cint(0))
-    else
-        @outputrootonly P4est_wrapper.p8est_save(fname, partitioned_model.ptr_pXest, Cint(0))
+    if partitioned_model isa JeForestModel
+        JeGeom.save_forest(partitioned_model.forest, fname)
+        MPI.Barrier(comm)
+        return nothing
     end
+    error("write_p4est_checkpoint: unsupported model type $(typeof(partitioned_model))")
 end
+
+include("amr_restart.jl")
 
 """
     read_vtk_amr_restart!(q, mesh, inputs; output_dir="", varnames=<gigales 7-var set>)
 
 VTK + p4est-forest AMR restart, usable by any case (2D or 3D) — pair with
-`:lrestart_amr`/`load_p4est_checkpoint_model`. Not to be confused with
+`:lrestart_amr`. Not to be confused with
 `read_vtk_restart!` (plain, non-AMR VTK restart for LESICP-style cases).
 Reads primitive point-data fields written by `user_uout!` (named `varnames`
 — must match the case's own `qoutvars`) and reconstructs the conserved state
@@ -1562,10 +1558,8 @@ Optional (auto-detected from simulation.pvd if absent):
 """
 function read_vtk_amr_restart!(q, mesh, inputs; output_dir="",
                            varnames=["ρ", "ρu", "ρv", "ρw", "hl", "ρqt", "ρqp", "pressure"])
-    comm = MPI.COMM_WORLD
+    comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
-    part = rank + 1
-
     vtk_dir = get(inputs, :restart_vtk_input_dir, output_dir)
 
     # Auto-detect iout and tinit from simulation.pvd if not provided
@@ -1593,13 +1587,10 @@ function read_vtk_amr_restart!(q, mesh, inputs; output_dir="",
         end
     end
 
-    iout     = inputs[:restart_vtk_iout]
-    nparts   = MPI.Comm_size(comm)
-    part_str = lpad(part, ndigits(nparts), '0')
-    fname    = joinpath(vtk_dir, "iter_$(iout)", "iter_$(iout)_$(part_str).vtu")
-
+    iout = inputs[:restart_vtk_iout]
+    files, ends = _amr_piece_layout(vtk_dir, iout, mesh, comm)
     if rank == 0
-        @info " Reading VTK restart from: $fname"
+        @info "AMR restart: $(length(files)) saved VTU pieces → $(MPI.Comm_size(comm)) MPI ranks"
     end
 
     if !function_exists(@__MODULE__, :user_read_vtu_point_data!)
@@ -1620,23 +1611,9 @@ user_read_vtu_point_data! not found. Define it in your problem's user_primitives
 """)
     end
 
-    vars, npoin_vtk = read_vtu_point_data(fname, vcat(varnames, "__coords__"))
-
-    npoin_vtk == mesh.npoin ||
-        error("Rank $rank: VTK point count ($npoin_vtk) ≠ mesh.npoin ($(mesh.npoin)).")
-
-    ip_map = vtk_to_mesh_ipmap(vars["__coords__"], @view(mesh.coords[1,:]), @view(mesh.coords[2,:]), @view(mesh.coords[3,:]))
-
-    user_read_vtu_point_data!(q, vars, ip_map, mesh)
-
-    cdata, _ = read_vtu_cell_data(fname, ["gel_id", "ad_lvl"])
-    if haskey(cdata, "ad_lvl") && haskey(cdata, "gel_id")
-        stride = (mesh.ngl - 1)^mesh.nsd
-        for iel = 1:mesh.nelem
-            icell = (iel - 1) * stride + 1
-            @assert Int(cdata["gel_id"][icell]) == mesh.el2gel[iel] "gel_id mismatch at iel=$iel"
-            mesh.ad_lvl[iel] = Int(cdata["ad_lvl"][icell])
-        end
+    _amr_read_checked(comm) do
+        vars = _amr_local_fields(mesh, files, ends, varnames)
+        user_read_vtu_point_data!(q, vars, 1:mesh.npoin, mesh)
     end
 
     if rank == 0

@@ -421,49 +421,35 @@ end
 #--------------------------------------------------------
 # use Metal (for apple) or CUDA (non apple) if we are on GPU
 #--------------------------------------------------------
-# UX: this is the boundary where PartitionedArrays' with_mpi block
-# JIT-compiles its closure on first call (cold mpirun). Tens of
-# seconds is expected here on cold start; subsequent runs in the
-# SAME Julia session are instant. Pre-baking this JIT into the
-# package precompile cache is what PrecompileTools.@compile_workload
-# would do — see the note at the end of this file's output.
 if rank == 0
-    print(" # Entering with_mpi block (PartitionedArrays JIT on first call) ......... ")
+    print(" # Entering driver() ......... ")
     flush(stdout)
 end
 _t_withmpi = time_ns()
+distribute = je_partition(_local_comm)
 if JEXPRESSO_COUPLING_ENABLED
-    with_mpi(; comm = _local_comm) do distribute
-        if rank == 0
-            @printf("DONE (%.2f s) → calling driver()\n", (time_ns() - _t_withmpi) / 1e9)
-            flush(stdout)
-        end
-        driver(nparts,
-               distribute,
-               inputs,
-               OUTPUT_DIR,
-               TFloat;
-               world      = _world,
-               is_coupled = _is_coupled)
-
-        # In coupled (MPMD) mode Fortran waits on a final
-        # MPI_Barrier(MPI_COMM_WORLD) for clean shutdown. The matching
-        # Julia barrier must be issued from inside the with_mpi block
-        # while `_world` is still in scope.
-        if _is_coupled
-            MPI.Barrier(_world)
-        end
+    if rank == 0
+        @printf("DONE (%.2f s) → calling driver()\n", (time_ns() - _t_withmpi) / 1e9)
+        flush(stdout)
+    end
+    driver(nparts,
+           distribute,
+           inputs,
+           OUTPUT_DIR,
+           TFloat;
+           world      = _world,
+           is_coupled = _is_coupled)
+    if _is_coupled
+        MPI.Barrier(_world)
     end
 else
-    with_mpi() do distribute
-        if rank == 0
-            @printf("DONE (%.2f s) → calling driver()\n", (time_ns() - _t_withmpi) / 1e9)
-            flush(stdout)
-        end
-        driver(nparts,
-               distribute,
-               inputs,
-               OUTPUT_DIR,
-               TFloat)
+    if rank == 0
+        @printf("DONE (%.2f s) → calling driver()\n", (time_ns() - _t_withmpi) / 1e9)
+        flush(stdout)
     end
+    driver(nparts,
+           distribute,
+           inputs,
+           OUTPUT_DIR,
+           TFloat)
 end

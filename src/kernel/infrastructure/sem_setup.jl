@@ -169,43 +169,33 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
         mesh, partitioned_model = mod_mesh_mesh_driver(inputs, nparts, distribute)
         # AMR restart: replace coarse/preadapt mesh with the forest saved at checkpoint
         if get(inputs, :lrestart_amr, false)
+            restart_dir = get(inputs, :restart_vtk_input_dir, inputs[:output_dir])
             # Resolve checkpoint iteration index: explicit or auto-detected from simulation.pvd
             iout = if haskey(inputs, :restart_vtk_iout) && inputs[:restart_vtk_iout] > 0
                 inputs[:restart_vtk_iout]
             else
-                pvd_path = joinpath(inputs[:output_dir], "simulation.pvd")
+                pvd_path = joinpath(restart_dir, "simulation.pvd")
                 _, i = read_pvd_last_entry(pvd_path)
                 inputs[:restart_vtk_iout] = i   # cache for initialize()
                 i
             end
-            forest_file = joinpath(inputs[:output_dir], "iter_$(iout)", "iter_$(iout).p4est")
+            forest_file = joinpath(restart_dir, "iter_$(iout)", "iter_$(iout).p4est")
             if rank == 0 
                 println(" # AMR restart: loading p4est forest from $forest_file")
             end
 
-            # Build OctreeDistributedDiscreteModel from the loaded forest
-            @outputrootonly loaded_model = load_p4est_checkpoint_model(partitioned_model, forest_file)
-
-            # Build Jexpresso mesh struct from loaded model using the AMR-adapt path
-            # with no-op flags (all nothing_flag = no further adaptation).
             # Build interp/project from the coarse mesh polynomial order first.
             ξω_base = basis_structs_ξ_ω!(inputs[:interpolation_nodes], mesh.nop, inputs[:backend])
             interp_base, project_base = build_projection_1d(ξω_base.ξ)
             nothing_flags = KernelAbstractions.zeros(CPU(), TInt, 0)   # empty → all nothing_flag
             dummy_uaux    = KernelAbstractions.zeros(CPU(), TFloat, (mesh.npoin, 1))
+            loaded_model = jegeom_forest_load(inputs, forest_file, nparts, rank)
             mesh, partitioned_model, _ = mod_mesh_mesh_driver(
                 inputs, nparts, distribute,
                 nothing_flags, loaded_model, mesh,
                 interp_base, project_base, dummy_uaux)
-            # Restore ad_lvl from the loaded p4est forest. The glue-propagation
-            # path inside mod_mesh_mesh_driver starts from the coarse mesh
-            # (ad_lvl=0) and cannot recover the true refinement levels of the
-            # checkpoint — leaving ad_lvl wrong makes calculate_effective_delta
-            # (the CFL dt scaling in TimeIntegrators.jl) use dt for the wrong,
-            # coarser level: a silent CFL violation, not an immediate crash —
-            # it can take a few RK stages to surface as a DomainError deep in
-            # an equation-of-state call.
-            mesh.ad_lvl = read_ad_lvl_from_p4est(partitioned_model.pXest_type, partitioned_model.ptr_pXest)
+            mesh.ad_lvl = TInt[partitioned_model.local_cells[i].level
+                               for i in 1:mesh.nelem]
         end
     else
         mesh, partitioned_model, uaux_new = mod_mesh_mesh_driver(inputs, nparts, distribute, args...)
@@ -283,6 +273,7 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
         ω   = ξω.ω
     end
     SD = mesh.SD
+    nbdy_facets = SD == NSD_3D() ? mesh.nfaces_bdy : mesh.nedges_bdy
 
     # ── SEM preprocess cache load ────────────────────────────────────────────
     # Reuse metrics + matrix from a previous run with the same fingerprint.
@@ -387,10 +378,10 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
                 matrix  = cached_matrix
             else
                 if (rank == 0) println(" # Build metrics ......") end
-                metrics1 = allocate_metrics(SD, mesh.nelem, mesh.nedges_bdy, Qξ, TFloat, inputs[:backend])
+                metrics1 = allocate_metrics(SD, mesh.nelem, nbdy_facets, Qξ, TFloat, inputs[:backend])
                 @time build_metric_terms!(metrics1, mesh, basis1, Nξ, Qξ, ξ, ω1, TFloat, COVAR(), SD; backend = inputs[:backend])
 
-                metrics2 = allocate_metrics_laguerre(SD, mesh.nelem_semi_inf, mesh.nedges_bdy, Qξ, mesh.ngr, TFloat, inputs[:backend])
+                metrics2 = allocate_metrics_laguerre(SD, mesh.nelem_semi_inf, nbdy_facets, Qξ, mesh.ngr, TFloat, inputs[:backend])
                 build_metric_terms!(metrics2, mesh, basis1, basis2, Nξ, Qξ, mesh.ngr, mesh.ngr, ξ, ω1, ω2, TFloat, COVAR(), SD; backend = inputs[:backend])
 
                 metrics = (metrics1, metrics2)
@@ -452,7 +443,7 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
                 end
             else
                 if (rank == 0) println(" # Build metrics ......") end
-                metrics = allocate_metrics(SD, mesh.nelem, mesh.nedges_bdy, Qξ, TFloat, inputs[:backend])
+                metrics = allocate_metrics(SD, mesh.nelem, nbdy_facets, Qξ, TFloat, inputs[:backend])
                 @mpi_time build_metric_terms!(metrics, mesh, basis, Nξ, Qξ, ξ, ω, TFloat, COVAR(), SD; backend = inputs[:backend])
                 if (rank == 0) println(" # Build metrics ...... END") end
 
@@ -492,9 +483,9 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
                 matrix  = cached_matrix
             else
                 if (rank == 0) println(" # Build metrics ......") end
-                metrics1 = allocate_metrics(SD, mesh.nelem, mesh.nedges_bdy, Qξ, TFloat, inputs[:backend])
+                metrics1 = allocate_metrics(SD, mesh.nelem, nbdy_facets, Qξ, TFloat, inputs[:backend])
                 build_metric_terms!(metrics1, mesh, basis[1], Nξ, Qξ, ξ, ω, TFloat, COVAR(), SD; backend = inputs[:backend])
-                metrics2 = allocate_metrics(SD, mesh.nelem_semi_inf, mesh.nedges_bdy, mesh.ngr, TFloat, inputs[:backend])
+                metrics2 = allocate_metrics(SD, mesh.nelem_semi_inf, nbdy_facets, mesh.ngr, TFloat, inputs[:backend])
                 build_metric_terms_1D_Laguerre!(metrics2, mesh, basis[2], mesh.ngr, mesh.ngr, ξ2, ω2, inputs, TFloat, COVAR(), SD;backend = inputs[:backend])
 
                 metrics = (metrics1, metrics2)
@@ -527,7 +518,7 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
                                                       inputs,inputs[:backend])
                 end
             else
-                metrics = allocate_metrics(SD, mesh.nelem, mesh.nedges_bdy, Qξ, TFloat, inputs[:backend])
+                metrics = allocate_metrics(SD, mesh.nelem, nbdy_facets, Qξ, TFloat, inputs[:backend])
                 @time build_metric_terms!(metrics, mesh, basis, Nξ, Qξ, ξ, ω, TFloat, COVAR(), SD; backend = inputs[:backend])
 
                 if (inputs[:lperiodic_1d])

@@ -85,9 +85,8 @@ function user_inputs()
         :amr_freq            => 250,
         :amr_max_level       => 2,
         #---------------------------------------------------------------------------
-        # AMR restart: resume from iter_6 (t=250, given diagnostics_at_times
-        # = 50:50:500 and iter_1 = the t=0 IC write). Loads the p4est forest
-        # saved at iter_6/iter_6.p4est and the matching VTK solution data.
+        # With diagnostics every 100 s, iter_5 is t=400 and iter_6 is t=500.
+        # Keep tinit at 0 and set tend beyond the selected snapshot to resume.
         # See docs/amr_setup.md section 4.
         #---------------------------------------------------------------------------
         :lrestart_amr        => false,
