@@ -3,8 +3,6 @@
 using Documenter, PrettyTables, Latexify
 using Jexpresso
 
-cp("./docs/Project.toml", "./docs/src/assets/Project.toml", force = true)
-
 pages = [
         "Home" => "index.md",
          "Performance" => "features/performance.md",

@@ -205,9 +205,8 @@ answered. Filing the plan here so it does not get lost.
    - `ParMETIS_jll` — Yggdrasil ships the C library, but I am not aware
      of a high-level Julia wrapper. May need to write the ccalls
      directly, which is real work.
-   - Native partitioning hooks in `GridapDistributed` /
-     `PartitionedArrays` (already deps in `Project.toml`). Worth a
-     careful read before reinventing.
+   - JeGeom uses p4est to repartition adaptive meshes. Evaluate that
+     partition against the same load-balance and communication metrics.
    - **Decision needed**: do we accept the serial-METIS limitation
      (partition on rank 0, broadcast assignment), or commit to
      ParMETIS_jll and the wrapper work?
