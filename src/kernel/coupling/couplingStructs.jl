@@ -229,7 +229,10 @@ const _CACHE_FINGERPRINT_KEYS = (
 # collide when an edge runs towards decreasing coordinate (the global mass
 # summed unrelated nodes); cached metrics and mass of Laguerre meshes are
 # wrong. :xfac_laguerre/:yfac_laguerre added to the fingerprint.
-const _CACHE_SCHEMA_VERSION = 5
+# v6: St_metrics gained the array-type parameters A1/A2 (typed fields). The
+# field names did not change, so __struct_schema__ does not see it; caches
+# holding the 4-parameter St_metrics must not be loaded.
+const _CACHE_SCHEMA_VERSION = 6
 
 # Signature of the field sets of the structs that get serialized into the
 # caches (St_mesh in the mesh cache, St_metrics in the SEM cache).
