@@ -552,11 +552,18 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
         #
         # Element learning / static condensation node sets
         #
-        new_matrix      = remove_arrays!(mesh.poin_in_edge, mesh.poin_in_bdy_edge)
-        new_no_bdy_poin = replace_shared_values!(new_matrix, mesh.poin_in_bdy_edge)
-        
-        mesh.∂O       = unroll_positive_unique(new_no_bdy_poin)
-        mesh.Γ        = unroll_positive_unique(mesh.poin_in_bdy_edge)
+        if mesh.nsd == 3
+            # 3D: Γ are the nodes of the boundary faces, ∂O the nodes on the
+            # surface of any element that are not on Γ.
+            mesh.Γ, mesh.∂O = element_skeleton_node_sets_3d(mesh.connijk, mesh.poin_in_bdy_face,
+                                                            Int(mesh.nelem), Int(mesh.ngl), Int(mesh.npoin))
+        else
+            new_matrix      = remove_arrays!(mesh.poin_in_edge, mesh.poin_in_bdy_edge)
+            new_no_bdy_poin = replace_shared_values!(new_matrix, mesh.poin_in_bdy_edge)
+
+            mesh.∂O       = unroll_positive_unique(new_no_bdy_poin)
+            mesh.Γ        = unroll_positive_unique(mesh.poin_in_bdy_edge)
+        end
         mesh.∂τ       = vcat(mesh.Γ, mesh.∂O)
         mesh.Io       = view(mesh.internal_poin_in_elem, :)
         mesh.lengthIo = length(mesh.Io)

@@ -440,6 +440,79 @@ function _build_laplace_matrix_2d!(Le, ψ, dψ, ω, dξdx, dξdy, dηdx, dηdy, 
     return Le
 end
 
+#
+# 3D: Le[iel,I,J] with I = i + (j-1)(N+1) + (k-1)(N+1)^2, the same tensor index
+# as the 3D mass matrix.
+#
+function build_laplace_matrix(SD::NSD_3D, ψ, dψ, ω, nelem, mesh, metrics, N, Q, T)
+
+    nloc = (N + 1)^3
+    Le   = zeros(Int(nelem), nloc, nloc)
+
+    # Function barrier, as in 2D.
+    _build_laplace_matrix_3d!(Le, ψ, dψ, ω,
+                              metrics.dξdx, metrics.dξdy, metrics.dξdz,
+                              metrics.dηdx, metrics.dηdy, metrics.dηdz,
+                              metrics.dζdx, metrics.dζdy, metrics.dζdz,
+                              metrics.Je, Int(nelem), N, Q)
+
+    return Le
+end
+
+#
+# Ke = Gxᵀ W Gx + Gyᵀ W Gy + Gzᵀ W Gz, where row q = (k,l,o) of Gx, Gy, Gz holds
+# the physical gradient of every basis function at quadrature point q.
+#
+function _build_laplace_matrix_3d!(Le, ψ, dψ, ω,
+                                   dξdx, dξdy, dξdz, dηdx, dηdy, dηdz, dζdx, dζdy, dζdz,
+                                   Je, nelem, N, Q)
+
+    nloc = (N + 1)^3
+    nq   = (Q + 1)^3
+    Gx   = zeros(nq, nloc)
+    Gy   = zeros(nq, nloc)
+    Gz   = zeros(nq, nloc)
+    WGx  = zeros(nq, nloc)
+    WGy  = zeros(nq, nloc)
+    WGz  = zeros(nq, nloc)
+    Ke   = zeros(nloc, nloc)
+
+    @inbounds for iel = 1:nelem
+        for o = 1:Q+1, l = 1:Q+1, k = 1:Q+1
+            q  = k + (l - 1)*(Q + 1) + (o - 1)*(Q + 1)*(Q + 1)
+            ξx = dξdx[iel,k,l,o]; ξy = dξdy[iel,k,l,o]; ξz = dξdz[iel,k,l,o]
+            ηx = dηdx[iel,k,l,o]; ηy = dηdy[iel,k,l,o]; ηz = dηdz[iel,k,l,o]
+            ζx = dζdx[iel,k,l,o]; ζy = dζdy[iel,k,l,o]; ζz = dζdz[iel,k,l,o]
+            wq = ω[k]*ω[l]*ω[o]*Je[iel,k,l,o]
+            for r = 1:N+1, n = 1:N+1, m = 1:N+1
+                I    = m + (n - 1)*(N + 1) + (r - 1)*(N + 1)*(N + 1)
+                dΨdξ = dψ[m,k]*ψ[n,l]*ψ[r,o]
+                dΨdη = ψ[m,k]*dψ[n,l]*ψ[r,o]
+                dΨdζ = ψ[m,k]*ψ[n,l]*dψ[r,o]
+                gx   = dΨdξ*ξx + dΨdη*ηx + dΨdζ*ζx
+                gy   = dΨdξ*ξy + dΨdη*ηy + dΨdζ*ζy
+                gz   = dΨdξ*ξz + dΨdη*ηz + dΨdζ*ζz
+                Gx[q,I]  = gx
+                Gy[q,I]  = gy
+                Gz[q,I]  = gz
+                WGx[q,I] = wq*gx
+                WGy[q,I] = wq*gy
+                WGz[q,I] = wq*gz
+            end
+        end
+
+        mul!(Ke, transpose(Gx), WGx)
+        mul!(Ke, transpose(Gy), WGy, 1.0, 1.0)
+        mul!(Ke, transpose(Gz), WGz, 1.0, 1.0)
+
+        for J = 1:nloc, I = 1:nloc
+            Le[iel,I,J] = Ke[I,J]
+        end
+    end
+
+    return Le
+end
+
 function build_laplace_matrix_lag(SD::NSD_2D, ψ, dψ, ω, mesh, metrics, N, Q, T)
     
     Le = zeros((N+1),(N+1))
@@ -753,6 +826,44 @@ function _DSS_laplace_sparse(Lel::AbstractArray{T,5}, connijk::AbstractArray{<:I
     resize!(I_vec, k); resize!(J_vec, k); resize!(V_vec, k)
 
     # Create sparse matrix and sum duplicate entries automatically
+    return sparse(I_vec, J_vec, V_vec)
+end
+
+
+#
+# 3D element matrices Lel[iel,I,J], I = i + (j-1)ngl + (k-1)ngl^2
+#
+function _DSS_laplace_sparse(Lel::AbstractArray{T,3}, connijk::AbstractArray{<:Integer,4},
+                             nelem::Int, ngl::Int) where {T}
+
+    nloc        = ngl^3
+    max_entries = nloc * nloc * nelem
+
+    I_vec = Vector{Int}(undef, max_entries)
+    J_vec = Vector{Int}(undef, max_entries)
+    V_vec = Vector{Float64}(undef, max_entries)
+    gl    = Vector{Int}(undef, nloc)
+
+    k = 0
+    @inbounds for iel = 1:nelem
+        for o = 1:ngl, n = 1:ngl, m = 1:ngl
+            gl[m + (n - 1)*ngl + (o - 1)*ngl*ngl] = Int(connijk[iel, m, n, o])
+        end
+        for J = 1:nloc
+            JP = gl[J]
+            for I = 1:nloc
+                val = Lel[iel, I, J]
+                if abs(val) > eps(Float64)  # Skip near-zero entries
+                    k += 1
+                    I_vec[k] = gl[I]
+                    J_vec[k] = JP
+                    V_vec[k] = val
+                end
+            end
+        end
+    end
+    resize!(I_vec, k); resize!(J_vec, k); resize!(V_vec, k)
+
     return sparse(I_vec, J_vec, V_vec)
 end
 

@@ -1,5 +1,6 @@
 #---------------------------------------------------------------------------------------
-# Static condensation benchmark (standalone Lx = RHS path, 2D quadrilaterals).
+# Static condensation benchmark (standalone Lx = RHS path; 2D quadrilaterals and
+# 3D hexahedra).
 #
 # Solves  -∇²u = f,  u = g on Γ  twice on the same spectral-element space and
 # times the two solves stage by stage:
@@ -55,17 +56,45 @@ sc_new_timings() = Dict{Symbol,Float64}(s => 0.0 for s in SC_STAGES)
 sc_total(t)      = sum(t[s] for s in SC_STAGES)
 
 #
-# Element-local maps: for every element and every local node l of mesh.conn
-# (boundary first, interior last) the tensor index I = m + (n-1)*ngl of the same
-# node in mesh.connijk, which is how the element matrices Le are indexed.
+# Element-local maps. For every element:
+#   lconn[iel, l]  global node of local node l, boundary nodes of the element
+#                  first and interior nodes last
+#   perm[l, iel]   tensor index of local node l in the element matrices Le
+#                  (I = m + (n-1)ngl in 2D, I = m + (n-1)ngl + (o-1)ngl^2 in 3D)
+# In 2D the ordering is the one of mesh.conn; in 3D it is built from mesh.connijk.
 #
 function sc_local_maps(mesh)
 
     ngl   = Int(mesh.ngl)
     nelem = Int(mesh.nelem)
+
+    if mesh.SD isa NSD_3D
+        nloc  = ngl^3
+        nint  = (ngl - 2)^3
+        nbdy  = nloc - nint
+        lconn = zeros(Int, nelem, nloc)
+        perm  = zeros(Int, nloc, nelem)
+        for iel = 1:nelem
+            lb = 0
+            li = nbdy
+            for o = 1:ngl, n = 1:ngl, m = 1:ngl
+                I = m + (n - 1)*ngl + (o - 1)*ngl*ngl
+                if 1 < m < ngl && 1 < n < ngl && 1 < o < ngl
+                    li += 1; l = li
+                else
+                    lb += 1; l = lb
+                end
+                lconn[iel, l] = Int(mesh.connijk[iel, m, n, o])
+                perm[l, iel]  = I
+            end
+        end
+        return lconn, perm, nbdy, nint
+    end
+
     nloc  = ngl^2
     nint  = (ngl - 2)^2
     nbdy  = nloc - nint
+    lconn = Matrix{Int}(mesh.conn[1:nelem, 1:nloc])
 
     perm = zeros(Int, nloc, nelem)
     lut  = Dict{Int,Int}()
@@ -75,7 +104,7 @@ function sc_local_maps(mesh)
             lut[Int(mesh.connijk[iel, m, n])] = m + (n - 1)*ngl
         end
         for l = 1:nloc
-            perm[l, iel] = lut[Int(mesh.conn[iel, l])]
+            perm[l, iel] = lut[lconn[iel, l]]
         end
         # the last nint local nodes must be the tensor-interior nodes
         for l = nbdy+1:nloc
@@ -87,7 +116,7 @@ function sc_local_maps(mesh)
         end
     end
 
-    return perm, nbdy, nint
+    return lconn, perm, nbdy, nint
 end
 
 #
@@ -196,7 +225,7 @@ end
 #
 # Condensed solve.
 #
-function sc_condensed_solve(sem, f_nodal, gΓ, solver, perm, nbdy, nint, opts)
+function sc_condensed_solve(sem, f_nodal, gΓ, solver, lconn, perm, nbdy, nint, opts)
 
     mesh = sem.mesh
 
@@ -204,14 +233,14 @@ function sc_condensed_solve(sem, f_nodal, gΓ, solver, perm, nbdy, nint, opts)
     Le, b = sc_element_matrices(sem, f_nodal)
     t_assembly = (time_ns() - t0)/1e9
 
-    r = _sc_condensed_solve(Le, b, mesh.conn, mesh.∂τ, mesh.∂O, mesh.Γ, gΓ, solver, perm, nbdy, nint,
+    r = _sc_condensed_solve(Le, b, lconn, mesh.∂τ, mesh.∂O, mesh.Γ, gΓ, solver, perm, nbdy, nint,
                             Int(mesh.nelem), Int(mesh.npoin), Int(mesh.lengthΓ), opts.rtol, opts.maxit)
     r.t[:assembly] += t_assembly
 
     return r
 end
 
-function _sc_condensed_solve(Le::Array{Float64,5}, b::Vector{Float64}, conn, ∂τ, ∂O, Γ, gΓ::Vector{Float64},
+function _sc_condensed_solve(Le::Array{Float64}, b::Vector{Float64}, conn::Matrix{Int}, ∂τ, ∂O, Γ, gΓ::Vector{Float64},
                              solver, perm::Matrix{Int}, nbdy::Int, nint::Int,
                              nelem::Int, npoin::Int, lengthΓ::Int, rtol::Float64, maxit::Int)
 
@@ -336,12 +365,39 @@ function _sc_condensed_solve(Le::Array{Float64,5}, b::Vector{Float64}, conn, ∂
 end
 
 #
+# Dirichlet values on Γ in 3D, from user_bc_dirichlet! on the boundary faces.
+#
+function sc_dirichlet_values_3d(mesh, params, qp, inputs)
+    npoin = Int(mesh.npoin)
+    ngl   = Int(mesh.ngl)
+    neqs  = Int(qp.neqs)
+    g     = zeros(Float64, npoin)
+    qbdy  = zeros(Float64, neqs)
+    q0    = zeros(Float64, neqs)
+    nx = params.metrics.nx; ny = params.metrics.ny; nz = params.metrics.nz
+    for iface = 1:Int(mesh.nfaces_bdy), j = 1:ngl, i = 1:ngl
+        ip = Int(mesh.poin_in_bdy_face[iface, i, j])
+        fill!(qbdy, 4325789.0)
+        user_bc_dirichlet!(q0, @view(mesh.coords[:, ip]), 0.0,
+                           mesh.bdy_face_type[iface], qbdy,
+                           nx[iface, i, j], ny[iface, i, j], nz[iface, i, j],
+                           mesh.xmin, mesh.xmax, mesh.ymin, mesh.ymax, mesh.zmin, mesh.zmax,
+                           @view(params.qp.qe[ip, :]), inputs[:SOL_VARS_TYPE])
+        qbdy[1] == 4325789.0 &&
+            error(" static condensation: user_bc_dirichlet! set no Dirichlet value on boundary face $iface (only Dirichlet boundaries are supported)")
+        g[ip] = qbdy[1]
+    end
+    return g[mesh.Γ]
+end
+
+#
 # Driver: validation, timed repetitions, report.
 #
 function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
 
     mesh = sem.mesh
-    mesh.SD isa NSD_2D || error(" static condensation: only 2D quadrilateral meshes are supported")
+    (mesh.SD isa NSD_2D || mesh.SD isa NSD_3D) || error(" static condensation: only 2D quadrilateral and 3D hexahedral meshes are supported")
+    is3d = mesh.SD isa NSD_3D
     inputs[:lsparse]   || error(" static condensation: requires :lsparse => true")
 
     npoin  = Int(mesh.npoin)
@@ -368,38 +424,47 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
                                    inputs[:CL], inputs[:SOL_VARS_TYPE];
                                    neqs=1, x=mesh.coords[1,ip], y=mesh.coords[2,ip],
                                    xmax=mesh.xmax, xmin=mesh.xmin,
-                                   ymax=mesh.ymax, ymin=mesh.ymin)
+                                   ymax=mesh.ymax, ymin=mesh.ymin,
+                                   (is3d ? (; z=mesh.coords[3,ip], zmax=mesh.zmax, zmin=mesh.zmin) : (;))...)
     end
 
-    # Jexpresso's standard Ax=b path (Dirichlet rows + sparse LU): gives g_Γ and an
-    # independent reference solution. Not timed.
-    RHSbc = sem.matrix.M .* f_nodal
-    apply_boundary_conditions_lin_solve!(sem.matrix.L,
-                                         0.0, params.qp.qe,
-                                         params.mesh.coords,
-                                         params.metrics.nx,
-                                         params.metrics.ny,
-                                         params.metrics.nz,
-                                         npoin,
-                                         params.mesh.npoin_linear,
-                                         params.mesh.poin_in_bdy_edge,
-                                         params.mesh.poin_in_bdy_face,
-                                         params.mesh.nedges_bdy,
-                                         params.mesh.nfaces_bdy,
-                                         params.mesh.ngl, params.mesh.ngr,
-                                         params.mesh.nelem_semi_inf,
-                                         params.basis.ψ, params.basis.dψ,
-                                         0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                                         RHSbc, 0.0, params.ubdy,
-                                         params.mesh.connijk_lag,
-                                         params.mesh.bdy_edge_in_elem,
-                                         params.mesh.bdy_edge_type,
-                                         params.ω, qp.neqs,
-                                         params.inputs, params.AD, mesh.SD)
-    gΓ    = RHSbc[mesh.Γ]
-    u_std = sem.matrix.L \ RHSbc
+    if is3d
+        # 3D: Jexpresso has no Lx = RHS boundary routine in 3D. The Dirichlet data
+        # g_Γ come from user_bc_dirichlet! on the boundary faces; there is no
+        # independent reference solve.
+        gΓ    = sc_dirichlet_values_3d(mesh, params, qp, inputs)
+        u_std = nothing
+    else
+        # Jexpresso's standard Ax=b path (Dirichlet rows + sparse LU): gives g_Γ and an
+        # independent reference solution. Not timed.
+        RHSbc = sem.matrix.M .* f_nodal
+        apply_boundary_conditions_lin_solve!(sem.matrix.L,
+                                             0.0, params.qp.qe,
+                                             params.mesh.coords,
+                                             params.metrics.nx,
+                                             params.metrics.ny,
+                                             params.metrics.nz,
+                                             npoin,
+                                             params.mesh.npoin_linear,
+                                             params.mesh.poin_in_bdy_edge,
+                                             params.mesh.poin_in_bdy_face,
+                                             params.mesh.nedges_bdy,
+                                             params.mesh.nfaces_bdy,
+                                             params.mesh.ngl, params.mesh.ngr,
+                                             params.mesh.nelem_semi_inf,
+                                             params.basis.ψ, params.basis.dψ,
+                                             0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                             RHSbc, 0.0, params.ubdy,
+                                             params.mesh.connijk_lag,
+                                             params.mesh.bdy_edge_in_elem,
+                                             params.mesh.bdy_edge_type,
+                                             params.ω, qp.neqs,
+                                             params.inputs, params.AD, mesh.SD)
+        gΓ    = RHSbc[mesh.Γ]
+        u_std = sem.matrix.L \ RHSbc
+    end
 
-    perm, nbdy, nint = sc_local_maps(mesh)
+    lconn, perm, nbdy, nint = sc_local_maps(mesh)
 
     #-----------------------------------------------------
     # Timed repetitions (single-threaded BLAS; one untimed warm-up for the JIT)
@@ -415,7 +480,7 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
             GC.gc()
             full = sc_full_solve(sem, f_nodal, gΓ, solver, opts)
             GC.gc()
-            cond = sc_condensed_solve(sem, f_nodal, gΓ, solver, perm, nbdy, nint, opts)
+            cond = sc_condensed_solve(sem, f_nodal, gΓ, solver, lconn, perm, nbdy, nint, opts)
             if irep > 0
                 push!(tF, full.t)
                 push!(tC, cond.t)
@@ -434,7 +499,7 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
     free    = mesh.O
     resfull = norm(full.A[free, :]*cond.u - full.b[free])/norm(full.b[free])   # recovered Condensed solution in the full system
     pairL2  = l2(full.u - cond.u)
-    stdL2   = l2(full.u - u_std)
+    stdL2   = u_std === nothing ? NaN : l2(full.u - u_std)
     errF    = l2(full.u - uex)
     errC    = l2(cond.u - uex)
 
@@ -463,7 +528,7 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
     @printf(" # solve-system residual  Full/Condensed : %.3e / %.3e\n", full.res, cond.res)
     @printf(" # recovered full residual (Condensed)   : %.3e\n", resfull)
     @printf(" # L2 difference Full - Condensed        : %.3e\n", pairL2)
-    @printf(" # L2 difference Full - Jexpresso Ax=b   : %.3e\n", stdL2)
+    u_std === nothing || @printf(" # L2 difference Full - Jexpresso Ax=b   : %.3e\n", stdL2)
     @printf(" # L2 error vs exact  Full/Condensed     : %.3e / %.3e\n", errF, errC)
 
     fname = joinpath(OUTPUT_DIR, string("static_condensation_nop", N, "_", solver, ".csv"))

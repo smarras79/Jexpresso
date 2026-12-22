@@ -123,6 +123,35 @@ function replace_shared_values!(A::Matrix{Int}, B::Matrix{Int})
     return A
 end
 
+#
+# Node sets of the element skeleton in 3D (element learning / static condensation):
+# Γ  = nodes of the boundary faces, in order of first appearance
+# ∂O = nodes lying on the surface of an element that are not in Γ, in order of
+#      first appearance when sweeping the elements
+#
+function element_skeleton_node_sets_3d(connijk::AbstractArray{TI,4}, poin_in_bdy_face::AbstractArray{<:Integer,3},
+                                       nelem::Int, ngl::Int, npoin::Int) where {TI<:Integer}
+    flag = zeros(Int8, npoin)        # 1: in Γ, 2: in ∂O
+    Γ    = Vector{TI}()
+    ∂O   = Vector{TI}()
+    for ip in poin_in_bdy_face
+        if ip > 0 && flag[ip] == 0
+            flag[ip] = 1
+            push!(Γ, ip)
+        end
+    end
+    @inbounds for iel = 1:nelem, k = 1:ngl, j = 1:ngl, i = 1:ngl
+        if i == 1 || i == ngl || j == 1 || j == ngl || k == 1 || k == ngl
+            ip = connijk[iel, i, j, k]
+            if flag[ip] == 0
+                flag[ip] = 2
+                push!(∂O, ip)
+            end
+        end
+    end
+    return Γ, ∂O
+end
+
 function unroll_positive_unique(A::Matrix{<:Int})
     # Preallocate a BitSet for tracking seen values, which is efficient for unique checks.
     seen = BitSet()
