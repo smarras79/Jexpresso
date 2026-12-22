@@ -353,18 +353,9 @@ end
 #
 pp_eval_points(lo, hi) = [lo + (hi - lo)*(i - 0.5)/97 for i = 1:97]
 
-function pp_lagrange_row(ξ, w, x)
-    k = findfirst(==(x), ξ)
-    k === nothing || return [i == k ? 1.0 : 0.0 for i in eachindex(ξ)]
-    r = w ./ (x .- ξ)
-    return r ./ sum(r)
-end
-
-# Matrix from the nodal values of a 1D basis to the evaluation points.
-function pp_interpolation(ξ, pts)
-    w = [1/prod(ξ[i] - ξ[j] for j in eachindex(ξ) if j != i) for i in eachindex(ξ)]
-    return permutedims(reduce(hcat, [pp_lagrange_row(ξ, w, x) for x in pts]))
-end
+# Matrix from the values at the nodes ξ of a 1D Lagrange basis to the points pts
+# (Kopriva's barycentric interpolation, Kopriva_functions.jl).
+pp_interpolation(ξ, pts) = PolynomialInterpolationMatrix(ξ, BarycentricWeights(ξ), pts)
 
 function pp_sem_evaluator(mesh, xe, ye)
     ngl = Int(mesh.ngl); nelem = Int(mesh.nelem)
@@ -434,11 +425,11 @@ function pp_methods(sem, inputs, case, μ, solvers, xe, ye)
                      eval = u -> Ex*u*Ey,
                      setup = Δt -> pp_fft_setup(αu, uniform, Ls, Δt), step! = pp_fft_step!))
 
-        xc = [lo[1] + Ls[1]*(cospi(j/N) + 1)/2 for j = 0:N]; yc = [lo[2] + Ls[2]*(cospi(j/N) + 1)/2 for j = 0:N]
+        ξc = cheb_cgl_nodes(N)
+        xc = [lo[1] + Ls[1]*(ξ + 1)/2 for ξ in ξc]; yc = [lo[2] + Ls[2]*(ξ + 1)/2 for ξ in ξc]
         αc = gridα(xc, yc)
-        w  = [(-1.0)^j*(j == 0 || j == N ? 0.5 : 1.0) for j = 0:N]
-        Cx = permutedims(reduce(hcat, [pp_lagrange_row(xc, w, p) for p in xe]))
-        Cy = reduce(hcat, [pp_lagrange_row(yc, w, p) for p in ye])
+        Cx = pp_interpolation(xc, xe)
+        Cy = permutedims(pp_interpolation(yc, ye))
         push!(list, (; method = "chebyshev", solver = uniform ? "direct" : "gmres",
                      x = [a for a in xc, b in yc], y = [b for a in xc, b in yc], mass = 1.0,
                      eval = u -> Cx*u*Cy,

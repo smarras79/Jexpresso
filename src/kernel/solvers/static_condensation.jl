@@ -465,7 +465,8 @@ function sc_spectral_comparison(mesh, params, inputs, nreps)
     xu   = ntuple(d -> [lo[d] + j*Ls[d]/N for j = 1:N-1], ND)
     Fu   = [Float64(src(ntuple(d -> xu[d][I[d]], ND))) for I in CartesianIndices(ntuple(_ -> N-1, ND))]
     # Chebyshev: all CGL nodes
-    xc   = ntuple(d -> [lo[d] + Ls[d]*(cospi(j/N) + 1)/2 for j = 0:N], ND)
+    ξc   = cheb_cgl_nodes(N)
+    xc   = ntuple(d -> [lo[d] + Ls[d]*(ξ + 1)/2 for ξ in ξc], ND)
     Fc   = [Float64(src(ntuple(d -> xc[d][I[d]], ND))) for I in CartesianIndices(ntuple(_ -> N+1, ND))]
 
     rows = NamedTuple[]
