@@ -36,6 +36,8 @@
 #   :pp_lerrors     also run to :pp_tend and measure the errors
 #   :pp_lreference  only compute the reference solutions used by the error runs
 #   :pp_ref_dir     folder of the reference solutions
+#   :pp_snapshots   times at which the heated problem is written out; if not empty,
+#                   only these runs are made (every method, first of :pp_dts)
 #   :pp_rtol        relative tolerance of CG and GMRES
 #   :pp_maxit       maximum number of iterations
 #
@@ -467,9 +469,10 @@ end
 
 #
 # March nsteps steps. Returns the final nodal values, the time and the iteration
-# count of every step. Evaluating q is not timed.
+# count of every step. Evaluating q is not timed. onstep(n, u) is called after every
+# step, also outside the timing.
 #
-function pp_march(m, S, problem, case, μ, Δt, nsteps, rtol, maxit)
+function pp_march(m, S, problem, case, μ, Δt, nsteps, rtol, maxit; onstep = (n, u) -> nothing)
     src(t) = Float64[user_pp_source(problem, case, μ, a, b, t, Δt) for (a, b) in zip(m.x, m.y)]
     s     = isinf(Δt) ? 0.0 : 1/Δt
     u     = isinf(Δt) ? zeros(size(m.x)) : Float64[something(user_pp_solution(problem, a, b, 0.0), 0.0) for (a, b) in zip(m.x, m.y)]
@@ -484,6 +487,7 @@ function pp_march(m, S, problem, case, μ, Δt, nsteps, rtol, maxit)
         iters[n], okn = m.step!(u, S, b, rtol, maxit)
         times[n] = (time_ns() - t0)/1e9
         ok &= okn
+        onstep(n, u)
     end
     return u, times, iters, ok
 end
@@ -518,7 +522,9 @@ function parametric_parabolic_solve!(sem, params, qp, inputs, OUTPUT_DIR)
     nblas = BLAS.get_num_threads()
     BLAS.set_num_threads(1)
     try
-        if get(inputs, :pp_lreference, false)
+        if !isempty(get(inputs, :pp_snapshots, Float64[]))
+            pp_snapshot_runs(sem, params, inputs, cases, samples, dts[1], rtol, maxit, xe, ye, OUTPUT_DIR)
+        elseif get(inputs, :pp_lreference, false)
             mkpath(refdir)
             for case in cases, sample in (case == "uniform" ? samples[1:1] : samples)
                 μ = user_pp_parameters(case, sample)
@@ -539,6 +545,43 @@ function parametric_parabolic_solve!(sem, params, qp, inputs, OUTPUT_DIR)
     end
     println(BLUE_FG(string(" # PARAMETRIC PARABOLIC BENCHMARK ....... DONE")))
     return nothing
+end
+
+#
+# Solutions of the heated problem at the times :pp_snapshots, for plots: one CSV file
+# per case, sample and method with the columns x, y, α and u at each time, on the
+# common evaluation points (tools/plot_parametric_parabolic_snapshots.py). The
+# condensed solution is also written in the output format of the run.
+#
+function pp_snapshot_runs(sem, params, inputs, cases, samples, Δt, rtol, maxit, xe, ye, OUTPUT_DIR)
+    ts   = sort(Float64.(inputs[:pp_snapshots]))
+    ns   = round.(Int, ts ./ Δt)
+    all(>=(1), ns) || error(" parametric parabolic: the times in :pp_snapshots must be at least one time step")
+    iout = 0
+    for case in cases, sample in (case == "uniform" ? samples[1:1] : samples)
+        μ = user_pp_parameters(case, sample)
+        for m in pp_methods(sem, inputs, case, μ, ["cholesky"], xe, ye)
+            fields = Matrix{Float64}[]
+            save(n, u) = if n in ns
+                push!(fields, m.eval(u))
+                if m.method == "condensed"
+                    iout += 1
+                    write_output(params.SD, u, params.uaux, n*Δt, iout, sem.mesh, nothing, nothing, nothing,
+                                 0.0, 0.0, 0.0, OUTPUT_DIR, inputs, params.qp.qvars, params.qp.qoutvars,
+                                 inputs[:outformat]; nvar=params.qp.neqs, qexact=params.qp.qe)
+                end
+            end
+            pp_march(m, m.setup(Δt), "heated", case, μ, Δt, ns[end], rtol, maxit; onstep = save)
+            file = joinpath(OUTPUT_DIR, string("snapshots_", case, "_s", sample, "_", m.method, ".csv"))
+            open(file, "w") do io
+                println(io, "x,y,alpha,", join((string("t=", t) for t in ts), ","))
+                for (j, y) in enumerate(ye), (i, x) in enumerate(xe)
+                    println(io, join((x, y, user_pp_diffusivity(case, μ, x, y, x, y), (U[i, j] for U in fields)...), ","))
+                end
+            end
+            println(" # snapshots written to ", file)
+        end
+    end
 end
 
 function pp_timed_runs(sem, inputs, nop, solvers, cases, samples, dts, nsteps, nreps, ntimed, rtol, maxit, xe, ye, OUTPUT_DIR)

@@ -15,6 +15,8 @@
 #   PP_ERRORS       also measure the errors               (default true)
 #   PP_REFERENCE    only compute the reference solutions  (default false)
 #   PP_REF_DIR      folder of the reference solutions
+#   PP_SNAPSHOTS    times at which the temperature is written for plots; if set,
+#                   only these runs are made             (default none)
 #
 function user_inputs()
     list(name, default) = String.(split(get(ENV, name, default), ","))
@@ -44,6 +46,7 @@ function user_inputs()
         :pp_lerrors           => parse(Bool, get(ENV, "PP_ERRORS", "true")),
         :pp_lreference        => parse(Bool, get(ENV, "PP_REFERENCE", "false")),
         :pp_ref_dir           => get(ENV, "PP_REF_DIR", "./output/Parabolic/heatParametric2d/reference"),
+        :pp_snapshots         => haskey(ENV, "PP_SNAPSHOTS") ? parse.(Float64, list("PP_SNAPSHOTS", "")) : Float64[],
         #---------------------------------------------------------------------------
         # Mesh paramters and files:
         #---------------------------------------------------------------------------
