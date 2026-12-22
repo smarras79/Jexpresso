@@ -315,7 +315,15 @@ function driver(nparts,
         # Problems that lead to Lx = RHS (standalone only).
         #-----------------------------------------------------------------------------------
         if (inputs[:backend] == CPU())
-            if inputs[:lelementLearning]
+            if inputs[:lfft]
+                # Classical FFT (Fourier spectral) solver for -∇²u = f on a
+                # periodic rectangular grid (alternative to the SEM direct solve).
+                fft_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
+            elseif inputs[:lcheb]
+                # Chebyshev spectral solver for -∇²u = f on a box with Dirichlet
+                # BCs (the non-periodic counterpart of the FFT).
+                cheb_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
+            elseif inputs[:lelementLearning]
                 element_learning_linsolve!(sem, params, qp, inputs, OUTPUT_DIR, TFloat, rank)
             elseif inputs[:lstatic_condensation]
                 static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)

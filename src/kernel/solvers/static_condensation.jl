@@ -45,6 +45,8 @@
 #   :sc_nreps     number of timed repetitions
 #   :sc_cg_rtol   relative residual tolerance of CG (default 1e-12, zero absolute tolerance)
 #   :sc_cg_maxit  maximum number of CG iterations (default 3000)
+#   :sc_spectral  also solve the problem with the FFT and the fast Chebyshev
+#                 transform on grids of the same size (see sc_spectral_comparison)
 #---------------------------------------------------------------------------------------
 
 import Krylov
@@ -391,6 +393,76 @@ function sc_dirichlet_values_3d(mesh, params, qp, inputs)
 end
 
 #
+# FFT and fast-Chebyshev solves of the same problem, for comparison with the
+# spectral-element solves. Both need a box with homogeneous Dirichlet data and
+# use N intervals per direction, N the number of intervals of the SEM grid along
+# one axis rounded up to a power of 2 (the transforms are radix-2):
+#   FFT        uniform grid, sine series through the odd extension
+#              (fft_poisson_dirichlet_nd in fft_laplace.jl)
+#   Chebyshev  Chebyshev-Gauss-Lobatto grid, tau equations solved with the fast
+#              Chebyshev transform (cheb_fast_poisson_solve_nd in cheb_laplace.jl)
+# Timed like the SEM solves (one warm-up, nreps repetitions, one BLAS thread):
+#   setup  one-off operators (Chebyshev: tau operator and its eigen-decomposition)
+#   solve  transforms and the solve in transform space
+# Sampling the right-hand side on the grid is not timed, as for the SEM load vector.
+#
+function sc_spectral_comparison(mesh, params, inputs, nreps)
+
+    ND    = mesh.SD isa NSD_3D ? 3 : 2
+    npoin = Int(mesh.npoin)
+    n1    = round(Int, npoin^(1/ND))
+    n1^ND == npoin || error(" static condensation: the spectral comparison needs a tensor-product mesh of a box")
+    N     = nextpow(2, n1 - 1)
+    lo    = ND == 3 ? (mesh.xmin, mesh.ymin, mesh.zmin) : (mesh.xmin, mesh.ymin)
+    hi    = ND == 3 ? (mesh.xmax, mesh.ymax, mesh.zmax) : (mesh.xmax, mesh.ymax)
+    lo    = Float64.(lo); hi = Float64.(hi)
+    Ls    = hi .- lo
+
+    src(c) = ND == 3 ?
+        user_source!(0.0, 0.0, 0.0, npoin, inputs[:CL], inputs[:SOL_VARS_TYPE]; neqs=1,
+                     x=c[1], y=c[2], z=c[3], xmax=hi[1], xmin=lo[1], ymax=hi[2], ymin=lo[2], zmax=hi[3], zmin=lo[3]) :
+        user_source!(0.0, 0.0, 0.0, npoin, inputs[:CL], inputs[:SOL_VARS_TYPE]; neqs=1,
+                     x=c[1], y=c[2], xmax=hi[1], xmin=lo[1], ymax=hi[2], ymin=lo[2])
+    has_exact = isdefined(@__MODULE__, :user_sc_exact)
+    errors(U, lines) = begin
+        has_exact || return (NaN, NaN)
+        Uex = [Float64(user_sc_exact(ntuple(d -> lines[d][I[d]], ND)...)) for I in CartesianIndices(U)]
+        (maximum(abs, U .- Uex), sqrt(sum(abs2, U .- Uex)/sum(abs2, Uex)))
+    end
+
+    # FFT: interior points of the uniform grid
+    xu   = ntuple(d -> [lo[d] + j*Ls[d]/N for j = 1:N-1], ND)
+    Fu   = [Float64(src(ntuple(d -> xu[d][I[d]], ND))) for I in CartesianIndices(ntuple(_ -> N-1, ND))]
+    # Chebyshev: all CGL nodes
+    xc   = ntuple(d -> [lo[d] + Ls[d]*(cospi(j/N) + 1)/2 for j = 0:N], ND)
+    Fc   = [Float64(src(ntuple(d -> xc[d][I[d]], ND))) for I in CartesianIndices(ntuple(_ -> N+1, ND))]
+
+    rows = NamedTuple[]
+    Uf = Fu; Uc = Fc
+    for irep = 0:nreps
+        GC.gc()
+        t0 = time_ns()
+        Uf = fft_poisson_dirichlet_nd(Fu, Ls)
+        tf = (time_ns() - t0)/1e9
+        GC.gc()
+        t0 = time_ns()
+        S  = cheb_fast_setup(N)
+        t1 = time_ns()
+        Uc = cheb_fast_poisson_solve_nd(Fc, Ls, S)
+        t2 = time_ns()
+        if irep > 0
+            push!(rows, (method = "fft",       rep = irep, setup = 0.0,          solve = tf))
+            push!(rows, (method = "chebyshev", rep = irep, setup = (t1 - t0)/1e9, solve = (t2 - t1)/1e9))
+        end
+    end
+    ef = errors(Uf, xu)
+    ec = errors(Uc, xc)
+
+    return (; N, ndof = (N - 1)^ND, rows, linf = Dict("fft" => ef[1], "chebyshev" => ec[1]),
+            l2rel = Dict("fft" => ef[2], "chebyshev" => ec[2]))
+end
+
+#
 # Driver: validation, timed repetitions, report.
 #
 function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
@@ -473,6 +545,7 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
     BLAS.set_num_threads(1)
     full = nothing
     cond = nothing
+    spec = nothing
     tF   = Vector{Dict{Symbol,Float64}}()
     tC   = Vector{Dict{Symbol,Float64}}()
     try
@@ -485,6 +558,10 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
                 push!(tF, full.t)
                 push!(tC, cond.t)
             end
+        end
+        if inputs[:sc_spectral]
+            all(iszero, gΓ) || error(" static condensation: :sc_spectral needs homogeneous Dirichlet data")
+            spec = sc_spectral_comparison(mesh, params, inputs, nreps)
         end
     finally
         BLAS.set_num_threads(nblas)
@@ -502,6 +579,8 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
     stdL2   = u_std === nothing ? NaN : l2(full.u - u_std)
     errF    = l2(full.u - uex)
     errC    = l2(cond.u - uex)
+    linfF   = maximum(abs, full.u - uex)
+    linfC   = maximum(abs, cond.u - uex)
 
     #-----------------------------------------------------
     # Report
@@ -531,13 +610,34 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
     u_std === nothing || @printf(" # L2 difference Full - Jexpresso Ax=b   : %.3e\n", stdL2)
     @printf(" # L2 error vs exact  Full/Condensed     : %.3e / %.3e\n", errF, errC)
 
+    @printf(" # max error vs exact  Full/Condensed    : %.3e / %.3e\n", linfF, linfC)
+
+    if spec !== nothing
+        smean(m, f) = (v = [getfield(r, f) for r in spec.rows if r.method == m]; sum(v)/length(v))
+        @printf(" # Spectral solvers on %d intervals per direction (%d unknowns):\n", spec.N, spec.ndof)
+        @printf(" # %-14s %12s %12s %12s %12s %12s\n", "method", "setup [s]", "solve [s]", "total [s]", "max error", "rel. l2 err")
+        for m in ("fft", "chebyshev")
+            @printf(" # %-14s %12.5f %12.5f %12.5f %12.3e %12.3e\n", m, smean(m, :setup), smean(m, :solve),
+                    smean(m, :setup) + smean(m, :solve), spec.linf[m], spec.l2rel[m])
+        end
+        sname = joinpath(OUTPUT_DIR, string("static_condensation_nop", N, "_spectral.csv"))
+        open(sname, "w") do io
+            println(io, "nop,method,rep,setup,solve,total,intervals,ndof,max_error,rel_l2_error")
+            for r in spec.rows
+                println(io, join((N, r.method, r.rep, r.setup, r.solve, r.setup + r.solve, spec.N, spec.ndof,
+                                  spec.linf[r.method], spec.l2rel[r.method]), ","))
+            end
+        end
+        println(" # Spectral timings written to ", sname)
+    end
+
     fname = joinpath(OUTPUT_DIR, string("static_condensation_nop", N, "_", solver, ".csv"))
     open(fname, "w") do io
-        println(io, "nop,solver,mode,rep,", join(String.(SC_STAGES), ","), ",total,ndof,nnz,iterations,converged,solve_residual,recovered_residual,pair_L2,std_L2,L2_error")
-        for (mode, ts, r, err) in (("full", tF, full, errF), ("condensed", tC, cond, errC))
+        println(io, "nop,solver,mode,rep,", join(String.(SC_STAGES), ","), ",total,ndof,nnz,iterations,converged,solve_residual,recovered_residual,pair_L2,std_L2,L2_error,max_error")
+        for (mode, ts, r, err, emax) in (("full", tF, full, errF, linfF), ("condensed", tC, cond, errC, linfC))
             for (irep, t) in enumerate(ts)
                 println(io, join((N, solver, mode, irep, (t[s] for s in SC_STAGES)..., sc_total(t),
-                                  r.ndof, r.nnzA, r.iters, r.converged, r.res, resfull, pairL2, stdL2, err), ","))
+                                  r.ndof, r.nnzA, r.iters, r.converged, r.res, resfull, pairL2, stdL2, err, emax), ","))
             end
         end
     end

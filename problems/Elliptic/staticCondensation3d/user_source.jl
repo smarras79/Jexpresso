@@ -20,3 +20,7 @@ function user_source_gpu(q, qe, x, y, z)
     T = eltype(q)
     return T(3.0*π^2*sin(π*x)*sin(π*y)*sin(π*z))
 end
+
+# Exact solution, used to measure the error of the FFT and Chebyshev solves
+# (:sc_spectral), whose grids differ from the mesh.
+user_sc_exact(x, y, z) = sin(π*x)*sin(π*y)*sin(π*z)

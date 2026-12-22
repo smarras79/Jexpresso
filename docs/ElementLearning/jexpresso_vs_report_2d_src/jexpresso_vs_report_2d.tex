@@ -1,0 +1,260 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{booktabs,graphicx,amsmath,array,caption}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parindent}{0pt}\setlength{\parskip}{6pt}
+\newcommand{\ra}{$\rightarrow$}
+\begin{document}
+{\LARGE\bfseries Static condensation in Jexpresso: 2D comparison with the reference report}\\[4pt]
+{\small Jexpresso branch \texttt{sm/static-condensation-benchmark} (commit \texttt{9e2cd7023}) against
+\texttt{systematic\_condensation\_report.pdf} (NGSolve, batch 2026-10-13). Runs of 21 December 2026.}
+
+\section*{Summary}
+\begin{itemize}\setlength{\itemsep}{2pt}
+\item The 2D nodal-quadrilateral case of the report is reproduced in Jexpresso for the three solvers
+(sparse Cholesky, Jacobi-CG, AMG-CG) at orders $p=4,6,8$. Order $p=2$ is not run. Odd orders $p=3,5,7$ are added in a separate section. An FFT and a fast-Chebyshev-transform solve of the same problem are compared in their own section.
+\item Problem sizes are identical to the report (16129 / 3585 free unknowns at $p=8$). Full and condensed
+solutions agree to $1.5\times10^{-13}$ or better in $L^2$.
+\item CG iteration counts match the report closely: exactly on the condensed Jacobi system, within 3 on the
+full Jacobi system, within about 15\,\% for AMG.
+\item Static condensation is faster than the full solve in every Jexpresso run. At $p=8$ the speed-up is
+3.3 (Cholesky), 2.7 (Jacobi-CG) and 10.2 (AMG-CG), against 4.7, 2.2 and 8.1 in the report.
+\item The main disagreement is at low order: the report has condensation slower or barely faster at $p=4$
+for the iterative solvers (0.63, 1.13); Jexpresso has it faster (1.57, 3.86).
+\end{itemize}
+
+\section*{How to read the tables}
+Every case is solved twice on the same space. \textbf{Full} solves the assembled system on all free nodes.
+\textbf{Condensed} eliminates the interior nodes of each element, solves the Schur-complement system on the
+element skeleton, and recovers the interiors. \textbf{Full/Condensed} is the ratio of total times (median of the
+paired repetitions); a value above 1 means condensation is faster. An entry ``$a$\,\ra\,$b$'' means $a$ for the
+Full solve and $b$ for the Condensed solve. \textbf{Report} is the value given in the reference report for the same case.
+
+\section*{Setup}
+\begin{tabular}{@{}p{3.6cm}p{5.6cm}p{5.6cm}@{}}
+\toprule
+ & Jexpresso & Report \\ \midrule
+Problem & \multicolumn{2}{l}{$-\Delta u = 2\pi^2\sin(\pi x)\sin(\pi y)$ on $(0,1)^2$, $u=0$ on the boundary}\\
+Mesh & \multicolumn{2}{l}{$16\times16$ = 256 quadrilaterals}\\
+Elements & nodal Lagrange on LGL points & nodal Lagrange on GLL points\\
+Quadrature & inexact LGL (points on the nodes) & order $2p+4$\\
+Cholesky & CHOLMOD (Julia) & sparse Cholesky\\
+CG & Krylov.jl, relative tolerance $10^{-12}$ in the preconditioned norm, max 3000 & relative tolerance $10^{-12}$, max 3000\\
+AMG & AlgebraicMultigrid.jl, smoothed aggregation, V-cycle, same nominal settings & smoothed aggregation, V-cycle\\
+Timing & 3 repetitions after one warm-up, one BLAS thread, Apple M2, Julia 1.11.9 & 3 repetitions, single-thread workers\\
+\bottomrule
+\end{tabular}
+
+\section*{Problem size}
+\begin{tabular}{@{}cccc@{}}
+\toprule
+$p$ & Free unknowns, Full / Condensed & Non-zeros, Full / Condensed & Report non-zeros\\ \midrule
+4 & 3969 / 1665 & 123\,787 / 41\,373 & not tabulated\\
+6 & 9025 / 2625 & 505\,957 / 97\,011 & not tabulated\\
+8 & 16129 / 3585 & 1\,383\,251 / 175\,391 & 1\,555\,000 / 194\,000\\
+\bottomrule
+\end{tabular}
+
+The report tabulates sizes at $p=8$ only; its unknown counts there are 16129 / 3585. Jexpresso stores about
+11\,\% fewer non-zeros because its assembler drops entries below machine precision, while the report keeps stored zeros.
+
+\section*{Total time and speed-up}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Solver & $p$ & Full [s] & Condensed [s] & Full/Condensed & Report\\ \midrule
+Sparse Cholesky & 4 & 0.0091 & 0.0050 & 2.01 & 1.29\\
+                & 6 & 0.0353 & 0.0132 & 2.81 & 2.65\\
+                & 8 & 0.1539 & 0.0472 & 3.29 & 4.74\\ \addlinespace
+Jacobi-CG       & 4 & 0.0129 & 0.0073 & 1.57 & 0.63\\
+                & 6 & 0.0422 & 0.0172 & 2.42 & 1.06\\
+                & 8 & 0.1426 & 0.0682 & 2.66 & 2.21\\ \addlinespace
+AMG-CG          & 4 & 0.0459 & 0.0142 & 3.86 & 1.13\\
+                & 6 & 0.1923 & 0.0300 & 6.40 & 2.84\\
+                & 8 & 0.7533 & 0.0691 & 10.22 & 8.05\\
+\bottomrule
+\end{tabular}
+
+\begin{center}\includegraphics[width=\textwidth]{ratios.pdf}\end{center}
+
+The Jexpresso curves in the figure include the odd orders and are taken from the run with $p=3$ to $8$
+(table further below), so their values at $p=4,6,8$ differ slightly from the table above. The report has
+points at $p=4,6,8$ only.
+
+Times are means over the repetitions. Runs at this scale vary by 10--20\,\% from one run to the next, so the
+ratios are reliable to about one decimal.
+
+\section*{Absolute times at $p=8$}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & \multicolumn{2}{c}{Jexpresso [s]} & \multicolumn{2}{c}{Report [s]}\\ \cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Solver & Full & Condensed & Full & Condensed\\ \midrule
+Sparse Cholesky & 0.154 & 0.047 & 0.507 & 0.107\\
+Jacobi-CG       & 0.143 & 0.068 & 0.106 & 0.048\\
+AMG-CG          & 0.753 & 0.069 & 0.696 & 0.085\\
+\bottomrule
+\end{tabular}
+
+The report's values are read from the bar labels of its page 2.
+
+\section*{CG iterations (Full \ra\ Condensed)}
+\begin{tabular}{@{}ccccc@{}}
+\toprule
+ & \multicolumn{2}{c}{Jacobi-CG} & \multicolumn{2}{c}{AMG-CG}\\ \cmidrule(lr){2-3}\cmidrule(lr){4-5}
+$p$ & Jexpresso & Report & Jexpresso & Report\\ \midrule
+4 & 10 \ra\ 4 & 10 \ra\ 4 & 43 \ra\ 26 & 37 \ra\ 24\\
+6 & 23 \ra\ 6 & 22 \ra\ 6 & 67 \ra\ 31 & 58 \ra\ 31\\
+8 & 41 \ra\ 8 & 38 \ra\ 8 & 90 \ra\ 34 & 81 \ra\ 36\\
+\bottomrule
+\end{tabular}
+
+\section*{Stage times at $p=8$ in Jexpresso [s]}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+ & \multicolumn{2}{c}{Sparse Cholesky} & \multicolumn{2}{c}{Jacobi-CG} & \multicolumn{2}{c}{AMG-CG}\\
+ \cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Stage & Full & Cond. & Full & Cond. & Full & Cond.\\ \midrule
+Assembly      & 0.0660 & 0.0257 & 0.0590 & 0.0493 & 0.0673 & 0.0291\\
+Condensation  & --     & 0.0083 & --     & 0.0145 & --     & 0.0086\\
+Preparation   & 0.0362 & 0.0013 & 0.0458 & 0.0017 & 0.0424 & 0.0008\\
+Setup         & 0.0504 & 0.0112 & 0.0015 & 0.0005 & 0.0516 & 0.0053\\
+Solve         & 0.0013 & 0.0005 & 0.0363 & 0.0017 & 0.5920 & 0.0250\\
+Recovery      & 0.0000 & 0.0003 & 0.0001 & 0.0005 & 0.0001 & 0.0002\\
+\bottomrule
+\end{tabular}
+
+Setup is the factorisation (Cholesky) or the construction of the preconditioner (CG). Mesh and basis
+construction, validation and file output are outside the totals, as in the report.
+
+\section*{Accuracy}
+\begin{tabular}{@{}ccc@{}}
+\toprule
+$p$ & $L^2$ difference Full $-$ Condensed (largest of the three solvers) & $L^2$ error against the exact solution\\ \midrule
+4 & $1.5\times10^{-13}$ & $4.8\times10^{-11}$\\
+6 & $1.1\times10^{-13}$ & $5\times10^{-14}$ or smaller\\
+8 & $1.1\times10^{-13}$ & $7\times10^{-14}$ or smaller\\
+\bottomrule
+\end{tabular}
+
+With CG the true relative residual ends between $10^{-13}$ and $2\times10^{-11}$, because Krylov.jl applies the
+tolerance to the preconditioned residual. The report's acceptance limit is $10^{-10}$.
+
+\section*{Odd and even orders, $p=3$ to $8$}
+A separate run with the odd orders included, to look for an even/odd effect of the integration rule. The report
+has no odd orders, so its columns are empty there. Timings are from this second run and differ from the tables
+above by the run-to-run scatter.
+
+\begin{tabular}{@{}cccccccc@{}}
+\toprule
+ & & \multicolumn{2}{c}{CG iterations (Full \ra\ Cond.)} & \multicolumn{3}{c}{Full/Condensed total time} & \\
+ \cmidrule(lr){3-4}\cmidrule(lr){5-7}
+$p$ & $L^2$ error & Jacobi-CG & AMG-CG & Cholesky & Jacobi-CG & AMG-CG & Report (Chol., Jac., AMG)\\ \midrule
+3 & $9.4\times10^{-9}$  & 6 \ra\ 3  & 31 \ra\ 21 & 1.92 & 1.45 & 2.63 & --\\
+4 & $4.8\times10^{-11}$ & 10 \ra\ 4 & 43 \ra\ 26 & 2.23 & 2.27 & 2.98 & 1.29, 0.63, 1.13\\
+5 & $2.5\times10^{-13}$ & 16 \ra\ 5 & 55 \ra\ 26 & 2.35 & 2.95 & 5.40 & --\\
+6 & $1.9\times10^{-14}$ & 23 \ra\ 6 & 67 \ra\ 31 & 2.37 & 2.66 & 7.09 & 2.65, 1.06, 2.84\\
+7 & $2.6\times10^{-15}$ & 31 \ra\ 7 & 79 \ra\ 32 & 2.52 & 2.61 & 7.04 & --\\
+8 & $2.9\times10^{-14}$ & 41 \ra\ 8 & 90 \ra\ 34 & 2.88 & 3.22 & 8.93 & 4.74, 2.21, 8.05\\
+\bottomrule
+\end{tabular}
+
+\begin{itemize}\setlength{\itemsep}{2pt}
+\item \textbf{Error:} falls by a factor of about 195 per order from $p=3$ to $5$ and reaches the rounding floor from
+$p=6$. Odd and even orders lie on one curve.
+\item \textbf{Jacobi-CG:} the full system grows smoothly; the condensed system takes exactly $p$ iterations.
+\item \textbf{AMG-CG, full system:} linear, 12 more iterations per order, no parity pattern.
+\item \textbf{AMG-CG, condensed system:} 21, 26, 26, 31, 32, 34. The count jumps going to $p=4$ and $6$ and barely moves
+going to $p=5$ and $7$. Six points are not enough to tell an even/odd effect from aggregation noise.
+\item \textbf{Time ratios:} rise with $p$; the wiggles are within the 10--20\,\% scatter.
+\end{itemize}
+
+\section*{FFT and fast Chebyshev transform on the same problem}
+Two transform solvers are run on the same Poisson problem inside the same benchmark run, with the same timing
+method (one warm-up, three repetitions, one BLAS thread, mean of the three). The report has neither, so there is no
+report column here.
+\begin{itemize}\setlength{\itemsep}{2pt}
+\item \textbf{FFT:} uniform grid, sine series. The odd extension of $f$ about the walls is periodic,
+so Jexpresso's periodic FFT Poisson solver applies to it (Kopriva's radix-2 FFT, applied axis by axis).
+\item \textbf{Fast Chebyshev transform:} Chebyshev--Gauss--Lobatto grid, tau equations, solved by diagonalising the
+one-dimensional operator. ``Setup'' is the eigen-decomposition of that operator, ``solve'' the transforms and the
+diagonal solve.
+\item \textbf{Grid size:} both transforms are radix-2, so they use $N$ intervals per direction with $N$ the next power
+of two at or above the $16p$ intervals of the spectral-element grid: $N=64$ for $p=3,4$ and $N=128$ for $p=5$ to $8$.
+The number of unknowns is equal to the spectral-element one only at $p=4$ and $p=8$.
+\end{itemize}
+
+\begin{tabular}{@{}crrrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{Spectral elements, Cholesky} & \multicolumn{5}{c}{Transform solvers}\\
+ \cmidrule(lr){2-4}\cmidrule(lr){5-9}
+$p$ & unknowns & Full [s] & Cond. [s] & $N$ & unknowns & FFT [s] & Cheb. setup [s] & Cheb. solve [s]\\ \midrule
+3 & 2209  & 0.0044 & 0.0024 & 64  & 3969  & 0.0008 & 0.0008 & 0.0005\\
+4 & 3969  & 0.0088 & 0.0042 & 64  & 3969  & 0.0007 & 0.0007 & 0.0005\\
+5 & 6241  & 0.0192 & 0.0079 & 128 & 16129 & 0.0035 & 0.0034 & 0.0019\\
+6 & 9025  & 0.0533 & 0.0214 & 128 & 16129 & 0.0078 & 0.0037 & 0.0049\\
+7 & 12321 & 0.1194 & 0.0396 & 128 & 16129 & 0.0068 & 0.0040 & 0.0039\\
+8 & 16129 & 0.1399 & 0.0525 & 128 & 16129 & 0.0034 & 0.0034 & 0.0019\\
+\bottomrule
+\end{tabular}
+
+\begin{center}\includegraphics[width=\textwidth]{spectral.pdf}\end{center}
+
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Maximum nodal error & $p=4$ / $N=64$ & $p=8$ / $N=128$ \\ \midrule
+Spectral elements, full and condensed & $1.8\times10^{-10}$ & $1.5\times10^{-13}$\\
+FFT & $1.4\times10^{-14}$ & $1.7\times10^{-14}$\\
+Fast Chebyshev transform & $3.3\times10^{-11}$ & $4.9\times10^{-10}$\\
+\bottomrule
+\end{tabular}
+
+\begin{itemize}\setlength{\itemsep}{2pt}
+\item \textbf{Time at equal unknowns:} at $p=8$ (16129 unknowns) the FFT takes 0.0034 s and the Chebyshev solver
+0.0053 s with setup, against 0.140 s for the full and 0.053 s for the condensed Cholesky solve: about 40 and 27 times
+faster than the full solve, 15 and 10 times faster than the condensed one. At $p=4$ (3969 unknowns) the factors are
+about 13 and 7 against the full solve, 6 and 3.5 against the condensed one.
+\item \textbf{Scatter:} the transform solves for $p=5$ to $8$ are the same computation ($N=128$) and range from 0.0034
+to 0.0078 s (FFT) across the four runs. Differences between those rows are noise.
+\item \textbf{FFT error:} at rounding level because the exact solution is a single sine mode, which the sine series
+represents exactly. This problem is the best case for the FFT; a right-hand side that is not odd-periodic would
+converge algebraically.
+\item \textbf{Chebyshev error:} $10^{-11}$ to $10^{-9}$ and growing with $N$, not at rounding level. The tau operator
+has entries of order $N^3$ and its eigenvector matrix is ill-conditioned, which is the expected cause; it has not been
+checked further.
+\item \textbf{Limits:} both transform solvers need a box, a tensor grid and homogeneous Dirichlet data. The
+spectral-element solves have none of these restrictions.
+\end{itemize}
+
+\section*{Differences and what is known about their causes}
+\begin{itemize}\setlength{\itemsep}{3pt}
+\item \textbf{Mesh coordinates (resolved).} With the mesh as written by gmsh, Jacobi-CG needed 74 \ra\ 27 iterations
+at $p=4$ instead of 10 \ra\ 4. The node coordinates were off by up to $2\times10^{-12}$; the low counts of the
+report rely on an exactly uniform mesh, for which the sine right-hand side excites only about ten eigenmodes.
+After snapping the coordinates to exact multiples of $1/16$ the counts above are obtained.
+\item \textbf{Jacobi-CG, one to three extra iterations on the full system.} A standalone check on an exact uniform
+mesh gives 10, 21, 38 iterations with exact Gauss quadrature and 10, 22, 40 with LGL quadrature, so the
+quadrature rule explains most of it. The last iteration is not pinned down.
+\item \textbf{AMG-CG, about 15\,\% more iterations on the full system (not tested).} Candidates: a different multigrid
+implementation with numbering-dependent aggregation and Gauss--Seidel sweeps; the dropped zero entries, which
+change the strength graph at threshold 0; the quadrature rule; the stopping norm.
+\item \textbf{Low-order speed-ups higher than the report (not explained).} At $p=4$ every stage takes a few
+milliseconds, where fixed overheads of each code dominate.
+\item \textbf{Cholesky at $p=8$ lower than the report (3.3 against 4.7).} Jexpresso's full solve is about three times
+faster in absolute terms than the report's (0.154 s against 0.507 s), which reduces the ratio; the report notes that its
+Cholesky preparation includes a conversion to native sparse storage.
+\end{itemize}
+
+\section*{Not covered}
+The report's triangle, modal-basis and 3D rows are not reproduced here. Jexpresso has nodal quadrilateral and
+hexahedral elements only; the 3D hexahedral case is the next step. The full Jexpresso test suite has not been run on
+this branch.
+
+\section*{Reproducing}
+From the repository root, with \texttt{solver} one of \texttt{cholesky}, \texttt{jacobi}, \texttt{amg}:
+\begin{center}\texttt{julia -{}-project=. tools/static\_condensation\_sweep.jl solver 3}\end{center}
+For the orders 3 to 8, append the list of orders: \texttt{... solver 3 3,4,5,6,7,8}
+
+The FFT and Chebyshev solves run in the same call (input \texttt{:sc\_spectral}) and are written to the case's output folder:
+\begin{center}\texttt{static\_condensation\_nop<p>\_spectral.csv}\end{center}
+\end{document}

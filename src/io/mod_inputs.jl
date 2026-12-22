@@ -798,6 +798,24 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     #
     # Static condensation benchmark (Full vs Condensed Lx = RHS solve)
     #
+    # Classical FFT (Fourier spectral) Laplace/Poisson solver — selected in
+    # problems/drivers.jl when :llinsolve is on. Off by default.
+    if (!haskey(inputs, :lfft))
+        inputs[:lfft] = false
+    end
+
+    # Chebyshev spectral Laplace/Poisson solver — the non-periodic counterpart
+    # of :lfft. Off by default.
+    if (!haskey(inputs, :lcheb))
+        inputs[:lcheb] = false
+    end
+
+    # FFT and Chebyshev solves of the same problem inside the static-condensation
+    # benchmark, on grids with the same number of points per direction.
+    if !haskey(inputs, :sc_spectral)
+        inputs[:sc_spectral] = false
+    end
+
     if !haskey(inputs, :lstatic_condensation)
         inputs[:lstatic_condensation] = false
     end

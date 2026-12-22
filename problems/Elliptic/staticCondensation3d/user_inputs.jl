@@ -30,6 +30,7 @@ function user_inputs()
         :lstatic_condensation => true,
         :sc_solver            => get(ENV, "SC_SOLVER", "cholesky"),
         :sc_nreps             => parse(Int, get(ENV, "SC_NREPS", "3")),
+        :sc_spectral          => true,   # also solve with the FFT and the fast Chebyshev transform
         #---------------------------------------------------------------------------
         # Mesh paramters and files:
         #---------------------------------------------------------------------------

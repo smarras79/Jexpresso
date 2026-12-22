@@ -121,18 +121,25 @@ function  DFT(f,s)
        s::Int32
        computes the discrete forward or backwards fourrier transform of f
        depending on the sign of s using Algorithm 6 of Kopriva's book
+
+       Convention used throughout the FFT block (kept consistent with
+       Jexpresso's spectral Poisson solver, see solvers/fft_laplace.jl):
+         s > 0  (forward) :  F_k = Σ_j f_j exp(-2π i j k / N)      (UNnormalized)
+         s < 0  (backward):  f_j = Σ_k F_k exp(+2π i j k / N)      (UNnormalized)
+       so a forward followed by a backward transform returns N·f. The 1/N
+       (or 1/(N·M) in 2D) normalization is applied by the caller / by the
+       Forward2DFFT wrapper. This O(N²) routine is the reference against which
+       the radix-2 FFT (Radix2FFT) is verified.
     """
-    N=size(f)
-    if (s>0)
-        s=1
-    else
-        s=-1
-    end
-    for k=0:N-1
-        F[k+1]=0
-        for j=0:N-1
-            F[k+1]=F[k+1]+f[j+1]*exp(-2*s*π*im*j*k/N)
+    N  = length(f)
+    ss = s > 0 ? 1 : -1
+    F  = zeros(ComplexF64, N)
+    for k = 0:N-1
+        acc = zero(ComplexF64)
+        for j = 0:N-1
+            acc += f[j+1]*exp(-2*ss*π*im*j*k/N)
         end
+        F[k+1] = acc
     end
     return F
 end
@@ -143,17 +150,18 @@ function InitializeFFT(N,s)
        N:Int32
        s:Int32
        Initializes the exp(-2*s*π*i*j/N) terms necessary for an FFT
-       using Algorithm 7 of Kopriva's book
+       using Algorithm 7 of Kopriva's book.
+
+       Returns the length-N vector of twiddle factors
+         w_j = exp(-2 s π i j / N),  j = 0 … N-1,
+       with s collapsed to ±1 (forward / backward). These are consumed by
+       Radix2FFT (the stage twiddle for a block of size m is w[k·N/m + 1]).
     """
-    w=zeros(Float64,N)
-    if (s>0)
-        s=1
-    else
-        s=-1
-    end
-    w=exp(-2*s*π*im/N)
-    for j=0:N-1
-        w_j[j+1]=w^j
+    ss = s > 0 ? 1 : -1
+    w0 = exp(-2*ss*π*im/N)
+    w_j = Vector{ComplexF64}(undef, N)
+    for j = 0:N-1
+        w_j[j+1] = w0^j
     end
     return w_j
 end
@@ -161,52 +169,54 @@ end
 function Radix2FFT(f,w)
     """
        Radix2FFT(f,w)
-       f::Array of size N
-       w::Array of size N
-       Computes Temperton's Radix 2 Self Sorting Complex FFT of the array f
-       using the complex trigonometric factors computed by InitializeFFT
-       uses Algorithm 8 of Kopriva's book
+       f::Array of size N (N a power of 2)
+       w::length-N twiddle vector from InitializeFFT(N,s), w_j = exp(-2 s π i j/N)
+       Computes the Radix-2 complex FFT of f, i.e.
+         F_k = Σ_j f_j exp(-2 s π i j k / N).
+       (Algorithm 8 of Kopriva's book — re-expressed here as the standard
+       decimation-in-time iterative radix-2 transform, which is numerically
+       robust and matches the DFT reference. The sign s is carried in by the
+       precomputed twiddles `w`, so the same routine serves forward (s=+1) and
+       backward (s=-1) transforms. No normalization is applied here.)
     """
-    N=size(f)
-    Ndiv2 = Int32(N/2)
-    m = Int32(log2(N))
-    for l=1:Int32((m+1)/2)
-        noPtsAtLevel = 2^(l-1)
-        a=0
-        b=Ndiv2/noPtsAtLevel
-        p=0
-        for k=0:b-1
-            W=w[p+1]
-            for i=k:N-1:Int32(N/noPtsAtLevel)
-                z=W*(f[a+i+1]-f[b+i+1])
-                f[a+i+1]=f[a+i+1]+f[b+i+1]
-                f[b+i+1]=z
-            end
-            p=p+noPtsAtLevel
+    N = length(f)
+    (N > 0 && (N & (N-1)) == 0) || error("Radix2FFT: N=$N must be a power of 2")
+    X = Vector{ComplexF64}(undef, N)
+    @inbounds for i = 1:N
+        X[i] = f[i]
+    end
+
+    # ── bit-reversal permutation (decimation in time) ───────────────────────
+    j = 0
+    @inbounds for i = 1:N-1
+        bit = N >> 1
+        while (j & bit) != 0
+            j ⊻= bit
+            bit >>= 1
+        end
+        j ⊻= bit
+        if i < j
+            X[i+1], X[j+1] = X[j+1], X[i+1]
         end
     end
-    for l=(m+3)/2:m
-        noPtsAtLevel=2^(l-1)
-        a=0
-        b=Ndiv2/noPtsAtLevel
-        c=noPtsAtLevel
-        d=b+noPtsAtLevel
-        p=0
-        for k=0:b-1
-            W=w[p+1]
-            for j=k:noPtsAtLevel-1:Int32(N/noPtsAtLevel)
-                for i=j:N-1:2*noPtsAtLevel
-                    z=W*(f[a+i+1]-f[b+i+1])
-                    f[a+i+1]=f[a+i+1]+f[b+i+1]
-                    f[b+i+1]=f[c+i+1]+f[d+i+1]
-                    f[d+i+1]=W*(f[c+i+1]-f[d+i+1])
-                    f[c+i+1]=z
-                end
+
+    # ── Danielson–Lanczos butterflies; stage twiddle W_m^k = w[k·N/m + 1] ───
+    m = 2
+    @inbounds while m <= N
+        half = m >> 1
+        step = N ÷ m
+        for k0 = 0:m:N-1
+            for k = 0:half-1
+                tw = w[k*step + 1]
+                a  = X[k0 + k + 1]
+                b  = tw * X[k0 + k + half + 1]
+                X[k0 + k + 1]        = a + b
+                X[k0 + k + half + 1] = a - b
             end
-            p=p+noPtsAtLevel
         end
+        m <<= 1
     end
-    return f
+    return X
 end
 
 function  FFTOfTwoRealVectors_forward(x,y,w)
@@ -304,24 +314,26 @@ end
 function Forward2DFFT(f,w1,w2)
     """
        Forward2DFFT(f,w1,w2)
-       f::real matrix of size NxM
-       w1,w2::forward trigonometric coefficients corresponding to N and M respectively
-       computes the forward FFT of a real 2D array with an even number of points in each direction
-       using Algorithm 13 of Kopriva's book
+       f::real or complex matrix of size NxM
+       w1,w2::FORWARD twiddles (InitializeFFT(N,1), InitializeFFT(M,1))
+       Computes the NORMALIZED forward 2D FFT (the Fourier coefficients)
+         F_{kx,ky} = (1/(N·M)) Σ_{nx,ny} f_{nx,ny} exp(-2π i nx kx/N) exp(-2π i ny ky/M),
+       so that  f_{nx,ny} = Σ_{kx,ky} F_{kx,ky} exp(+2π i nx kx/N) exp(+2π i ny ky/M)
+       is recovered by Backward2DFFT (Algorithm 13 of Kopriva's book, re-expressed
+       as a separable complex transform: 1-D Radix2FFT along each column, then each
+       row). The separable form is order-independent and avoids the real-pair
+       packing, keeping it consistent with Jexpresso's spectral solver.
     """
-    N=size(f,1)
-    M=size(f,2)
-    for k=0:M-2:2
-        F̅[:,k+1],F̅[:,k+2]=FFTOfTwoRealVectors_forward(f[:,k+1],f[:,k+2],w1)
+    N = size(f,1)
+    M = size(f,2)
+    F = Matrix{ComplexF64}(undef, N, M)
+    @inbounds for m = 1:M
+        F[:,m] = Radix2FFT(view(f,:,m), w1)     # transform along dim 1 (columns)
     end
-    for n=0:N-1
-        F[n+1,:]=Radix2FFT(F̅[n+1,:],w2)
+    @inbounds for n = 1:N
+        F[n,:] = Radix2FFT(view(F,n,:), w2)     # transform along dim 2 (rows)
     end
-    for m=0:M-1
-        for n=0:N-1
-            F[n+1,m+1]=F[n+1,m+1]/M
-        end
-    end
+    F ./= (N*M)
     return F
 end
 
@@ -329,15 +341,21 @@ function Backward2DFFT(F,w1,w2)
     """
        Backward2DFFT(F,w1,w2)
        F::complex matrix of size NxM
-       w1,w2::backward trigonometric coefficients corresponding to N and M respectively
-       computes the real backward FFT of a 2D array with an even number of points in each direction
-       using Algorithm 14 of Kopriva's book
+       w1,w2::BACKWARD twiddles (InitializeFFT(N,-1), InitializeFFT(M,-1))
+       Computes the (UNnormalized) inverse 2D FFT
+         f_{nx,ny} = Σ_{kx,ky} F_{kx,ky} exp(+2π i nx kx/N) exp(+2π i ny ky/M),
+       the exact inverse of Forward2DFFT (Algorithm 14 of Kopriva's book,
+       re-expressed as a separable complex transform). Returned array is complex;
+       take real() when the physical field is known to be real.
     """
-    for n=0:N-1
-        F̄[n+1,:]=Radix2FFT(F[n+1,:],w2)
+    N = size(F,1)
+    M = size(F,2)
+    f = Matrix{ComplexF64}(undef, N, M)
+    @inbounds for m = 1:M
+        f[:,m] = Radix2FFT(view(F,:,m), w1)
     end
-    for k=0:M-2:2
-        f[:,j+1],f[:,j+2]=FFTOfTwoRealVectors_backward(F[:,k+1],F[:,k+2],w1)
+    @inbounds for n = 1:N
+        f[n,:] = Radix2FFT(view(f,n,:), w2)
     end
     return f
 end
@@ -500,68 +518,64 @@ function InitializeCosT(N)
     return C,S
 end
 
-function FastCosineTransform(f,w,C,S,s)
+function FastCosineTransform(f,w)
     """
-       FastCosineTransform(f,w,C,S,s)
-       f::vector of size N+1
-       w::trigonometric coefficients for FFT
-       C::cosine coefficients
-       S::Sine coefficients
-       s::forward or backward determiner
-       computes the fast cosine transform of a vector f using 
-       algorithm 28 of Kopriva's book
+       FastCosineTransform(f,w)
+       f::vector of size N+1 (N a power of 2)
+       w::forward trigonometric coefficients of an FFT of size 2N, InitializeFFT(2N,1)
+       Computes the discrete cosine transform (DCT-I)
+         S_k = f_0 + (-1)^k f_N + 2 Σ_{j=1}^{N-1} f_j cos(π j k / N),   k = 0 … N,
+       with one FFT of the even extension of f to 2N points (cf. Algorithm 28 of
+       Kopriva's book, which uses a real FFT of half the length). O(N log N).
     """
-    N=size(f)-1
-    for j=0:N-1
-        e[j+1]=0.5*(f[j+1]+f[N-j+1])-S[j+1]*(f[j+1]-f[N-j+1])
+    N = length(f) - 1
+    length(w) == 2*N || error("FastCosineTransform: w must come from InitializeFFT(2N,1)")
+    g = Vector{ComplexF64}(undef, 2*N)
+    @inbounds for j = 0:N
+        g[j+1] = f[j+1]
     end
-    a̅,b̅ = ForwardRealFFT(e,w)
-    for k=0:floor(TInt,N/2)
-        a[2*k+1]= a̅[k+1]
+    @inbounds for j = 1:N-1
+        g[2*N-j+1] = f[j+1]
     end
-    a[2] = f[1]-f[N+1]
-    for j=1:N-1
-        a[2] = a[2] + 2 * C[j+1]*f[j+1]
+    G = Radix2FFT(g, w)
+    S = Vector{Float64}(undef, N+1)
+    @inbounds for k = 0:N
+        S[k+1] = real(G[k+1])
     end
-    a[2] = a[2]/N
-    for k=1:floor(TInt,N/2)-1
-        a[2*k+2] = b̅[k+1]+a[2*k]
-    end
-    if (s<0)
-        for k=0:N
-            a[k+1]=N*a[k+1]/2
+    return S
+end
+
+function FastChebyshevTransform(f,w,s)
+    """
+       FastChebyshevTransform(f,w,s)
+       f::vector of size N+1 (N a power of 2)
+       w::InitializeFFT(2N,1)
+       s::forward (s>0) or backward (s<0)
+       Fast Chebyshev transform on the Chebyshev-Gauss-Lobatto nodes
+       x_j = cos(π j / N) (Algorithm 29 of Kopriva's book):
+         s > 0 : nodal values f_j  ->  coefficients a_k, u = Σ_k a_k T_k(x)
+                 a_k = 2/(N c_k) Σ_j f_j/c_j cos(π j k / N),  c_0 = c_N = 2, else 1
+         s < 0 : coefficients a_k  ->  nodal values u_j = Σ_k a_k cos(π j k / N)
+    """
+    N = length(f) - 1
+    if s > 0
+        a = FastCosineTransform(f, w)
+        @inbounds for k = 0:N
+            a[k+1] /= N
         end
+        a[1]   /= 2
+        a[N+1] /= 2
+        return a
+    else
+        g = Vector{Float64}(undef, N+1)
+        @inbounds for k = 1:N-1
+            g[k+1] = f[k+1]/2
+        end
+        g[1]   = f[1]
+        g[N+1] = f[N+1]
+        return FastCosineTransform(g, w)
     end
-    return a
 end
-
-function FastChebyshevTransform(f,w,C,S,s)
-    """
-       FastChebyshevTransform(f,w,C,S,s)
-       f::vector of size N+1
-       w::trigonometric coefficients for FFT
-       C::cosine coefficients
-       S::Since coefficients
-       s::forward or backward determiner
-       computes the fast Chebyshev transform of a vector f using
-       algorithm 29 of Kopriva's book
-    """
-    N=size(f)-1
-    for j=0:N
-        g[j+1]=f[j+1]
-    end
-    if (s<0)
-        g[1] = 2*g[1]
-        g[N+1] = 2*g[N+1]
-    end
-    a=FastCosineTransform(g,w,C,S,s)
-    if (s>0)
-        a[1] = a[1]/2
-        a[N+1] = a[N+1]/2
-    end
-    return a
-end
-
 
 function  BarycentricWeights(x)
     """
@@ -969,31 +983,35 @@ end
 
 function CGLDerivativeMatrix(x,N)
 """
-       CGLDerivativeMatrix(N)
-       x::CGL points
-       returns the Derivative matrix for the N Chebyshev Gauss-Lobatto points
+       CGLDerivativeMatrix(x,N)
+       x::CGL points x_j = cos(jπ/N), j=0…N  (length N+1)
+       returns the (N+1)×(N+1) Chebyshev–Gauss–Lobatto first-derivative matrix.
+
+       Corrected from Kopriva's listing: allocate D; the off-diagonals use the
+       numerically-stable sin product form of 1/(x_i-x_j) (verified — Kopriva's
+       formula); the diagonal is taken from the NEGATIVE-SUM TRICK (rows of an
+       exact derivative matrix sum to zero, since d/dx of a constant is 0), which
+       reproduces the endpoint values ±(2N²+1)/6 with the correct signs and is
+       more robust than the explicit closed forms (the original set both endpoint
+       diagonals to +(2N²+1)/6 and used the wrong index in the interior term).
     """
-    for i=1:N+1
-        if (i>1 && i<N+1)
-            D[i,i] = -0.5*x[i]/(sinpi(i/N))^2
-        else
-            D[i,i] = (2*N^2+1)/6
-        end
-        for j =1:N+1
-            if(j!=i)
-                if (j==1 || j == N+1)
-                    c̃j = 2
-                else
-                    c̃j = 1
-                end
-                if (i==1 || i ==N+1)
-                    c̃i = 2
-                else
-                    c̃i = 1
-                end
-                D[i,j] = -0.5 * (c̃i/c̃j)*(-1)^(i-1+j-1)/(sinpi((i-1+j-1)/(2*N))*sinpi((i-j)/(2*N)))
+    D = zeros(Float64, N+1, N+1)
+    for i = 1:N+1
+        c̃i = (i == 1 || i == N+1) ? 2.0 : 1.0
+        for j = 1:N+1
+            if j != i
+                c̃j = (j == 1 || j == N+1) ? 2.0 : 1.0
+                D[i,j] = -0.5 * (c̃i/c̃j) * (-1)^(i-1+j-1) /
+                         (sinpi((i-1+j-1)/(2*N)) * sinpi((i-j)/(2*N)))
             end
         end
+    end
+    for i = 1:N+1                       # diagonal: negative-sum trick
+        s = 0.0
+        for j = 1:N+1
+            j != i && (s += D[i,j])
+        end
+        D[i,i] = -s
     end
     return D
 end
@@ -1081,12 +1099,11 @@ function FastChebyshevDerivative(f)
        Note that this is not efficient until N>60
        at least not without building a tuned FFT
     """
-    N=size(f)-1
-    w=InitialzeFFT(N,1)
-    C,S = InitializeCosT(N)
-    f̃ = FastChebyshevTransform(f,w,C,S,1)
+    N=length(f)-1
+    w=InitializeFFT(2*N,1)
+    f̃ = FastChebyshevTransform(f,w,1)
     f̃1 = ChebyshevDerivativeCoefficients(f̃)
-    Df = FastChebyshevTransform(f̃1,w,C,S,-1)
+    Df = FastChebyshevTransform(f̃1,w,-1)
     return Df
 end
 
