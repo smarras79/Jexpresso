@@ -1,11 +1,15 @@
 # Jexpresso.jl
 
-Documentation of `Jexpresso.jl`.
+[Install Jexpresso and JeGeom](getting_started.md) and
+[run a case](tutorials/running-jexpresso.md) with Julia or MPI.
 
-!!! note
+| Task | Guide |
+|---|---|
+| Start from a refined mesh or adapt during a run | [Adaptive mesh refinement](../amr_setup.md) |
+| Restart on a different number of MPI ranks | [Curved shells and restart](../sphere_restart.md) |
+| Run the North Atlantic basin on one or two GPUs | [JACC setup and examples](../sphere_jacc.md) |
+| Interpret accuracy, memory and scaling measurements | [Validation and performance](features/performance.md) |
 
-     This documentation is and will always be WIP!
-          
 ## Introduction
 
 Jexpresso is a CPU/GPU research software for the numerical solution of a system of arbitrary conservation laws in 1D, 2D, 3D using continuous spectral elements (SEM). Nevertheless, the code is built so that any other numerical method can be added. For example, the Jexpresso already contains a 1D finite difference implementation as well.
@@ -173,96 +177,8 @@ If you are interested in contributing, please get in touch:
 [Simone Marras](mailto:smarras@njit.edu), [Yassine Tissaoui](mailto:yt277@njit.edu)
 
 
-# Some notes on using JEXPRESSO
+## Learn more
 
-To install and run the code assume Julia 1.11.0
-
-## Setup with CPUs on one core from the Julia REPL:
-
-```bash
-cd $JEXPRESSO_HOME
-julia --project=. -e "using Pkg; Pkg.instantiate(); Pkg.API.precompile()"
-```
-followed by the following:
-
-Push problem name to ARGS
-You need to do this only when you run a new problem
-```bash
-using Jexpresso
-Jexpresso.run_case(EQUATIONS, EQUATIONS_CASE_NAME)
-```
-
-* PROBLEM_NAME is the name of your problem directory as $JEXPRESSO/problems/equations/problem_name
-* PROBLEM_CASE_NAME is the name of the subdirectory containing the specific setup that you want to run: 
-
-The path would look like 
-```$JEXPRESSO/problems/equations/PROBLEM_NAME/PROBLEM_CASE_NAME```
-
-## Setup an MPI run:
-
-1. Basic Execution
-```bash
-mpiexec -n <NPROCS> julia --project=. src/Jexpresso.jl <EQUATIONS> <CASE_NAME>
-```
-
-2. Implementation-Specific Examples
-```bash
-mpiexec -n 4 julia --project=. src/Jexpresso.jl CompEuler 3d
-```
-
-### Troubleshooting
-
-- **Library conflicts:** Clear existing preferences:
-  ```bash
-  rm -f LocalPreferences.toml
-  ```
-- **Path issues:** Verify paths with:
-  ```bash
-  which mpiexec
-  which mpirun
-  ```
-  You may have to use the full aboslute path to mpiexec or mpirun and to julia like this if necessary. For example, if your `mpirun` lives in `/opt/homebrew/Cellar/open-mpi/5.0.6/bin/mpirun`, then you may want to run the code with the full path like this:
-
-  ```
-  /opt/homebrew/Cellar/open-mpi/5.0.6/bin/mpirun -n 4 /Applications/Julia-1.11.app/Contents/Resources/julia/bin/julia --project=. src/Jexpresso.jl CompEuler theta
-  ```
-
-  Important notice: you need to use the Julia version that is correctly linked to the same MPI installation.
-If you have multiple Julia installations on your machine, use the full path to the one linked to the mpirun at hand.
-
-- **Version mismatches:** Ensure consistent versions:
-  ```bash
-  mpicc --version
-  mpif90 --version
-  ```
-
-
-## Performance
-Jexpresso leverages the properties of the Julia language to make it as fast as a compiled code. Some performance, measured against a legacy and massive Fortran 90/Modern Fortran code, are shown in page
-``@contents
-Pages = [
-    "features/performance.md",
-]
-
-## Tutorials
-
-The following tutorials will introduce you to the functionality of
-Jexpresso.jl.
-
-```@contents
-Pages = [
-    "tutorials/user_inputs.md",
-    "tutorials/theta.md",
-    "tutorials/define_output_variables.md",
-    "tutorials/laguerre_paper.md",
-    ]
-Depth = 2
-```
-
-## Manual
-
-```@contents
-Pages = [
-          Jexpresso.md",
-     ]
-```
+- [Define a new case](tutorials/newcase.md) and [choose output fields](tutorials/define_output_variables.md)
+- [Configure user inputs](tutorials/user_inputs.md)
+- [Performance](features/performance.md) and [best practices](features/best-practices.md)

@@ -1,10 +1,10 @@
 # SWsphere — shallow water equations on a spherical shell
 
-**Status: RUNS.** Grid → manifold metrics → initial condition → time
-integration. The case solves the Galewsky et al. (2004) barotropically unstable
-jet with the shallow water equations of Marras, Kopera & Giraldo (2015) on a
-cubed-sphere shell, by continuous-Galerkin SEM in space and SSP-RK3 in time,
-with the Lagrange multiplier keeping the flow on the shell.
+This case solves the Galewsky et al. (2004) barotropically unstable jet
+with the shallow water equations of Marras, Kopera & Giraldo (2015).
+It uses continuous Galerkin spectral elements on the cubed sphere and
+`SSPRK33()` for ten simulated days. A Lagrange projection
+keeps momentum tangent to the shell.
 
 Two early exits remain, for working on one stage at a time:
 `:lgrid_only => true` stops after the grid, `:linit_only => true` after the
@@ -22,23 +22,26 @@ initial condition.
 The cubed-sphere grid ships with the case (`cubed_sphere.msh`: 600 quads, 602
 vertices, 10 elements per panel edge), so there is nothing to generate first.
 
+Use `CI_MODE=true` to load this directory. Set `JEXPRESSO_CI_OUTPUT=0` to
+keep the VTK output settings in this deck. The [production case](../../../../problems/ShallowWater/SWsphere/README.md)
+uses a different integrator, stabilization and end time.
+
 ```bash
-julia --project=.
-julia> using Jexpresso
-julia> Jexpresso.run_case("ShallowWater", "SWsphere")
+JEXPRESSO_CI_OUTPUT=0 julia --project=. -e \
+    'using Jexpresso; Jexpresso.run_case("ShallowWater", "SWsphere"; CI_MODE=true)'
 ```
 
 To regenerate the grid at a different resolution, edit `n` in the `.geo` next
 to this README and run gmsh:
 
 ```bash
-gmsh -2 problems/ShallowWater/SWsphere/cubed_sphere.geo \
-     -o problems/ShallowWater/SWsphere/cubed_sphere.msh
+gmsh -2 test/CI-runs/ShallowWater/SWsphere/cubed_sphere.geo \
+     -o test/CI-runs/ShallowWater/SWsphere/cubed_sphere.msh
 ```
 
-Any gmsh output format works — MSH 2.2 or 4.1, parametric nodes or not — because
-the file is read by GridapGmsh, i.e. by gmsh itself, exactly like every other
-Jexpresso case.
+Use ASCII MSH 2.2 or 4.1 with linear quadrilaterals. JeGeom reads the
+Cartesian coordinates of parametric nodes and builds the topology from
+the Gmsh node IDs.
 
 > **Run this in a fresh Julia session after pulling.** `run_case` re-includes
 > `run.jl`, `problems/drivers.jl` and the case's `user_*.jl`, but *not* the rest
@@ -46,7 +49,8 @@ Jexpresso case.
 > session opened before you pulled will run the new `drivers.jl` against the old
 > module and die with `UndefVarError`.
 
-Output, in `problems/ShallowWater/SWsphere/output/`:
+The command above writes to `output/ShallowWater/SWsphere/output/`.
+Move any files you want to keep before repeating the run.
 
 | file | what it is |
 |---|---|
@@ -114,12 +118,10 @@ elements. Get this wrong and the panel seams are numbered twice: the grid still
 *looks* watertight in ParaView, but CG/SEM assembly across every seam is
 silently wrong.
 
-None of it needs special handling. Gridap builds the element/edge topology from
-the node ids in the `.msh`, so a **unique edge table is what the reader already
-has**, and `add_high_order_nodes_edges!` creates the LGL points once per unique
-edge and hands the same ids to both neighbouring elements. Continuity across a
-seam is therefore *node identity*, exactly as it is in the interior of any flat
-grid — there is nothing special about a seam.
+JeGeom constructs a unique edge table from the shared vertex IDs.
+Jexpresso assigns the same LGL node IDs to the two elements touching
+each edge, reversing their local order when required. Adjacent panels
+therefore share the same degrees of freedom along their seam.
 
 Two consequences worth knowing:
 
@@ -368,11 +370,9 @@ warns if both are off.
 | `:lfilter => true` | the exponential modal filter, applied once per step as the integrator's `step_limiter!`, followed by a mass-weighted DSS average, so it conserves `∫φ` exactly. The stand-in for the paper's Boyd-Vandeven filter; `:filter_alpha => 0.05` is its "reduce the highest modes by 5%". |
 | `:lvisc => true`, `:μ => 1e5` | the artificial diffusion `δν∇²(φu)` of Eq. (8b), `ν = 1e5 m²/s` in the paper. `:ivisc_equations => [2,3,4]` puts it on the momentum only, where the paper has it. |
 
-Both live in this one deck: the two switches at the bottom of `user_inputs.jl`
-select which mechanism is active, and the header there records what each
-combination actually does on this grid. (There used to be a second case,
-`SWsphere_visc`, for the viscous branch; it was folded back in here.) Running
-with both on is legitimate too; it is simply more dissipative.
+This test uses diffusion on momentum only (`:lvisc => true`,
+`:μ => 2.0e5`, `:ivisc_equations => [2, 3, 4]`) and disables the modal
+filter (`:lfilter => false`).
 
 The diffusion is the **surface (Laplace-Beltrami) Laplacian**, built from the
 same 3×2 manifold metrics as the divergence, and assembled in **weak** form —
@@ -395,12 +395,11 @@ Diffusion is a second derivative, so it is explicit-stable only for
 the shipped resolution the two are ~1e5 s and ~1e2 s, so `ν = 1e5` costs no time
 step at all — the wave speed still sets `Δt`.
 
-**Time** (`sphere_time_loop.jl`). SSP-RK3 (Shu-Osher), the paper's section 4.2.
-The Lagrange projection runs **after every stage**, not only at the end of the
-step: each stage is a full Euler update and can push momentum off the shell, and
-projecting only at the end would feed an off-manifold state into the next
-stage's flux evaluation. `:Δt` is optional — omit it and the step comes from
-`Δt = :cfl · Δmin / max(|u| + √φ)`.
+**Time integration.** The shell time loop attaches stage and step limiters
+to `SSPRK33()`. The stage limiter projects momentum onto the tangent
+plane before the next flux evaluation. With `:lcfl_dt => true`, the solver
+computes a CFL step and adjusts it to reach `:tend` in a whole number of
+steps. For a prescribed step, set `:lcfl_dt => false` and a positive `:Δt`.
 
 Diagnostics printed every `:ndiagnostics_prints` steps: mass, energy,
 `max|(φu)·x̂|` (the constraint), `max|ζ|`, and `max|ζ-ζ₀|`.
@@ -410,7 +409,7 @@ the jet's own shear (~1e-4 across the band from t=0) and only rises ~30% over
 six days, which understates what is happening; differencing against the initial
 field isolates the growing perturbation.
 
-The deck runs the full **144 h** of the published test. The perturbation is
+This ten-day run includes the published test at 144 h. The perturbation is
 linearly unstable but grows slowly: at one day the jet still looks laminar, and
 the vortex train only appears around day 4–6. Shortening `:tend` hides the very
 thing the test exists to show.
@@ -449,11 +448,8 @@ operator on it must converge to zero — and it does, spectrally. That single te
 covers the flux, the pressure term, the Coriolis sign, the multiplier *and* the
 metrics at once.
 
-## What comes next
+## Related run
 
-1. Fold the shell into `sem_setup`, so it uses `params_setup` and Jexpresso's
-   own SciML integrators (with the projection as a stage callback) instead of
-   the self-contained SSP-RK3 here.
-2. MPI: the shell path is serial today (the `:lspherical_shell` branch of `problems/drivers.jl` says so).
-3. The reference diagnostic of the test is relative vorticity at day 6; that
-   needs `∇ₛ×u` on the manifold, which the metrics now make straightforward.
+The [production case](../../../../problems/ShallowWater/SWsphere/README.md)
+includes MPI commands and a description of shared-node assembly. Compare
+the relative vorticity at day six when using the published benchmark.

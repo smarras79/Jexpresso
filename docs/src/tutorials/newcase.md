@@ -1,61 +1,26 @@
-# Tutorial: create a case from scratch:
+# Create a case
 
-This tutorial guides you through the process of creating a new physical problem from scratch. We will cover the necessary setup and command execution.
-
-## Prerequisites
-
-Before starting, ensure you have the following:
-
-* **Julia Installation:** You need to have Julia installed on your system. You can download it from the official Julia website: [https://julialang.org/downloads/](https://julialang.org/downloads/)
-* **Jexpresso Repository:** The `Jexpresso.jl` framework needs to be accessible. This tutorial assumes you have the repository cloned locally. If not, you can clone it using Git:
-
-    ```bash
-    git clone https://github.com/smarras79/Jexpresso.git
-    
-    ```
+Start with the [installation instructions](../getting_started.md) and
+run the [thermal bubble example](running-jexpresso.md) once. Each case
+lives in `problems/<equations>/<case>`. The following commands create a
+new Euler case named `Hello` from the existing `theta` source files.
+Run them from the Jexpresso root and choose an unused directory name.
 
 ```bash
-    git clone https://github.com/smarras79/JexpressoMeshes.git
-    ```
-    
-    ```bash
-    cd Jexpresso
-    ```
-    ```bash
-    ln -s ../JexpressoMeshes/meshes .
-    ```
-
-## Creating a New Problem called `Hello` in ```Jexpresso/problems/equations/CompEuler/```
-
-```bash
-cd problems/equations/CompEuler
+mkdir problems/CompEuler/Hello &&
+    cp problems/CompEuler/theta/*.jl problems/CompEuler/Hello/
 ```
 
-- Step2: Create a New Directory for Your Case
+## Initialize the state
 
-```
-mkdir Hello
-```
+Edit `problems/CompEuler/Hello/initialize.jl`. The solution layout
+depends on the spatial dimension and the conserved variables. Keep the
+function signatures from the corresponding files in your checkout.
 
-- Step3: Enter the New Case Directory
+### Density, momentum and potential temperature
 
-```
-cd Hello
-```
-
-- Step4: Copy Essential Files
-Copy the generic solver files from the theta directory into your new case directory. These files provide the basic structure for your simulation.
-
-```
-cp ../theta/*.jl .
-```
-
-- Step5: Configure Initial Conditions in initialize.jl
-Open the initialize.jl file in a text editor. In this file, you will need to define and initialize the solution array q. The structure of q depends on the dimensionality of your problem and the number of conserved variables (e.g., density, momentum components, energy).
-
-### Example of initialization for the 2D Euler equations density (rho), momentum (rho u), and potential temperature
-
-Open `initialize.jl`: (ex.[Jepresso/problems/equations/CompEuler/theta/initialize.jl](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/initialize.jl))
+The two-dimensional Euler initializer takes the mesh, input dictionary,
+output directory and floating-point type.
 
 ```
 function initialize(SD::NSD_2D, 
@@ -66,17 +31,14 @@ function initialize(SD::NSD_2D,
                     TFloat)
 ```
 
-Define the solution variables and, optional, the array of output variables. 
+The number of names in `qvars` determines the equation count. Use
+`qoutvars` to name diagnostic fields, which may have a different length.
 
-The length of `qvars` will define the size of the problem. 
-However, the optional array `qoutvars` can be longer or shorter and is only used by the output writing function.
-If `qoutvars` is not defined, the the default output variables coincide with `qvars`.
-
-```
+```julia
     qvars    = ["ρ", "ρu", "ρv", "ρθ"]
     qoutvars = ["ρ", "u", "w", "θ", "p"]
 ```
-Allocate space for the solution array:
+Pass these names to the existing state allocator.
 ```
     q = define_q(SD, 
                  mesh.nelem, 
@@ -89,45 +51,16 @@ Allocate space for the solution array:
                  qoutvars=qoutvars)
 ```
 
-#### Now initialize:
+Keep the reference atmosphere and the initial state consistent. The
+thermal bubble uses perturbation variables by default. Its initializer
+computes the density and pressure of both the background and the warm
+bubble and fills `q.qe` and `q.qn` accordingly. To change the shape,
+edit the perturbation inside the existing node loop. Retain both the
+`PERT()` and `TOTAL()` branches if both modes will be used.
 
-For example, a minimal version of [Jepresso/problems/equations/CompEuler/theta/initialize.jl](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/initialize.jl): may looks like this:
+### Fluxes
 
-```
-    if (inputs[:backend] == CPU())    
-        PhysConst = PhysicalConst{Float64}()
-        
-            xc = 0.0; yc = 2500.0
-        
-            for ip = 1:mesh.npoin
-
-                x, y = mesh.x[ip], mesh.y[ip]
-                r = sqrt( (x - xc)^2 + (y - yc)^2 )
-            
-                θ = 300
-                p = 100000
-                ρ = 1.25
-
-                u = 0.0
-                v = 0.0
-
-                q.qn[ip,1] = ρ
-                q.qn[ip,2] = ρ*u
-                q.qn[ip,3] = ρ*v
-                q.qn[ip,4] = ρ*θ
-                q.qn[ip,end] = p
-
-            end
-        end
-    return q
-end
-```
-
-WARNING: refer to a proper working [code](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/initialize.jl) rather than the simplified version above. The one above was given as an example of what an initialization file may look like.
-
-### Add the fluxes for the equations that you are solving:
-
-If we were to solve the 2D Euler equations of compressible flows with gravity, where `q` and the fluxes are defined as
+The following equations use total variables. In the 2D compressible Euler system with gravity, the two fluxes act along the horizontal and vertical axes.
 
 $${\bf q}=\begin{bmatrix}
 \rho \\
@@ -156,7 +89,9 @@ v_{xx} + v_{zz}\\
 \theta_{xx} + \theta_{zz}
 \end{bmatrix},$$
 
-then the function [user_flux.jl](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/user_flux.jl) is imply:
+For the `TOTAL()` method in `user_flux.jl`, compute the two fluxes at a
+single node. For `PERT()` use the template's separate method, which
+reconstructs the total density and subtracts the reference pressure.
 
 ```
 function user_flux!(F, 
@@ -190,10 +125,11 @@ function user_flux!(F,
     G[4] = ρθ*v
 end
 ```
-Notice how there are no loops and the `F` and `G` are exactly defined as you'd write them on paper.
+### Sources
 
-### Add the sources:
-Similarly, you handle the source through [user_source.jl](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/user_source.jl).
+Define `user_source!` in `user_source.jl`. For gravity in the total
+formulation, put the vertical force in the third component and zero
+the other three.
 
 #### Sources that contain derivatives
 `user_source!` is called node by node, so by itself it cannot take a spatial derivative.
@@ -221,9 +157,9 @@ function user_source!(S, q, qe, f, dfdx, dfdy, npoin, ::CL, ::TOTAL; neqs=1, kwa
     S[4] = -q[4]*(dfdx[1] + dfdy[2])    # e.g. -ρθ ∇·u
 end
 
-# 3D and spherical shell: f, dfdx, dfdy, dfdz
-function user_source!(S, q, qe, f, dfdx, dfdy, dfdz, npoin, ::CL, ::TOTAL; neqs=1, kwargs...)
 ```
+
+In 3D and on the spherical shell, add the derivative vector `dfdz` immediately after `dfdy`.
 `f`, `dfdx`, `dfdy`, `dfdz` have length `:nsource_fields`, and the keyword arguments are the same ones the ordinary `user_source!` receives.
 The derivatives are taken inside each element with the same basis and metric terms used for the flux divergence.
 On the spherical shell they are the Cartesian components of the surface gradient.
@@ -231,15 +167,13 @@ As everywhere in the user functions, write to the entries directly (`f[1] = ...`
 
 This is available in 2D, 3D and on the spherical shell, on the CPU, with inexact integration.
 
-### Outouts:
-By default, the output is written for the solution variables. 
-Follow the output tutorial [here](./define_output_variables.md)
+## Output and execution
 
-### Now run the new case:
+See [output variables](define_output_variables.md) for the mapping
+between the conservative state and the fields written to disk.
+Check the mesh path and the output settings in `user_inputs.jl`, then
+launch from the solver root.
 
 ```bash
-using Jexpresso
-Jexpresso.run_case("CompEuler", "Hello")
+julia --project=. -e 'using Jexpresso; Jexpresso.run_case("CompEuler", "Hello")'
 ```
-
-

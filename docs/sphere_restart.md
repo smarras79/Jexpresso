@@ -88,8 +88,9 @@ With shell DynSGS, the output includes two previous states in
 actual fixed step `dsgs_dt`. The first RHS evaluation after restart uses
 these states for BDF2. Use the same actual time step and choose a final time
 an integer number of steps after the checkpoint. A changed step is rejected.
-The displayed `mu_dsgs` is a maximum over locally adjacent elements and can
-vary between copies on a partition boundary.
+The solver takes the maximum viscosity over all incident elements for
+`mu_dsgs`, including contributions from other ranks at shared nodes. This
+field is a diagnostic. The restart reads the two saved state histories.
 
 Legacy snapshots lack global element IDs. Each rank scans the saved pieces
 and matches exact Cartesian coordinates. If no history is available, the
@@ -103,6 +104,19 @@ repartitions the forest before the state is read. A checkpoint at an
 adaptation time describes the mesh immediately before that pass. The
 restart writes its initial frame on this mesh, then runs the pending
 pass once. Stochastic forcing state is not recorded.
+
+## Resume a CPU checkpoint on GPUs
+
+For the North Atlantic 20S–75N case, set `adaptive = true`, enable the
+restart keys above and set `:ljacc => true`. Retain the original step,
+initial refinement level, marking threshold and adaptation interval.
+Run the [JACC launcher](sphere_jacc.md) with one process per GPU. A
+checkpoint from four CPU ranks can be read on two GPUs without merging
+VTK pieces. At a 400 s checkpoint with 100 s steps, look for the restored
+history count of 5 and the original step size in the log.
+
+The [validation results](src/features/performance.md) include the comparison
+with continuous CPU integration.
 
 ## Regression
 

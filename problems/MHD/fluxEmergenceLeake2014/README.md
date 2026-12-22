@@ -541,9 +541,10 @@ formation of the flux rope.
   `LK_REF_WEIGHT=1`. The one 3D comparison of the two forms, at `LK_REF = 1`
   above, is the numerical transmission through 8-tall elements, which both
   fail.
-- **Partition.** The deck sets `:lxy_partition => false`: a balanced 3D
-  partition (METIS, through GridapGmsh's distributed reader, which reads the
-  mesh file on every rank). Jexpresso's default (`true`) bins the $x$–$y$
+- **Partition.** With `:lxy_partition => false`, Jexpresso orders the
+  cell centroids along a 3D Morton curve and splits the ordered cells
+  into contiguous blocks of nearly equal size. JeGeom reads the mesh
+  on rank zero and broadcasts it. The default column option bins the $x$–$y$
   bounding box into a uniform $n_x\times n_y$ grid of columns, one per rank;
   on these horizontally stretched meshes the outer elements are several bins
   wide, so from a few hundred ranks on some ranks get no element and the run

@@ -362,9 +362,8 @@ function user_inputs()
         # Mesh: LK.geo (the papers' stretching, element boundaries every 4 cells at ref 3)
         #---------------------------------------------------------------------------
         :lread_gmsh           => true,
-        # Balanced 3D (METIS) partition. The default column partition bins the x-y bounding box
-        # uniformly, which on this horizontally stretched mesh leaves ranks without elements from
-        # a few hundred ranks on and overloads the centre at any count (README, Notes).
+        # Split the 3D Morton sequence evenly. Uniform x-y bins can leave
+        # empty ranks on this stretched mesh.
         :lxy_partition        => false,
         :gmsh_filename        => "./problems/MHD/fluxEmergenceLeake2014/" * mesh,
         :lfilter              => false,

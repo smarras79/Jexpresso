@@ -11,9 +11,9 @@ repartitioning on synthetic snapshots, then runs the geometry and adaptive
 time-step tests with one and four ranks. It uses `MPI.mpiexec()` and checks
 the actual communicator size. Run these short checks with
 `julia --project=. test/ci_amr.jl`. The separate
-[3D restart regressions](../docs/amr_setup.md#full-3d-restart-regressions)
+[full restart regressions](../docs/amr_setup.md#full-restart-regressions)
 use the original problem meshes and compare a four-rank run against
-one- and eight-rank restarts.
+one- and eight-rank restarts. The 2D test also restarts on four ranks.
 
 ### JeGeom checkout
 
@@ -25,6 +25,17 @@ for all four workflows. For local runs, follow the
 [installation guide](../INSTALL.md).
 
 The registry and standalone POD tests run without this checkout.
+
+### Mesh, restart and device checks
+
+The full suite includes [the AMR and MPI jobs](ci_amr.jl), including
+two-rank curved-shell constraints and restart tests. The longer
+[cross-partition field comparisons](../docs/amr_setup.md) and
+[JACC regressions](../docs/sphere_jacc.md) have separate launchers.
+The JACC checks require a CUDA environment and one GPU per rank.
+A successful CPU workflow alone does not establish device correctness.
+See [validation and performance](../docs/src/features/performance.md) for the
+quantities compared.
 
 ### A reference nobody runs against is an error
 
@@ -110,14 +121,14 @@ cases there. Uncomment the `pull_request:` trigger in
 
 ## Add a new test to CI
 
-One command. Assuming `problems/<EQS>/<CASE>/` exists and runs:
+Choose a working case under `problems/`. Replace the example below with
+the case to add. For a registered case the script regenerates its reference.
+Review the proposed changes before committing them.
 
 ```bash
-julia --project=. test/generate_ci_ref.jl <EQS>/<CASE>
-
-git add test/CI-ref test/CI-runs test/ci_cases.jl
-git commit -m "Add <EQS>/<CASE> to CI"
-git push
+case_path=CompEuler/theta
+julia --project=. test/generate_ci_ref.jl "$case_path"
+git status --short test/CI-ref test/CI-runs test/ci_cases.jl
 ```
 
 That script does every step of the old checklist for you:
@@ -256,7 +267,7 @@ an hour into the run.
 ### Verify
 
 ```bash
-julia --project=. test/runtests.jl <EQS>/<CASE>   # run + compare, locally
+julia --project=. test/runtests.jl "$case_path"   # run and compare the selected case
 julia test/ci_cases.jl list                       # what CI will run
 ```
 

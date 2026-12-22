@@ -14,6 +14,8 @@ serial and then in parallel with MPI.
 | Run in parallel with MPI | §1–§4, then §5 |
 | Run AMR cases (`theta_amr`, …) on macOS | §1–§4, §5, then §7 |
 | Iterate quickly on code | §6 |
+| Run the North Atlantic basin on GPUs | §1–§3, §5 and [JACC setup](docs/sphere_jacc.md) |
+| Build a local manual | [Documentation build](#8-build-the-manual) |
 
 ---
 
@@ -548,6 +550,44 @@ julia --project=. -e 'using Jexpresso; Jexpresso.run_case("CompEuler","theta_amr
 The [AMR guide](docs/amr_setup.md) describes mesh refinement and restart
 options. For an existing checkout, inspect the active mesh packages with
 `julia --project=. -e 'using Pkg; Pkg.status(["JeGeom", "P4est"]; mode=Pkg.PKGMODE_MANIFEST)'`.
+
+### Curved meshes and GPUs
+
+The [North Atlantic example](problems/ShallowWater/NorthAtlanticReducedGravity20S75N/README.md)
+includes the basin mesh and monthly wind data. Its production settings
+request 40 model years. For a first GPU run, use the short
+[JACC regression](docs/sphere_jacc.md) in a separate Julia environment.
+Use the same JeGeom checkout in both environments. Set `JEGEOM` to the
+absolute path of that checkout before changing directories.
+
+See [shell restart](docs/sphere_restart.md) for changing the MPI size
+and [validation results](docs/src/features/performance.md) for the measured
+configurations and tolerances.
+
+## 8. Build the manual
+
+Run from the Jexpresso root using the same JeGeom checkout as in section 3.
+
+```bash
+export JEGEOM_PATH=../JeGeom.jl
+julia --project=docs -e '
+    using Pkg
+    Pkg.develop([PackageSpec(path=abspath(ENV["JEGEOM_PATH"])),
+                 PackageSpec(path=pwd())])
+    Pkg.instantiate()'
+DOCUMENTER_OFFLINE=true julia --project=docs docs/make.jl
+```
+
+Open `docs/build/index.html`. The offline option generates file links,
+skips Git metadata and disables deployment. Dependency installation may
+need network access. Some fonts and scripts load from a CDN.
+
+Edit the [home page](docs/src/index.md), [tutorials](docs/src/tutorials/running-jexpresso.md)
+and [performance results](docs/src/features/performance.md) in `docs/src/`.
+The [build script](docs/make.jl) reads the [AMR](docs/amr_setup.md),
+[restart](docs/sphere_restart.md) and [JACC](docs/sphere_jacc.md) guides
+directly from `docs/`. Check navigation after a build. The example commands
+in the manual do not run as part of the build.
 
 ## Adding your own test cases
 

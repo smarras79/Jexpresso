@@ -48,11 +48,9 @@ are reduced together, so a shared node contributes once per rank holding it.
 This synchronizes step decisions within a run. Changing the partition can
 change the weights of shared nodes and hence the time steps.
 
-You also need a genuinely `N`-dimensional coarse mesh — set `:gmsh_filename`
-to a mesh whose vertices carry exactly `Dc` coordinates for a `Dc`-dimensional
-problem. If the mesh model reports `Dp != Dc` (check with the snippet in
-the FAQ), AMR will fail with an `AssertionError` while building the forest,
-not a useful message about the mesh.
+Use Quad4 cells for planar meshes and Hex8 cells for volumes. A spherical
+surface uses Quad4 elements embedded in three coordinates. Its refinement
+and restart settings are described in the [shell guide](sphere_restart.md).
 
 ## 2. Required user code: `user_get_adapt_flags!`
 
@@ -316,7 +314,7 @@ julia --project=. test/test_amr_restart.jl --theta saved4 resumed1 resumed4 resu
 
 ### Full restart regressions
 
-Link the [sample meshes](../INSTALL.md#2-link-the-sample-meshes) and
+Link the sample meshes as described in section 2 of `INSTALL.md` and
 allow eight MPI ranks on the same host. Start one Julia process in the
 repository root. The script launches each run with `MPI.mpiexec()`.
 
@@ -387,9 +385,7 @@ mpirun -np 1 julia --project=. src/Jexpresso.jl CompEuler theta_amr
 mpirun -np 1 julia --project=. src/Jexpresso.jl CompEuler 3d_amr
 ```
 
-Make sure the `mpirun`/`mpiexec` on your `PATH` matches the MPI
-`MPIPreferences`/`MPI.jl` is actually bound to — see
-[FAQ.md](../FAQ.md#a-parallel-run-hangs-forever-at-mpiinit--first-collective).
-A mismatch here can surface as a confusing, unrelated-looking MPI error deep
-inside a `p4est_*` call (e.g. `internal_Comm_size` / "before initializing or
-after finalizing") rather than an obvious launcher error.
+Use a launcher compatible with MPI.jl and p4est. If startup hangs or fails
+in an MPI collective, check the selected library with
+`julia --project=. -e 'using MPI; MPI.versioninfo()'` and follow the MPI
+setup in section 5 of `INSTALL.md`.

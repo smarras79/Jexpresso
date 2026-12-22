@@ -8,6 +8,10 @@ conservative wet/dry settings. The fixed mesh and dynamic AMR use the
 same device kernels. Modal filtering, stochastic forcing, element-local
 norms and a separate velocity cap are outside this path.
 
+For saved fields, see [restart on a new partition](sphere_restart.md).
+[Validation and performance](src/features/performance.md) separates fixed-grid
+timing from the short dynamic AMR checks.
+
 ## Environment
 
 Run these commands on the GPU host from a Jexpresso checkout. Point
@@ -36,9 +40,9 @@ julia --startup-file=no --project="$JE_GPU" -e '
 '
 ```
 
-On supertang the CUDA driver preference is also set to `compat = false`
-under `[CUDA_Driver_jll]`. Expose the same ordered set of GPUs to all local
-ranks. Each process selects the device corresponding to its rank in the
+The measured configuration also sets `compat = false` under
+`[CUDA_Driver_jll]` to use the host driver. Expose the same ordered
+set of GPUs to all local ranks. Each process selects the device corresponding to its rank in the
 node's shared-memory communicator. The code rejects oversubscription.
 
 With `:ljacc => true`, run the case from the checkout. Check `:tend` first,
@@ -68,10 +72,11 @@ test that triggers mesh changes, use the standalone AMR regression below.
 JeGeom and MPI handle marking, refinement, coarsening and repartitioning
 on the host. At each mesh change Jexpresso transfers the state, reference
 fields and both DynSGS histories using the same interpolation and projection
-as the CPU run. Volume correction uses compensated local mass sums before
-the MPI reduction to limit partition-dependent roundoff. The solver rebuilds
-the device arrays, wall data, wind and communication buffers on the new
-partition. An unchanged mesh reuses the JACC cache across time windows.
+as the CPU run. Volume correction uses Kahan compensated summation on
+each rank before the MPI mass reduction. This limits the effect of local
+summation order on the ratio of pre- and post-adaptation volumes. The solver
+rebuilds the device arrays, wall data, wind and communication buffers
+on the new partition. An unchanged mesh reuses the JACC cache across time windows.
 Keep the matching forest and VTK files together for [restart](sphere_restart.md).
 
 The GPU constraint operators use the interpolation rows and inverse

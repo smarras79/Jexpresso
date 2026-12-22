@@ -24,6 +24,7 @@ The Jexpresso core team uses Claude whereas some external developers have been s
 # Table of Contents
 
 - [Installation](#installation)
+  - [Meshes, restart and GPUs](#meshes-restart-and-gpus)
 - [Equations](#equations)
   1. [1D wave equation](#1-1d-wave-equation)
   2. [1D shallow water](#2-1d-shallow-water)
@@ -31,7 +32,7 @@ The Jexpresso core team uses Claude whereas some external developers have been s
   4. [2D scalar advection-diffusion](#4-2d-scalar-advection-diffusion)
   5. [2D Euler equations of compressible flows with gravity and passive chemicals](#5-2d-euler-equations-of-compressible-flows-with-gravity-and-passive-chemicals)
   6. [3D Euler equations of compressible flows with gravity](#6-3d-euler-equations-of-compressible-flows-with-gravity)
-- [Showcase](#turbulent-abl)
+- [Showcase](#showcase)
   - [Planet Saturn](#planet-saturn)
   - [Turbulent ABL](#turbulent-abl)
   - [Shallow cumuli](#shallow-cumuli)
@@ -40,7 +41,7 @@ The Jexpresso core team uses Claude whereas some external developers have been s
   - [1D acoustic wave](#1d-acoustic-wave)
   - [Flow at Mach 3 with forward-facing step](#flow-at-mach-3-with-forward-facing-step)
   - [Kelvin-Helmholtz instability](#kelvin-helmholtz-instability)
-  - [Solid elasticicy](#Solid-elasticity)
+  - [Solid elasticity](#solid-elasticity)
   - [MHD: magnetized Kelvin-Helmholtz instability](#magneto-hydrodynamics-mhd-magnetized-kelvin-helmholtz-instability)
   - [MHD: Orszag-Tang vortex](#magneto-hydrodynamics-mhd-orszag-tang-vortex)
   - [Cloud simulation: shallow cumuli with BOMEX conditions](#cloud-simulation-shallow-cumuli-with-bomex-conditions)
@@ -59,7 +60,17 @@ The Jexpresso core team uses Claude whereas some external developers have been s
 # Installation:
 Follow the [installation guide](INSTALL.md) to set up Jexpresso with
 [JeGeom.jl](https://github.com/Jexpresso/JeGeom.jl) and the sample meshes.
-See the [AMR guide](docs/amr_setup.md) for refinement and restart examples.
+
+## Meshes, restart and GPUs
+
+| Task | Guide |
+|---|---|
+| Refine a mesh, set marking criteria or restart on a different MPI partition | [Planar and volume AMR](docs/amr_setup.md) |
+| Project a curved boundary and restore DynSGS history | [Spherical shells and restart](docs/sphere_restart.md) |
+| Run a basin with seasonal wind and coastal walls | [North Atlantic 20S–75N](problems/ShallowWater/NorthAtlanticReducedGravity20S75N/README.md) |
+| Use one GPU per MPI rank with a fixed or adaptive mesh | [JACC setup and short regressions](docs/sphere_jacc.md) |
+| Compare CPU and GPU fields, timing and memory | [Validation and performance](docs/src/features/performance.md) |
+| Build the manual from this checkout | [Documentation build](INSTALL.md#8-build-the-manual) |
 
 Run into trouble? Check the [FAQ.md](FAQ.md) for common installation and run errors.
 
@@ -234,7 +245,9 @@ w_{xx} + w_{yy} + w_{zz}\\
 If you are interested in contributing, please get in touch:
 [Simone Marras](mailto:smarras@njit.edu), [Yassine Tissaoui](mailto:tissaoui@wisc.edu), [Hang Wang](mailto:hang.wang@njit.edu)
 
-## Planet Saturn:
+# Showcase
+
+## Planet Saturn
 Example of a relatively coarse simulation of the atmosphere of planet Saturn during 500 days.
 
 Original test described by Scott and Polvani "Forced-Dissipative Shallow-Water Turbulence on the Sphere and the Atmospheric Circulation of the Giant Planets" J. Atmos. Sci. Vol 64, 2007
@@ -297,12 +310,10 @@ Jexpresso.run_case("CompEuler", "ffs_step")
      alt="Markdown icon"
      style="float: left; margin-right: 7px;" />
 
-## Flow at Mach 3 with airfoil
-Mach 3 flow over a (non-supersonic) airfoil with exact geometry (i.e. curved elements). DynSGS shock capturing.
-```julia
-using Jexpresso
-Jexpresso.run_case("CompEuler", "naca64A210")
-```
+## Mach 3 flow over an airfoil
+
+The figure shows a calculation with curved elements and DynSGS shock
+capturing. The input files for this example are absent from this checkout.
 
 <img src="assets/NACA64A210-TWOFIGS.png"
      alt="Markdown icon"
@@ -340,7 +351,7 @@ https://github.com/user-attachments/assets/78872c85-e8b5-494f-b95a-4a94aeb5f07f
 
 ## Magneto-Hydrodynamics (MHD), magnetized Kelvin-Helmholtz instability:
 
-The problem is defined in [`problems/equations/MHD/kelvinHelmholtzChan2022`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/MHD/kelvinHelmholtzChan2022).
+The problem is defined in [`problems/MHD/kelvinHelmholtzChan2022`](problems/MHD/kelvinHelmholtzChan2022).
 
 ```julia
 using Jexpresso
@@ -356,7 +367,7 @@ Jexpresso.run_case("MHD", "kelvinHelmholtzChan2022")
 The classical 2D MHD benchmark, with the setup of Bormanis, Leon & Scheinker,
 *Phys. Plasmas* **31**, 012101 (2024): doubly periodic unit square, γ = 5/3,
 128×128 points, t ∈ [0, 1]. The problem is defined in
-[`problems/equations/MHD/orszagTangBormanis2024`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/MHD/orszagTangBormanis2024)
+[`problems/MHD/orszagTangBormanis2024`](problems/MHD/orszagTangBormanis2024)
 (see its `README.md` and `EQUATIONS.md`).
 
 ```julia
@@ -438,7 +449,9 @@ Jexpresso.run_case("CompEuler", "3d_bomex")
      style="float: left; margin-right: 3.5px;" />
 
 ## Shallow water on a spherical shell
-Benchmark: classical Galewki and Polvani's barotropic jet
+The [SWsphere case](problems/ShallowWater/SWsphere/README.md) models the
+barotropically unstable jet of Galewsky et al. (2004).
+
 ```julia
 using Jexpresso
 Jexpresso.run_case("ShallowWater", "SWsphere")
@@ -462,7 +475,8 @@ benchmark, a problem whose POD is known in closed form. See
 
 
 ## 2D Euler equations with buoyancy and two passive tracers
-The problem is defined in `problems/equations/CompEuler/thetaTracers`. To run it you would do the following:
+Run the [`CompEuler/thetaTracers`](problems/CompEuler/thetaTracers) case from the repository root.
+
 ```julia
 using Jexpresso
 Jexpresso.run_case("CompEuler", "thetaTracers")
@@ -474,7 +488,8 @@ Jexpresso.run_case("CompEuler", "thetaTracers")
 
 
 ## 3D Euler equations with buoyancy
-The problem is defined in `problems/equations/CompEuler/3d`. To run it you would do the following:
+Run the [`CompEuler/3d`](problems/CompEuler/3d) case from the repository root.
+
 ```julia
 using Jexpresso
 Jexpresso.run_case("CompEuler", "3d")
@@ -500,7 +515,7 @@ This section contains instructions to run all of the test cases presented in
 
 ### Test 1: 1D wave equation with Laguerre semi-infinite element absorbing layers
 
-The problem is defined in [`problems/CompEuler/wave1d_lag`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/CompEuler/wave1d_lag) and by default output will be written to `output/CompEuler/wave1d_lag`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/CompEuler/wave1d_lag`](problems/CompEuler/wave1d_lag) and by default output will be written to `output/CompEuler/wave1d_lag`. To solve this problem run the following commands from the Julia command line:
 
 ```julia
 using Jexpresso
@@ -513,7 +528,7 @@ Jexpresso.run_case("CompEuler", "wave1d_lag")
 
 ### Test 2: 1D wave train for linearized shallow water equations
 
-The problem is defined in [`problems/equations/AdvDiff/Wave_Train`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/AdvDiff/Wave_Train) and by default output will be written to `output/AdvDiff/Wave_Train`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/AdvDiff/Wave_Train`](problems/AdvDiff/Wave_Train) and by default output will be written to `output/AdvDiff/Wave_Train`. To solve this problem run the following commands from the Julia command line:
 
 ```julia
 using Jexpresso
@@ -527,11 +542,11 @@ Jexpresso.run_case("AdvDiff", "Wave_Train")
 
 ### Test 3: 2D advection-diffusion equation
 
-The problem is defined in [`problems/equations/AdvDiff/2D_laguerre`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/AdvDiff/2d_Laguerre) and by default output will be written to `output/AdvDiff/2D_laguerre`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/AdvDiff/2d_Laguerre`](problems/AdvDiff/2d_Laguerre) and by default output will be written to `output/AdvDiff/2d_Laguerre`. To solve this problem run the following commands from the Julia command line:
 
 ```julia
 using Jexpresso
-Jexpresso.run_case("AdvDiff", "2D_laguerre")
+Jexpresso.run_case("AdvDiff", "2d_Laguerre")
 ```
 
 <img src="assets/ad2d-4s-line.png"
@@ -540,7 +555,7 @@ Jexpresso.run_case("AdvDiff", "2D_laguerre")
 
 ### Test 4: 2D Helmholtz equation
 
-The problem is defined in [`problems/equations/Helmholtz/case1_laguerre`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/Helmholtz/case1_laguerre) and by default output will be written to `output/Helmholtz/case1_laguerre`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/Helmholtz/case1_laguerre`](problems/Helmholtz/case1_laguerre) and by default output will be written to `output/Helmholtz/case1_laguerre`. To solve this problem run the following commands from the Julia command line:
 
 ```julia
 using Jexpresso
@@ -553,7 +568,7 @@ Jexpresso.run_case("Helmholtz", "case1_laguerre")
 
 ## Rising thermal bubble with semi-infinite Laguerre elements for outflows
 
-The problem is defined in [`problems/equations/CompEuler/theta_laguerre`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/CompEuler/theta_laguerre) and by default output will be written to `output/CompEuler/theta_laguerre`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/CompEuler/theta_laguerre`](problems/CompEuler/theta_laguerre) and by default output will be written to `output/CompEuler/theta_laguerre`. To solve this problem run the following commands from the Julia command line:
 
 ```julia
 using Jexpresso
@@ -567,9 +582,9 @@ Jexpresso.run_case("CompEuler", "theta_laguerre")
 
 ## Hydrostatic linear mountain waves with semi-infinite Laguerre elements for outflows
 
-The problem is defined in [`problems/equations/CompEuler/HSmount_Lag`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/CompEuler/HSmount_Lag) and by default output will be written to `output/CompEuler/HSmount_Lag`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/CompEuler/HSmount_Lag`](problems/CompEuler/HSmount_Lag) and by default output will be written to `output/CompEuler/HSmount_Lag`. To solve this problem run the following commands from the Julia command line:
 
-```bash      
+```julia
 using Jexpresso
 Jexpresso.run_case("CompEuler", "HSmount_Lag")
 ```
