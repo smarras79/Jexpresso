@@ -9,20 +9,13 @@
 #   Condensed  eliminate the interior nodes of every element, solve the Schur
 #              system on the internal skeleton ∂O, recover the interiors
 #
-# The Condensed solve is the exact (no neural network) elementwise algorithm of
-# the element-learning module, eqs. (1.6)-(1.9) of
-# docs/ElementLearning/...-implementation.pdf:
-#
-#   (1.6a) Tie = A_oo⁻¹ A_ob          (1.6b) tie = A_oo⁻¹ f_o
-#   (1.7a) B_bb ← B_bb - A_bo Tie     (1.7b) f̂_b ← f̂_b - A_bo tie
-#   (1.4)  u_∂O = B_∂O∂O⁻¹ (f̂_∂O - B_∂OΓ g_Γ)
-#   (1.9)  u_o  = tie - Tie u_b
-#
-# It uses the element-learning node sets (mesh.Γ, mesh.∂O, mesh.∂τ, mesh.O) and
-# the element-local ordering mesh.conn (boundary nodes first, interior last).
-# Unlike elementLearning_Axb!, it carries the volume source through (1.6b) and
-# (1.7b), and it takes the local blocks from the element matrices instead of
-# from the assembled global matrix.
+# The Condensed solve is the exact (no neural network) static condensation of
+# the element-learning module, el_condensation_setup and el_condensation_solve!
+# in kernel/elementLearningStructs.jl, eqs. (1.4)-(1.9) of
+# docs/ElementLearning/...-implementation.pdf. It is the same code that the
+# sampling branch of elementLearning_Axb! runs. Here the element blocks are
+# taken from the element matrices instead of from the assembled global matrix,
+# so that the Condensed solve never assembles the global matrix.
 #
 # Timing stages (the total is their sum):
 #   assembly      element Laplace matrices, load vector M f, global sparse matrix
@@ -49,77 +42,10 @@
 #                 transform on grids of the same size (see sc_spectral_comparison)
 #---------------------------------------------------------------------------------------
 
-import Krylov
-import AlgebraicMultigrid
-
 const SC_STAGES = (:assembly, :condensation, :preparation, :setup, :solve, :recovery)
 
 sc_new_timings() = Dict{Symbol,Float64}(s => 0.0 for s in SC_STAGES)
 sc_total(t)      = sum(t[s] for s in SC_STAGES)
-
-#
-# Element-local maps. For every element:
-#   lconn[iel, l]  global node of local node l, boundary nodes of the element
-#                  first and interior nodes last
-#   perm[l, iel]   tensor index of local node l in the element matrices Le
-#                  (I = m + (n-1)ngl in 2D, I = m + (n-1)ngl + (o-1)ngl^2 in 3D)
-# In 2D the ordering is the one of mesh.conn; in 3D it is built from mesh.connijk.
-#
-function sc_local_maps(mesh)
-
-    ngl   = Int(mesh.ngl)
-    nelem = Int(mesh.nelem)
-
-    if mesh.SD isa NSD_3D
-        nloc  = ngl^3
-        nint  = (ngl - 2)^3
-        nbdy  = nloc - nint
-        lconn = zeros(Int, nelem, nloc)
-        perm  = zeros(Int, nloc, nelem)
-        for iel = 1:nelem
-            lb = 0
-            li = nbdy
-            for o = 1:ngl, n = 1:ngl, m = 1:ngl
-                I = m + (n - 1)*ngl + (o - 1)*ngl*ngl
-                if 1 < m < ngl && 1 < n < ngl && 1 < o < ngl
-                    li += 1; l = li
-                else
-                    lb += 1; l = lb
-                end
-                lconn[iel, l] = Int(mesh.connijk[iel, m, n, o])
-                perm[l, iel]  = I
-            end
-        end
-        return lconn, perm, nbdy, nint
-    end
-
-    nloc  = ngl^2
-    nint  = (ngl - 2)^2
-    nbdy  = nloc - nint
-    lconn = Matrix{Int}(mesh.conn[1:nelem, 1:nloc])
-
-    perm = zeros(Int, nloc, nelem)
-    lut  = Dict{Int,Int}()
-    for iel = 1:nelem
-        empty!(lut)
-        for n = 1:ngl, m = 1:ngl
-            lut[Int(mesh.connijk[iel, m, n])] = m + (n - 1)*ngl
-        end
-        for l = 1:nloc
-            perm[l, iel] = lut[lconn[iel, l]]
-        end
-        # the last nint local nodes must be the tensor-interior nodes
-        for l = nbdy+1:nloc
-            I = perm[l, iel]
-            m = (I - 1) % ngl + 1
-            n = (I - 1) ÷ ngl + 1
-            (1 < m < ngl && 1 < n < ngl) ||
-                error(" static condensation: mesh.conn is not ordered boundary-first/interior-last in element $iel")
-        end
-    end
-
-    return lconn, perm, nbdy, nint
-end
 
 #
 # Element matrices and load vector (shared by Full and Condensed).
@@ -134,58 +60,17 @@ function sc_element_matrices(sem, f_nodal)
 end
 
 #
-# Linear solvers for the restricted SPD systems, split into the part that depends
-# on the matrix only and the part repeated for every right-hand side.
-#
-# sc_solver_setup returns the factorisation (Cholesky) or the preconditioner (CG).
-#
-function sc_solver_setup(solver::AbstractString, A::SparseMatrixCSC{Float64,Int})
-    if solver == "cholesky"
-        return cholesky(Symmetric(A))
-    elseif solver == "jacobi"
-        return Diagonal(1.0 ./ Vector(diag(A)))
-    elseif solver == "amg"
-        # Smoothed aggregation with the report's settings: constant candidate,
-        # symmetric strength (θ = 0), standard aggregation, Jacobi prolongation
-        # smoothing (ω = 4/3), symmetric Gauss-Seidel relaxation, pseudoinverse
-        # coarse solve, V-cycle, at most 15 levels, coarse size 25.
-        AMG = AlgebraicMultigrid
-        ml  = AMG.smoothed_aggregation(A;
-                                       strength     = AMG.SymmetricStrength(0.0),
-                                       aggregate    = AMG.StandardAggregation(),
-                                       smooth       = AMG.JacobiProlongation(4.0/3.0),
-                                       presmoother  = AMG.GaussSeidel(),
-                                       postsmoother = AMG.GaussSeidel(),
-                                       max_levels   = 15,
-                                       max_coarse   = 25,
-                                       coarse_solver = AMG.Pinv)
-        return AMG.aspreconditioner(ml, AMG.V())
-    else
-        error(" static condensation: :sc_solver => \"$solver\" is not implemented (available: \"cholesky\", \"jacobi\", \"amg\")")
-    end
-end
-
-#
-# sc_solver_apply solves A x = rhs with the object P returned by sc_solver_setup.
-# Returns (x, iterations, converged).
-#
-function sc_solver_apply(solver::AbstractString, P, A::SparseMatrixCSC{Float64,Int}, rhs::Vector{Float64},
-                         rtol::Float64, maxit::Int)
-    solver == "cholesky" && return P \ rhs, 0, true
-    x, stats = Krylov.cg(A, rhs; M = P, ldiv = (solver == "amg"),
-                         atol = 0.0, rtol = rtol, itmax = maxit)
-    return x, Int(stats.niter), Bool(stats.solved)
-end
-
+# The linear solvers are el_solver_setup and el_solver_apply of
+# kernel/elementLearningStructs.jl.
 #
 # Both parts, timed. Returns (x, t_setup, t_solve, iterations, converged).
 #
 function sc_solve(solver::AbstractString, A::SparseMatrixCSC{Float64,Int}, rhs::Vector{Float64},
                   rtol::Float64, maxit::Int)
     t0 = time_ns()
-    P  = sc_solver_setup(solver, A)
+    P  = el_solver_setup(solver, A)
     t1 = time_ns()
-    x, iters, converged = sc_solver_apply(solver, P, A, rhs, rtol, maxit)
+    x, iters, converged = el_solver_apply(solver, P, A, rhs, rtol, maxit)
     t2 = time_ns()
     return x, (t1 - t0)/1e9, (t2 - t1)/1e9, iters, converged
 end
@@ -233,167 +118,36 @@ function _sc_full_solve(A::SparseMatrixCSC{Float64,Int}, b::Vector{Float64}, fre
 end
 
 #
-# Blocks of the element matrix of element iel in the local ordering (boundary
-# nodes first): A_oo, A_ob and, in Se[:,:,iel], A_bb.
+# Condensed solve: the static condensation of kernel/elementLearningStructs.jl
+# (el_condensation_setup and el_condensation_solve!), with the element blocks
+# taken from the element matrices.
 #
-function sc_local_blocks!(Aoo, Aob, Se, Le, perm, iel::Int, nelem::Int, nbdy::Int, nint::Int)
-    nloc = nbdy + nint
-    @inbounds for j = 1:nbdy
-        J = perm[j, iel]
-        for i = 1:nbdy
-            I = perm[i, iel]
-            Se[i, j, iel] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
-        end
-        for i = 1:nint
-            I = perm[nbdy + i, iel]
-            Aob[i, j] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
-        end
-    end
-    @inbounds for j = 1:nint
-        J = perm[nbdy + j, iel]
-        for i = 1:nint
-            I = perm[nbdy + i, iel]
-            Aoo[i, j] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
-        end
-    end
-    return nothing
-end
+function sc_condensed_solve(sem, f_nodal, gΓ, solver, maps, opts)
 
-#
-# Global skeleton matrix from the element Schur blocks, eq. (1.7a). τpos maps a
-# global node to its position in ∂τ.
-#
-function sc_assemble_skeleton(Se::Array{Float64,3}, conn::Matrix{Int}, τpos::Vector{Int},
-                              nbdy::Int, nelem::Int, nτ::Int)
-    nnzmax = nbdy*nbdy*nelem
-    Iv = Vector{Int}(undef, nnzmax)
-    Jv = Vector{Int}(undef, nnzmax)
-    Vv = Vector{Float64}(undef, nnzmax)
-    k  = 0
-    @inbounds for iel = 1:nelem
-        for j = 1:nbdy
-            jτ = τpos[conn[iel, j]]
-            for i = 1:nbdy
-                val = Se[i, j, iel]
-                if abs(val) > eps(Float64)
-                    k += 1
-                    Iv[k] = τpos[conn[iel, i]]
-                    Jv[k] = jτ
-                    Vv[k] = val
-                end
-            end
-        end
-    end
-    resize!(Iv, k); resize!(Jv, k); resize!(Vv, k)
-    return sparse(Iv, Jv, Vv, nτ, nτ)
-end
-
-#
-# Condensed solve.
-#
-function sc_condensed_solve(sem, f_nodal, gΓ, solver, lconn, perm, nbdy, nint, opts)
-
-    mesh = sem.mesh
+    mesh  = sem.mesh
+    nelem = Int(mesh.nelem)
+    t     = sc_new_timings()
 
     t0 = time_ns()
     Le, b = sc_element_matrices(sem, f_nodal)
-    t_assembly = (time_ns() - t0)/1e9
-
-    r = _sc_condensed_solve(Le, b, lconn, mesh.∂τ, mesh.∂O, mesh.Γ, gΓ, solver, perm, nbdy, nint,
-                            Int(mesh.nelem), Int(mesh.npoin), Int(mesh.lengthΓ), opts.rtol, opts.maxit)
-    r.t[:assembly] += t_assembly
-
-    return r
-end
-
-function _sc_condensed_solve(Le::Array{Float64}, b::Vector{Float64}, conn::Matrix{Int}, ∂τ, ∂O, Γ, gΓ::Vector{Float64},
-                             solver, perm::Matrix{Int}, nbdy::Int, nint::Int,
-                             nelem::Int, npoin::Int, lengthΓ::Int, rtol::Float64, maxit::Int)
-
-    t    = sc_new_timings()
-    nτ   = length(∂τ)
-    nO   = length(∂O)
-
-    # node -> position in ∂τ (the "find i′ such that TB(i′) = vb_i" lookup); index data, not timed
-    τpos = zeros(Int, npoin)
-    @inbounds for i = 1:nτ
-        τpos[∂τ[i]] = i
-    end
-
-    #
-    # Local condensation, eqs. (1.6)-(1.7) at the element level
-    #
-    t0  = time_ns()
-    Tie = zeros(Float64, nint, nbdy, nelem)   # (1.6a)
-    tie = zeros(Float64, nint, nelem)         # (1.6b)
-    Se  = zeros(Float64, nbdy, nbdy, nelem)   # A_bb - A_bo Tie
-    ge  = zeros(Float64, nbdy, nelem)         # A_bo tie
-    Aoo = zeros(Float64, nint, nint)
-    Aob = zeros(Float64, nint, nbdy)
-    @inbounds for iel = 1:nelem
-        sc_local_blocks!(Aoo, Aob, Se, Le, perm, iel, nelem, nbdy, nint)
-        for j = 1:nint
-            tie[j, iel] = b[conn[iel, nbdy + j]]
-        end
-
-        C  = cholesky!(Symmetric(Aoo))
-        Te = @view Tie[:, :, iel]
-        te = @view tie[:, iel]
-        copyto!(Te, Aob)
-        ldiv!(C, Te)                                              # (1.6a)
-        ldiv!(C, te)                                              # (1.6b)
-        mul!(@view(Se[:, :, iel]), transpose(Aob), Te, -1.0, 1.0)  # A_bb - A_bo Tie
-        mul!(@view(ge[:, iel]), transpose(Aob), te)               # A_bo tie
-    end
-    t[:condensation] = (time_ns() - t0)/1e9
-
-    #
-    # Global skeleton system, eqs. (1.7a)-(1.7b)
-    #
-    t0 = time_ns()
-    B = sc_assemble_skeleton(Se, conn, τpos, nbdy, nelem, nτ)
-    f̂ = b[∂τ]
-    @inbounds for iel = 1:nelem, j = 1:nbdy
-        f̂[τpos[conn[iel, j]]] -= ge[j, iel]
-    end
     t[:assembly] = (time_ns() - t0)/1e9
 
-    #
-    # Restriction, eq. (1.4): ∂τ = [Γ; ∂O]
-    #
-    t0  = time_ns()
-    iΓ  = 1:lengthΓ
-    iO  = lengthΓ+1:nτ
-    BOO = B[iO, iO]
-    rhs = f̂[iO] - B[iO, iΓ]*gΓ
-    t[:preparation] = (time_ns() - t0)/1e9
-
-    x, t[:setup], t[:solve], iters, converged = sc_solve(solver, BOO, rhs, rtol, maxit)
-
-    #
-    # Recovery, eq. (1.9)
-    #
-    t0 = time_ns()
-    u  = zeros(Float64, npoin)
-    u[∂O] .= x
-    u[Γ]  .= gΓ
-    ub = zeros(Float64, nbdy)
-    uo = zeros(Float64, nint)
-    @inbounds for iel = 1:nelem
-        for j = 1:nbdy
-            ub[j] = u[conn[iel, j]]
-        end
-        copyto!(uo, @view(tie[:, iel]))
-        mul!(uo, @view(Tie[:, :, iel]), ub, -1.0, 1.0)
-        for i = 1:nint
-            u[conn[iel, nbdy + i]] = uo[i]
-        end
+    C = el_condensation_setup(nelem, maps, solver) do Aoo, Aob, Abo, Abb, iel
+        el_blocks_from_element_matrices!(Aoo, Aob, Abb, Le, maps.perm, iel, nelem, maps.nbdy, maps.nint)
     end
-    t[:recovery] = (time_ns() - t0)/1e9
+    u = zeros(Float64, Int(mesh.npoin))
+    r = el_condensation_solve!(u, C, b, gΓ, opts.rtol, opts.maxit)
 
-    res = norm(BOO*x - rhs)/norm(rhs)
+    t[:condensation] = C.t_condensation
+    t[:assembly]    += C.t_assembly
+    t[:preparation]  = C.t_preparation + r.t_preparation
+    t[:setup]        = C.t_setup
+    t[:solve]        = r.t_solve
+    t[:recovery]     = r.t_recovery
 
-    return (; u, t, ndof = nO, nnzA = nnz(BOO), res, iters, converged)
+    res = norm(C.A*r.x - r.rhs)/norm(r.rhs)
+
+    return (; u, t, ndof = C.ndof, nnzA = C.nnzA, res, iters = r.iters, converged = r.ok)
 end
 
 #
@@ -568,7 +322,7 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
         u_std = sem.matrix.L \ RHSbc
     end
 
-    lconn, perm, nbdy, nint = sc_local_maps(mesh)
+    maps = el_condensation_maps(mesh)
 
     #-----------------------------------------------------
     # Timed repetitions (single-threaded BLAS; one untimed warm-up for the JIT)
@@ -587,7 +341,7 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
             GC.gc()
             full = sc_full_solve(sem, f_nodal, gΓ, solver, opts)
             GC.gc()
-            cond = sc_condensed_solve(sem, f_nodal, gΓ, solver, lconn, perm, nbdy, nint, opts)
+            cond = sc_condensed_solve(sem, f_nodal, gΓ, solver, maps, opts)
             if irep > 0
                 push!(tF, full.t)
                 push!(tC, cond.t)

@@ -33,22 +33,30 @@
   matrices and their assembly from the existing Jexpresso
   infrastructure. None of these is rebuilt.
 \item
-  New code is limited to what Jexpresso did not have: static
-  condensation, the backward Euler loop with a reused matrix, the sine
-  and Chebyshev solvers, and the benchmark drivers.
+  New code is limited to what Jexpresso did not have: the backward Euler
+  loop with a reused matrix, the sine and Chebyshev solvers, and the
+  benchmark drivers.
+\item
+  \textbf{Static condensation is the one of the element-learning module.}
+  The benchmarks used to repeat the elimination that already existed in
+  \texttt{elementLearning\_\allowbreak Axb!} (\texttt{src/\allowbreak kernel/\allowbreak elementLearningStructs.jl}). That function is now
+  extended and optimized, both benchmarks call the same code, and the
+  duplicate is deleted. Section 8.1 gives the exact differences and the
+  timing effect.
 \item
   A check of the code against the rule ``never recode what Jexpresso
-  already has'' found three repeats in my code. All three are replaced:
+  already has'' found three further repeats. All three are replaced:
   the interpolation to the error points, the Chebyshev nodes, and the
-  mass term of the heat matrix. Section 8 gives the details.
+  mass term of the heat matrix. Section 8.2 gives the details.
 \item
-  Two points touched timed code and were decided by Simone Marras on 22
-  December 2026: the mass term reads the diagonal of the Jexpresso mass
-  matrix, and the Chebyshev transform stays on FFTW.
+  Three points touched timed code and were decided by Simone Marras on 22
+  December 2026: static condensation uses the extended element-learning
+  code, the mass term reads the diagonal of the Jexpresso mass matrix,
+  and the Chebyshev transform stays on FFTW.
 \end{itemize}
 
 File paths are relative to the repository root. Line numbers refer to
-commit \texttt{25407a18} and may be off by a few lines later.
+commit \texttt{25407a18} and may be off by a few lines later; functions that moved since are given without line numbers.
 
 \section{The two problems}
 
@@ -224,24 +232,22 @@ New or existing
 \bottomrule\noalign{}
 \endlastfoot
 Element matrices & \texttt{build\_\allowbreak laplace\_\allowbreak matrix} & existing \\
-Local numbering, edge nodes first & \texttt{sc\_\allowbreak local\_\allowbreak maps} (68), from
-\texttt{mesh.conn} and \texttt{mesh.connijk} & new \\
+Local numbering, edge nodes first & \texttt{el\_\allowbreak local\_\allowbreak maps}, \texttt{el\_\allowbreak condensation\_\allowbreak maps}, from
+\texttt{mesh.conn} and \texttt{mesh.connijk} & element-learning file \\
 Blocks \(A_{oo},A_{ob},A_{bb}\) of one element &
-\texttt{sc\_\allowbreak local\_\allowbreak blocks!} (239) & new \\
-Assembly of \(S^e\) on the skeleton & \texttt{sc\_\allowbreak assemble\_\allowbreak skeleton}
-(266) & new \\
-Elimination, skeleton solve, recovery & \texttt{sc\_\allowbreak condensed\_\allowbreak solve}
-(294) & new \\
+\texttt{el\_\allowbreak blocks\_\allowbreak from\_\allowbreak element\_\allowbreak matrices!} & element-learning file \\
+Elimination, \(S^e\), skeleton matrix, factorization or preconditioner & \texttt{el\_\allowbreak condensation\_\allowbreak setup}, with \texttt{el\_\allowbreak assemble\_\allowbreak skeleton} & element-learning file, shared with \texttt{elementLearning\_\allowbreak Axb!} \\
+\(\hat f_b\), skeleton solve, recovery & \texttt{el\_\allowbreak condensation\_\allowbreak solve!} & element-learning file, shared with \texttt{elementLearning\_\allowbreak Axb!} \\
 Node sets \(\Gamma\), \(\partial O\) & \texttt{mesh.Γ},
 \texttt{mesh.∂O}, \texttt{mesh.∂τ} & existing \\
 \end{longtable}
 
-\texttt{DSS\_\allowbreak laplace\_\allowbreak sparse} cannot assemble the skeleton matrix,
+All of these are in \texttt{src/\allowbreak kernel/\allowbreak elementLearningStructs.jl}. The benchmark function \texttt{sc\_\allowbreak condensed\_\allowbreak solve} only builds the element matrices, calls the two condensation functions and copies their stage times. \texttt{DSS\_\allowbreak laplace\_\allowbreak sparse} cannot assemble the skeleton matrix,
 because it takes full tensor-product element matrices and the global
-numbering. This is why \texttt{sc\_\allowbreak assemble\_\allowbreak skeleton} exists.
+numbering. This is why \texttt{el\_\allowbreak assemble\_\allowbreak skeleton} exists.
 
 \textbf{Linear solvers}, the same for the full and the condensed system
-(\texttt{sc\_\allowbreak solver\_\allowbreak setup}, 142; \texttt{sc\_\allowbreak solver\_\allowbreak apply}, 172). They
+(\texttt{el\_\allowbreak solver\_\allowbreak setup}, \texttt{el\_\allowbreak solver\_\allowbreak apply}, also in the element-learning file). They
 call libraries and contain no solver code of their own:
 
 \begin{longtable}[]{@{}
@@ -257,6 +263,7 @@ Library call
 \endhead
 \bottomrule\noalign{}
 \endlastfoot
+Direct (used by \texttt{elementLearning\_\allowbreak Axb!}) & \texttt{factorize(A)}, the choice that \texttt{A \textbackslash{} b} makes \\
 Sparse Cholesky & \texttt{cholesky(Symmetric(A))} (CHOLMOD, through
 SparseArrays) \\
 Jacobi-CG & \texttt{Krylov.cg} with the diagonal as preconditioner \\
@@ -309,22 +316,17 @@ Full: assembly and restriction to free nodes &
 \texttt{DSS\_\allowbreak laplace\_\allowbreak sparse}, \texttt{mesh.O}, in
 \texttt{pp\_\allowbreak full\_\allowbreak setup} (95) & existing \\
 Full and condensed: factorization or preconditioner &
-\texttt{sc\_\allowbreak solver\_\allowbreak setup} & shared with Problem 1 \\
+\texttt{el\_\allowbreak solver\_\allowbreak setup} & element-learning file \\
 Condensed setup: \(A_{oo}^{-1}\), \(A_{oo}^{-1}A_{ob}\), skeleton matrix
-& \texttt{\_\allowbreak pp\_\allowbreak condensed\_\allowbreak setup} (128), with \texttt{sc\_\allowbreak local\_\allowbreak maps},
-\texttt{sc\_\allowbreak local\_\allowbreak blocks!}, \texttt{sc\_\allowbreak assemble\_\allowbreak skeleton} & shared
-with Problem 1 \\
+& \texttt{el\_\allowbreak condensation\_\allowbreak setup} with \texttt{inverse = true}, called from \texttt{pp\_\allowbreak condensed\_\allowbreak setup} & element-learning file \\
 Condensed step: \(\hat f_b\), skeleton solve, interiors &
-\texttt{\_\allowbreak pp\_\allowbreak condensed\_\allowbreak step!} (155), with \texttt{sc\_\allowbreak solver\_\allowbreak apply} &
-new \\
+\texttt{el\_\allowbreak condensation\_\allowbreak solve!}, called from \texttt{pp\_\allowbreak condensed\_\allowbreak step!} & element-learning file \\
 Right-hand side \(M(u^n/\Delta t+q)\) & \texttt{sem.matrix.M} in
 \texttt{pp\_\allowbreak march} (446) & existing matrix \\
 Time loop & \texttt{pp\_\allowbreak march} (446) & new, see Section 8 \\
 \end{longtable}
 
-\texttt{static\_\allowbreak condensation.jl} was reorganized so that both problems
-share one implementation of the solvers, the local blocks and the
-skeleton assembly. Nothing is copied between the two files.
+Problem 1, Problem 2 and \texttt{elementLearning\_\allowbreak Axb!} run one implementation of the condensation and of the solvers. Nothing is copied between the files.
 
 \section{Sine series (FFT)}
 
@@ -491,9 +493,9 @@ Status
 \endhead
 \bottomrule\noalign{}
 \endlastfoot
-\texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak static\_\allowbreak condensation.jl} & Static
-condensation, solver wrappers, Problem 1 driver & existed on
-\texttt{sm/\allowbreak static-\allowbreak condensation-\allowbreak benchmark}; reorganized for sharing \\
+\texttt{src/\allowbreak kernel/\allowbreak elementLearningStructs.jl} & Static condensation and its solvers (setup and solve), used by \texttt{elementLearning\_\allowbreak Axb!} and both benchmarks & existed; extended and optimized \\
+\texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak static\_\allowbreak condensation.jl} & Problem 1 driver, full solve, stage timing & existed on
+\texttt{sm/\allowbreak static-\allowbreak condensation-\allowbreak benchmark}; its own condensation is deleted \\
 \texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak parametric\_\allowbreak parabolic.jl} & Problem 2: setup
 and step of the four methods, time loop, drivers & new \\
 \texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak fft\_\allowbreak laplace.jl}, \texttt{cheb\_\allowbreak laplace.jl} &
@@ -508,7 +510,58 @@ plot scripts & new \\
 \section{Check against the rule ``never recode what exists in
 Jexpresso''}
 
-\subsection{Replaced}
+\subsection{Static condensation: one implementation}
+
+\textbf{What was wrong.} The benchmark file \texttt{static\_\allowbreak condensation.jl}, and the condensed method of Problem 2 built on it, repeated the exact elimination that already existed in the sampling branch (\texttt{l\texttt{src/\allowbreak kernel/\allowbreak elementLearningStructs.jl}\_\allowbreak Sample}) of \texttt{elementLearning\_\allowbreak Axb!} in EL, called from \texttt{element\_\allowbreak learning\_\allowbreak linsolve!}. That file is identical on \texttt{sm/\allowbreak newmaster} and on this branch. The earlier version of this document listed the condensation as new code; that was wrong.
+
+\textbf{Why the existing function could not be called as it was.} Checked by reading and by running it on Problem 1:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.26}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.37}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.37}}@{}}
+\toprule\noalign{}
+Point & \texttt{elementLearning\_\allowbreak Axb!} before & Now \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Volume source & Ignored: the skeleton system used the boundary data only. On Problem 1 with \(g=1+x+2y+xy\) the maximum error against the full solve was \(1.0\). & Carried through eqs. (1.6b), (1.7b) and (1.9). Maximum difference from the full solve \(6\times10^{-14}\) (\(p=4\)), \(1.2\times10^{-13}\) (\(p=8\)). \\
+Interior blocks & Each \(A_{oo}\) inverted twice with \texttt{inv}, once to condense and once to recover. & Factorized once (LU for a general matrix, Cholesky when symmetric), reused for the recovery. \\
+Recovery & For every element, the couplings to all nodes of \(\Gamma\) were read from the global sparse matrix. & \(u_o=A_{oo}^{-1}f_o-T^{e}u_b\) with the stored \(T^{e}\). \\
+Skeleton solver & Sparse backslash at every call. & \texttt{"direct"} (the same choice as backslash), Cholesky, Jacobi-CG or AMG-CG. \\
+Reuse between right-hand sides & None. & Setup (matrix) and solve (right-hand side) are separate functions, so a time loop keeps the factorizations. \\
+Element blocks & From the assembled global matrix, entry by entry. & Unchanged in \texttt{elementLearning\_\allowbreak Axb!}. The benchmarks pass the blocks of the element matrices instead, so the condensed solve never assembles the global matrix. \\
+Space dimension & 2D. & The condensation functions do not depend on the dimension and serve the 3D benchmark. \texttt{elementLearning\_\allowbreak Axb!} itself and its arrays are still 2D. \\
+\end{longtable}
+
+\textbf{What stayed the same.} The sampling and inference behaviour: the arrays of \texttt{St\_\allowbreak elemLearning}, the input and output tensors written for training, and the inference branch are untouched. Checked on Problem 1 at \(p=4\) and \(p=8\) without source: the tensors are bitwise identical before and after, and the solutions differ by less than \(10^{-13}\). With a source the result changes, because it is now correct.
+
+\textbf{Timing effect}, same cloud machine, before and after:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.5}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.25}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.25}}@{}}
+\toprule\noalign{}
+Measurement & Before & After \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{elementLearning\_\allowbreak Axb!}, sampling, \(p=4\) & 119 to 129 ms & 24 to 25 ms \\
+\texttt{elementLearning\_\allowbreak Axb!}, sampling, \(p=8\) & 1.82 s & 0.24 to 0.26 s \\
+Problem 1 condensed, Cholesky, \(p=8\): preparation + recovery & 1.2 ms & 2.3 ms \\
+Problem 1 condensed, Cholesky, \(p=8\): all other stages & unchanged code path & within run-to-run noise \\
+Problem 2 condensed, smooth, \(p=8\), \(\Delta t=10^{-3}\): step (Cholesky / Jacobi / AMG) & 1.02 / 10.2 / 18.4 ms & 0.99 / 9.7 / 20.8 ms \\
+Problem 2 condensed, same case: setup (Cholesky) & 81 ms & 74 ms \\
+\end{longtable}
+
+The condensed Poisson solve gains about 1 ms out of roughly 90 ms at \(p=8\) (about 1\%): the interior solve \(A_{oo}^{-1}f_o\) moved from the condensation stage to the recovery stage. The heat step is unchanged within noise. Iteration counts and errors are unchanged. Most of the remaining time of \texttt{elementLearning\_\allowbreak Axb!} is the entry-by-entry reading of the blocks from the global matrix, which was left as it is because the inference branch uses the same arrays.
+
+\textbf{Another version exists.} Branch \texttt{sm/\allowbreak elementLearning} (last changed October 2026) has a further developed \texttt{elementLearningStructs.jl} that carries the source, has Cholesky and AMG skeleton solvers and a 3D path. It depends on timing and multigrid files that are not on this branch, and it has diverged by several thousand commits, so it was not merged here.
+
+\subsection{Other repeats, replaced}
 
 \begin{longtable}[]{@{}
   >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
@@ -641,7 +694,7 @@ exists}
 
 \subsection{Not checked}
 
-The 3D branch of \texttt{static\_\allowbreak condensation.jl} and the code that
+The 3D parts of \texttt{static\_\allowbreak condensation.jl} (3D Dirichlet values and driver branch) and the code that
 existed before this work in \texttt{fft\_\allowbreak laplace.jl} and
 \texttt{cheb\_\allowbreak laplace.jl} (the standalone \texttt{:lfft} and
 \texttt{:lcheb} options) were not reviewed against the rule, except for

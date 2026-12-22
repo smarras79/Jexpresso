@@ -10,8 +10,8 @@
 #
 # with the discretizations of the static-condensation benchmark:
 #
-#   full        spectral elements, all free nodes             (sc_solver_* solvers)
-#   condensed   spectral elements, element interiors removed  (sc_solver_* solvers)
+#   full        spectral elements, all free nodes             (el_solver_* solvers)
+#   condensed   spectral elements, element interiors removed  (el_solver_* solvers)
 #   fft         sine series on a uniform grid
 #   chebyshev   Chebyshev tau on a Chebyshev-Gauss-Lobatto grid
 #
@@ -101,12 +101,12 @@ function pp_full_setup(sem, α, Δt, solver)
     A    = DSS_laplace_sparse(mesh, pp_element_matrices(sem, α, Δt))
     free = Vector{Int}(mesh.O)
     Aff  = A[free, free]
-    P    = sc_solver_setup(solver, Aff)
+    P    = el_solver_setup(solver, Aff)
     return (; free, A = Aff, P, npoin = Int(mesh.npoin), solver, ndof = length(free), nnzA = nnz(Aff))
 end
 
 function pp_full_step!(u, S, b, rtol, maxit)
-    x, iters, ok = sc_solver_apply(S.solver, S.P, S.A, b[S.free], rtol, maxit)
+    x, iters, ok = el_solver_apply(S.solver, S.P, S.A, b[S.free], rtol, maxit)
     fill!(u, 0.0)
     u[S.free] = x
     return iters, ok
@@ -117,78 +117,16 @@ end
 # so that a step needs only matrix-vector products inside the elements.
 #
 function pp_condensed_setup(sem, α, Δt, solver, maps)
-    Le = pp_element_matrices(sem, α, Δt)
-    return _pp_condensed_setup(Le, solver, maps...)
-end
-
-function pp_maps(mesh)
-    lconn, perm, nbdy, nint = sc_local_maps(mesh)
-    ∂τ   = Vector{Int}(mesh.∂τ)
-    τpos = zeros(Int, Int(mesh.npoin))
-    τpos[∂τ] = 1:length(∂τ)
-    return Matrix{Int}(permutedims(lconn)), Matrix{Int}(lconn), perm, nbdy, nint, τpos, Vector{Int}(mesh.∂O), Int(mesh.lengthΓ)
-end
-
-function _pp_condensed_setup(Le, solver, tconn, lconn, perm, nbdy::Int, nint::Int, τpos, ∂O, lengthΓ::Int)
+    Le    = pp_element_matrices(sem, α, Δt)
     nelem = size(Le, 1)
-    Tie   = zeros(Float64, nint, nbdy, nelem)
-    Ainv  = zeros(Float64, nint, nint, nelem)
-    Se    = zeros(Float64, nbdy, nbdy, nelem)
-    Aoo   = zeros(Float64, nint, nint)
-    Aob   = zeros(Float64, nint, nbdy)
-    for iel = 1:nelem
-        sc_local_blocks!(Aoo, Aob, Se, Le, perm, iel, nelem, nbdy, nint)
-        C  = cholesky!(Symmetric(Aoo))
-        Te = @view Tie[:, :, iel]
-        copyto!(Te, Aob)
-        ldiv!(C, Te)                                               # (1.6a)
-        mul!(@view(Se[:, :, iel]), transpose(Aob), Te, -1.0, 1.0)  # A_bb - A_bo Tie
-        Ainv[:, :, iel] = inv(C)
+    return el_condensation_setup(nelem, maps, solver; inverse = true) do Aoo, Aob, Abo, Abb, iel
+        el_blocks_from_element_matrices!(Aoo, Aob, Abb, Le, maps.perm, iel, nelem, maps.nbdy, maps.nint)
     end
-    nτ  = lengthΓ + length(∂O)
-    B   = sc_assemble_skeleton(Se, lconn, τpos, nbdy, nelem, nτ)
-    BOO = B[lengthΓ+1:nτ, lengthΓ+1:nτ]                            # ∂τ = [Γ; ∂O]
-    P   = sc_solver_setup(solver, BOO)
-    return (; Tie, Ainv, tconn, nbdy, nint, ∂O, A = BOO, P, solver, ndof = length(∂O), nnzA = nnz(BOO))
 end
 
 function pp_condensed_step!(u, S, b, rtol, maxit)
-    return _pp_condensed_step!(u, S.Tie, S.Ainv, S.tconn, S.nbdy, S.nint, S.∂O, S.A, S.P, S.solver, b, rtol, maxit)
-end
-
-function _pp_condensed_step!(u, Tie, Ainv, tconn, nbdy::Int, nint::Int, ∂O, A, P, solver, b, rtol, maxit)
-    nelem = size(Tie, 3)
-    bo = zeros(Float64, nint); uo = zeros(Float64, nint)
-    vb = zeros(Float64, nbdy)
-    # f̂_b = f_b - A_bo A_oo⁻¹ f_o = f_b - Tieᵀ f_o, eqs. (1.6b) and (1.7b)
-    f̂ = copy(b)
-    @inbounds for iel = 1:nelem
-        for i = 1:nint
-            bo[i] = b[tconn[nbdy + i, iel]]
-        end
-        mul!(vb, transpose(@view(Tie[:, :, iel])), bo)
-        for j = 1:nbdy
-            f̂[tconn[j, iel]] -= vb[j]
-        end
-    end
-    x, iters, ok = sc_solver_apply(solver, P, A, f̂[∂O], rtol, maxit)
-    fill!(u, 0.0)
-    u[∂O] = x
-    # u_o = A_oo⁻¹ f_o - Tie u_b, eq. (1.9)
-    @inbounds for iel = 1:nelem
-        for i = 1:nint
-            bo[i] = b[tconn[nbdy + i, iel]]
-        end
-        for j = 1:nbdy
-            vb[j] = u[tconn[j, iel]]
-        end
-        mul!(uo, @view(Ainv[:, :, iel]), bo)
-        mul!(uo, @view(Tie[:, :, iel]), vb, -1.0, 1.0)
-        for i = 1:nint
-            u[tconn[nbdy + i, iel]] = uo[i]
-        end
-    end
-    return iters, ok
+    r = el_condensation_solve!(u, S, b, nothing, rtol, maxit)
+    return r.iters, r.ok
 end
 
 #
@@ -395,7 +333,7 @@ end
 function pp_methods(sem, inputs, case, μ, solvers, xe, ye)
     mesh  = sem.mesh
     npoin = Int(mesh.npoin)
-    maps  = pp_maps(mesh)
+    maps  = el_condensation_maps(mesh)
     α     = pp_diffusivity(mesh, case, μ)
     uniform = all(==(α[1]), α)
     xs    = Float64[mesh.coords[1, ip] for ip = 1:npoin]
