@@ -1,0 +1,650 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,array,booktabs,longtable,calc,caption}
+\usepackage{newunicodechar}
+\newunicodechar{ξ}{\ensuremath{\xi}}
+\newunicodechar{ω}{\ensuremath{\omega}}
+\newunicodechar{α}{\ensuremath{\alpha}}
+\newunicodechar{τ}{\ensuremath{\tau}}
+\newunicodechar{Γ}{\ensuremath{\Gamma}}
+\newunicodechar{∂}{\ensuremath{\partial}}
+\newunicodechar{→}{\ensuremath{\rightarrow}}
+\newunicodechar{↔}{\ensuremath{\leftrightarrow}}
+\providecommand{\tightlist}{\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}}
+\setlength{\parindent}{0pt}\setlength{\parskip}{6pt}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\LTleft}{0pt}\setlength{\LTright}{0pt}
+\sloppy
+\begin{document}
+{\LARGE\bfseries Discretization of the Poisson and parametric heat benchmarks, and the Jexpresso functions behind each step\par}
+\vspace{4pt}
+{\small Jexpresso branch \texttt{claude/project-\allowbreak thread-\allowbreak ovzcn4}, 22 December 2026. 2D only.\par}
+
+\section*{Summary}
+
+\begin{itemize}
+\tightlist
+\item
+  Both benchmarks take the mesh, the LGL nodes and weights, the Lagrange
+  basis, the metric terms, the mass matrix, the element stiffness
+  matrices and their assembly from the existing Jexpresso
+  infrastructure. None of these is rebuilt.
+\item
+  New code is limited to what Jexpresso did not have: static
+  condensation, the backward Euler loop with a reused matrix, the sine
+  and Chebyshev solvers, and the benchmark drivers.
+\item
+  A check of the code against the rule ``never recode what Jexpresso
+  already has'' found three repeats in my code. All three are replaced:
+  the interpolation to the error points, the Chebyshev nodes, and the
+  mass term of the heat matrix. Section 8 gives the details.
+\item
+  Two points touched timed code and were decided by Simone Marras on 22
+  December 2026: the mass term reads the diagonal of the Jexpresso mass
+  matrix, and the Chebyshev transform stays on FFTW.
+\end{itemize}
+
+File paths are relative to the repository root. Line numbers refer to
+commit \texttt{25407a18} and may be off by a few lines later.
+
+\section{The two problems}
+
+Both are posed on \(\Omega=(0,1)^2\) with \(u=0\) on \(\partial\Omega\).
+
+\textbf{Problem 1, steady Poisson}
+(\texttt{problems/\allowbreak Elliptic/\allowbreak static\allowbreak Condensation2d}):
+
+\[-\nabla^2 u = 2\pi^2\sin(\pi x)\sin(\pi y), \qquad u_{\text{exact}}=\sin(\pi x)\sin(\pi y).\]
+
+\textbf{Problem 2, parametric heat equation}
+(\texttt{problems/\allowbreak Parabolic/\allowbreak heat\allowbreak Parametric2d}):
+
+\[u_t = \nabla\cdot\big(\alpha(\mathbf{x};\boldsymbol\mu)\nabla u\big) + q, \qquad u(\mathbf{x},0)=0,\quad q=1,\]
+
+with three conductivities \(\alpha\): uniform (\(\alpha=1\)), smooth (15
+parameters), and blocks (16 parameters, piecewise constant on a
+\(4\times4\) partition). The parameters, their ranges and the sampling
+are described in the results document.
+
+\section{Spectral element
+discretization}
+
+\subsection{Weak form and basis}
+
+Find \(u_h\in V_h\subset H^1_0(\Omega)\) such that, for all
+\(v_h \in V_h\),
+
+\[\int_\Omega \alpha\,\nabla u_h\cdot\nabla v_h\,d\Omega = \int_\Omega f\,v_h\,d\Omega \quad\text{(Problem 1, } \alpha=1\text{)},\]
+
+\[\int_\Omega \partial_t u_h\,v_h\,d\Omega+\int_\Omega \alpha\,\nabla u_h\cdot\nabla v_h\,d\Omega = \int_\Omega q\,v_h\,d\Omega \quad\text{(Problem 2)}.\]
+
+The mesh has \(16\times16\) quadrilaterals. On each element \(u_h\) is a
+tensor product of Lagrange polynomials of order \(p\) through the
+Legendre-Gauss-Lobatto (LGL) points,
+
+\[u_h(\xi,\eta)=\sum_{i,j=0}^{p}u_{ij}\,\psi_i(\xi)\,\psi_j(\eta).\]
+
+Integrals use the LGL rule on the same points (inexact integration,
+\(Q=N=p\)). The mass matrix is then diagonal:
+
+\[M^e_{IJ}=\delta_{IJ}\,\omega_k\omega_l\,J^e_{kl}, \qquad
+K^e_{IJ}(\alpha)=\sum_{k,l}\omega_k\omega_l\,J^e_{kl}\,\alpha^e_{kl}\,\nabla\Psi_I\cdot\nabla\Psi_J\big|_{kl},\]
+
+with
+\(\nabla\Psi=(\partial_\xi\Psi\,\xi_x+\partial_\eta\Psi\,\eta_x,\ \partial_\xi\Psi\,\xi_y+\partial_\eta\Psi\,\eta_y)\).
+The conductivity is given per element and quadrature point, so it may
+jump across element edges.
+
+\subsection{Jexpresso functions used for the spectral element
+setup}
+
+Everything in this table exists in Jexpresso and is called, not rebuilt.
+It runs in \texttt{sem\_\allowbreak setup}
+(\texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak sem\_\allowbreak setup.jl:\allowbreak 132}) before either
+benchmark starts.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Step
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Jexpresso function
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+File
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Read the GMSH mesh, connectivity \texttt{connijk}, coordinates, boundary
+edges & \texttt{mod\_\allowbreak mesh\_\allowbreak mesh\_\allowbreak driver} &
+\texttt{src/\allowbreak kernel/\allowbreak mesh/\allowbreak mesh.jl:\allowbreak 6379} \\
+LGL nodes \(\xi\) and weights \(\omega\) &
+\texttt{basis\_\allowbreak structs\_\allowbreak ξ\_\allowbreak ω!} →
+\texttt{Legendre\allowbreak Gauss\allowbreak Lobatto\allowbreak Nodes\allowbreak And\allowbreak Weights!} &
+\texttt{src/\allowbreak kernel/\allowbreak bases/\allowbreak basis\_\allowbreak structs.jl:\allowbreak 115,\ 387} \\
+Lagrange basis \(\psi\) and derivative \(d\psi\) at the quadrature
+points & \texttt{build\_\allowbreak Interpolation\_\allowbreak basis!} →
+\texttt{Lagrange\allowbreak Interpolating\allowbreak Polynomials\_\allowbreak classic} &
+\texttt{src/\allowbreak kernel/\allowbreak bases/\allowbreak basis\_\allowbreak structs.jl:\allowbreak 187,\ 596} \\
+Metric terms \(\xi_x,\xi_y,\eta_x,\eta_y\) and Jacobian \(J^e\) &
+\texttt{build\_\allowbreak metric\_\allowbreak terms!} (2D, \texttt{COVAR}) &
+\texttt{src/\allowbreak kernel/\allowbreak mesh/\allowbreak metric\_\allowbreak terms.jl:\allowbreak 233} \\
+Element mass matrices \texttt{sem.matrix.Me} &
+\texttt{build\_\allowbreak mass\_\allowbreak matrix!} (2D, \texttt{Inexact}), called by
+\texttt{matrix\_\allowbreak wrapper} &
+\texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak element\_\allowbreak matrices.jl:\allowbreak 139,\ 1399} \\
+Global diagonal mass matrix \texttt{sem.matrix.M} & \texttt{DSS\_\allowbreak mass!}
+(2D, \texttt{Inexact}) &
+\texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak element\_\allowbreak matrices.jl:\allowbreak 686} \\
+Element stiffness matrices \(K^e(\alpha)\) &
+\texttt{build\_\allowbreak laplace\_\allowbreak matrix} (2D) &
+\texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak element\_\allowbreak matrices.jl:\allowbreak 379} \\
+Assembly (direct stiffness summation) into a sparse matrix &
+\texttt{DSS\_\allowbreak laplace\_\allowbreak sparse} &
+\texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak element\_\allowbreak matrices.jl:\allowbreak 798} \\
+Node sets: wall nodes \(\Gamma\), element-edge nodes \(\partial O\),
+element-interior nodes \(I_o\), free nodes \(O\) & element-learning
+block of \texttt{sem\_\allowbreak setup}, with \texttt{unroll\_\allowbreak positive\_\allowbreak unique} &
+\texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak sem\_\allowbreak setup.jl:\allowbreak 551-\allowbreak 572} \\
+Dirichlet values and reference solve of Problem 1 &
+\texttt{apply\_\allowbreak boundary\_\allowbreak conditions\_\allowbreak lin\_\allowbreak solve!}, then
+\texttt{sem.matrix.L\ \textbackslash{}\ RHS} &
+\texttt{src/\allowbreak kernel/\allowbreak boundaryconditions/\allowbreak BCs.jl:\allowbreak 203} \\
+Output of fields & \texttt{write\_\allowbreak output} &
+\texttt{src/\allowbreak io/\allowbreak write\_\allowbreak output.jl} \\
+\end{longtable}
+
+Two existing functions were modified, not duplicated:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{build\_\allowbreak laplace\_\allowbreak matrix} (2D) has a new optional keyword
+  \texttt{α}, the conductivity per element and quadrature point. Without
+  it the result is identical to before, bit for bit (checked).
+\item
+  \texttt{sem\_\allowbreak setup} builds the node sets also when
+  \texttt{:lstatic\_\allowbreak condensation} or \texttt{:lparametric\_\allowbreak parabolic} is
+  set.
+\end{itemize}
+
+\subsection{Problem 1: full and condensed
+solves}
+
+File \texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak static\_\allowbreak condensation.jl}, driver
+\texttt{static\_\allowbreak condensation\_\allowbreak linsolve!} (line 500).
+
+\textbf{Full.} The assembled system restricted to the free nodes \(O\):
+
+\[A_{OO}\,u_O = b_O - A_{O\Gamma}\,g_\Gamma, \qquad A = \mathrm{DSS}(K^e),\quad b = M f.\]
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{sc\_\allowbreak element\_\allowbreak matrices} (127): calls
+  \texttt{build\_\allowbreak laplace\_\allowbreak matrix}; the load vector is
+  \texttt{sem.matrix.M\ .*\ f}, with \(f\) from the case's
+  \texttt{user\_\allowbreak source!}.
+\item
+  \texttt{sc\_\allowbreak full\_\allowbreak solve} (196): calls \texttt{DSS\_\allowbreak laplace\_\allowbreak sparse},
+  restricts to \texttt{mesh.O}.
+\end{itemize}
+
+\textbf{Condensed.} In each element the nodes are split into edge nodes
+\(b\) and interior nodes \(o\):
+
+\[\begin{pmatrix}A_{bb}&A_{bo}\\A_{ob}&A_{oo}\end{pmatrix}\begin{pmatrix}u_b\\u_o\end{pmatrix}=\begin{pmatrix}f_b\\f_o\end{pmatrix},\qquad
+S^e=A_{bb}-A_{bo}A_{oo}^{-1}A_{ob},\qquad \hat f_b=f_b-A_{bo}A_{oo}^{-1}f_o .\]
+
+The element Schur complements are assembled on the skeleton (all
+element-edge nodes), the skeleton system is solved, and the interiors
+follow from \(u_o=A_{oo}^{-1}(f_o-A_{ob}u_b)\).
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Step
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Function
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+New or existing
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Element matrices & \texttt{build\_\allowbreak laplace\_\allowbreak matrix} & existing \\
+Local numbering, edge nodes first & \texttt{sc\_\allowbreak local\_\allowbreak maps} (68), from
+\texttt{mesh.conn} and \texttt{mesh.connijk} & new \\
+Blocks \(A_{oo},A_{ob},A_{bb}\) of one element &
+\texttt{sc\_\allowbreak local\_\allowbreak blocks!} (239) & new \\
+Assembly of \(S^e\) on the skeleton & \texttt{sc\_\allowbreak assemble\_\allowbreak skeleton}
+(266) & new \\
+Elimination, skeleton solve, recovery & \texttt{sc\_\allowbreak condensed\_\allowbreak solve}
+(294) & new \\
+Node sets \(\Gamma\), \(\partial O\) & \texttt{mesh.Γ},
+\texttt{mesh.∂O}, \texttt{mesh.∂τ} & existing \\
+\end{longtable}
+
+\texttt{DSS\_\allowbreak laplace\_\allowbreak sparse} cannot assemble the skeleton matrix,
+because it takes full tensor-product element matrices and the global
+numbering. This is why \texttt{sc\_\allowbreak assemble\_\allowbreak skeleton} exists.
+
+\textbf{Linear solvers}, the same for the full and the condensed system
+(\texttt{sc\_\allowbreak solver\_\allowbreak setup}, 142; \texttt{sc\_\allowbreak solver\_\allowbreak apply}, 172). They
+call libraries and contain no solver code of their own:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Solver
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Library call
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Sparse Cholesky & \texttt{cholesky(Symmetric(A))} (CHOLMOD, through
+SparseArrays) \\
+Jacobi-CG & \texttt{Krylov.cg} with the diagonal as preconditioner \\
+AMG-CG & \texttt{Krylov.cg} with
+\texttt{Algebraic\allowbreak Multigrid.smoothed\_\allowbreak aggregation}, V-cycle \\
+\end{longtable}
+
+CG stops at a relative residual of \(10^{-12}\).
+
+\subsection{Problem 2: backward Euler, full and
+condensed}
+
+File \texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak parametric\_\allowbreak parabolic.jl}, driver
+\texttt{parametric\_\allowbreak parabolic\_\allowbreak solve!} (line 471).
+
+Backward Euler gives, at every step,
+
+\[\Big(\tfrac{1}{\Delta t}M+K(\boldsymbol\mu)\Big)u^{n+1}=M\Big(\tfrac{1}{\Delta t}u^n+q^{n+1}\Big).\]
+
+The matrix depends on \(\boldsymbol\mu\) and \(\Delta t\) only. Each
+method is therefore split into a \textbf{setup}, done once, and a
+\textbf{step}, repeated.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Step
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Function
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+New or existing
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\(\alpha\) at the quadrature points of every element &
+\texttt{pp\_\allowbreak diffusivity} (59), from the case's
+\texttt{user\_\allowbreak pp\_\allowbreak diffusivity} and \texttt{mesh.coords},
+\texttt{mesh.connijk} & new \\
+\(K^e(\alpha)\) & \texttt{build\_\allowbreak laplace\_\allowbreak matrix(...;\ α)} in
+\texttt{pp\_\allowbreak element\_\allowbreak matrices} (75) & existing \\
+\(+\,M^e/\Delta t\) on the diagonal & \texttt{\_\allowbreak pp\_\allowbreak add\_\allowbreak mass!} (84):
+reads the diagonal of \texttt{sem.matrix.Me}, built by
+\texttt{build\_\allowbreak mass\_\allowbreak matrix!} & existing matrix (switched, Section 8) \\
+Full: assembly and restriction to free nodes &
+\texttt{DSS\_\allowbreak laplace\_\allowbreak sparse}, \texttt{mesh.O}, in
+\texttt{pp\_\allowbreak full\_\allowbreak setup} (95) & existing \\
+Full and condensed: factorization or preconditioner &
+\texttt{sc\_\allowbreak solver\_\allowbreak setup} & shared with Problem 1 \\
+Condensed setup: \(A_{oo}^{-1}\), \(A_{oo}^{-1}A_{ob}\), skeleton matrix
+& \texttt{\_\allowbreak pp\_\allowbreak condensed\_\allowbreak setup} (128), with \texttt{sc\_\allowbreak local\_\allowbreak maps},
+\texttt{sc\_\allowbreak local\_\allowbreak blocks!}, \texttt{sc\_\allowbreak assemble\_\allowbreak skeleton} & shared
+with Problem 1 \\
+Condensed step: \(\hat f_b\), skeleton solve, interiors &
+\texttt{\_\allowbreak pp\_\allowbreak condensed\_\allowbreak step!} (155), with \texttt{sc\_\allowbreak solver\_\allowbreak apply} &
+new \\
+Right-hand side \(M(u^n/\Delta t+q)\) & \texttt{sem.matrix.M} in
+\texttt{pp\_\allowbreak march} (446) & existing matrix \\
+Time loop & \texttt{pp\_\allowbreak march} (446) & new, see Section 8 \\
+\end{longtable}
+
+\texttt{static\_\allowbreak condensation.jl} was reorganized so that both problems
+share one implementation of the solvers, the local blocks and the
+skeleton assembly. Nothing is copied between the two files.
+
+\section{Sine series (FFT)}
+
+Uniform grid \(x_j=j/N\), \(j=0,\dots,N\), with \(N\) the next power of
+two at or above \(16p\). The unknowns are the coefficients of
+
+\[u=\sum_{j,l=1}^{N-1}c_{jl}\,\sin(j\pi x)\,\sin(l\pi y),\]
+
+which satisfies the boundary conditions term by term. The equations are
+collocated at the interior grid points.
+
+\textbf{Uniform conductivity (Problem 1, and Problem 2 with
+\(\alpha=1\)).} The sine modes are eigenfunctions, so the solve is a
+division in coefficient space:
+
+\[c_{jl}=\frac{\hat r_{jl}}{\tfrac{1}{\Delta t}+\pi^2(j^2+l^2)}\qquad(\tfrac{1}{\Delta t}=0\ \text{for Problem 1}).\]
+
+\textbf{Varying conductivity.} \(\nabla\cdot(\alpha\nabla u)\) is
+evaluated pseudo-spectrally: \(u_x\) is a cosine series in \(x\) and a
+sine series in \(y\) (and the reverse for \(u_y\)); both are transformed
+to the grid, multiplied by \(\alpha\), transformed back and
+differentiated in coefficient space. The system is solved by CG in
+coefficient space, preconditioned with the division above for the
+geometric mean of \(\alpha\).
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Step
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Function
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Source
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Sine transform (RODFT00) and cosine transform (REDFT00) &
+\texttt{fft\_\allowbreak real\_\allowbreak plan} (\texttt{fft\_\allowbreak laplace.jl:\allowbreak 220}) →
+\texttt{FFTW.plan\_\allowbreak r2r!} & FFTW library, new dependency \\
+Problem 1 solve & \texttt{fft\_\allowbreak dirichlet\_\allowbreak setup} (226),
+\texttt{fft\_\allowbreak dirichlet\_\allowbreak solve} (234) & new \\
+Problem 2 setup and step & \texttt{pp\_\allowbreak fft\_\allowbreak setup} (198),
+\texttt{pp\_\allowbreak sine\_\allowbreak operator!} (231), \texttt{pp\_\allowbreak fft\_\allowbreak step!} (249) &
+new \\
+\end{longtable}
+
+Before today these solvers used Jexpresso's own radix-2 FFT
+(\texttt{Radix2FFT}, \texttt{Forward2DFFT} in
+\texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak Kopriva\_\allowbreak functions.jl}). They were
+switched to FFTW on request. The Jexpresso routines are untouched and
+still used elsewhere.
+
+\section{Chebyshev tau}
+
+Chebyshev-Gauss-Lobatto grid \(x_j=\tfrac12(1+\cos(j\pi/N))\). The
+unknowns are Chebyshev coefficients,
+\(u=\sum_{k,m=0}^{N}a_{km}T_k(2x-1)T_m(2y-1)\). The tau method enforces
+the equation for the modes \(0,\dots,N-2\) in each direction and uses
+the two highest modes to satisfy \(u=0\) on the walls (Haidvogel and
+Zang, 1979). With the one-dimensional second-derivative operator
+\(T=P\Lambda P^{-1}\) on the reduced modes, the constant-coefficient
+problem is diagonal in the eigenbasis:
+
+\[\Big(\tfrac{1}{\Delta t}-4(\lambda_i+\lambda_j)\Big)\tilde a_{ij}=\tilde r_{ij}.\]
+
+For varying \(\alpha\), the flux \(\alpha\nabla u\) is formed at the
+nodes and the system is solved by GMRES, preconditioned from the left
+with the constant-coefficient solver.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Step
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Function
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Source
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+CGL nodes & \texttt{cheb\_\allowbreak cgl\_\allowbreak nodes} (\texttt{cheb\_\allowbreak laplace.jl:\allowbreak 44}) →
+\texttt{Chebyshev\allowbreak Gauss\allowbreak Lobatto\allowbreak Nodes\allowbreak And\allowbreak Weights!}
+(\texttt{basis\_\allowbreak structs.jl:\allowbreak 320}) & existing (switched) \\
+Transform nodes ↔ modes & \texttt{cheb\_\allowbreak nodes\_\allowbreak to\_\allowbreak modes!} (157),
+\texttt{cheb\_\allowbreak modes\_\allowbreak to\_\allowbreak nodes!} (163) → FFTW REDFT00 & FFTW, by
+decision (Section 8) \\
+Tau operator, its eigen-decomposition & \texttt{cheb\_\allowbreak tau\_\allowbreak operator}
+(110), \texttt{cheb\_\allowbreak fast\_\allowbreak setup} (170), \texttt{eigen} from
+LinearAlgebra & new \\
+Problem 1 solve & \texttt{cheb\_\allowbreak fast\_\allowbreak poisson\_\allowbreak solve\_\allowbreak nd} (183) & new \\
+Problem 2 setup, operator and step & \texttt{pp\_\allowbreak cheb\_\allowbreak setup} (284),
+\texttt{pp\_\allowbreak cheb\_\allowbreak operator} (311), \texttt{pp\_\allowbreak cheb\_\allowbreak step!} (331),
+\texttt{Krylov.gmres} & new \\
+Chebyshev collocation solver of the \texttt{:lcheb} option (not part of
+the benchmarks) & \texttt{cheb\_\allowbreak second\_\allowbreak derivative\_\allowbreak matrix} (53) →
+\texttt{CGLDerivative\allowbreak Matrix} (\texttt{Kopriva\_\allowbreak functions.jl:\allowbreak 984}) &
+existing \\
+\end{longtable}
+
+\section{Errors and output}
+
+\begin{itemize}
+\tightlist
+\item
+  Problem 1: error against the exact solution at the nodes of each
+  method.
+\item
+  Problem 2: all methods are evaluated on one common \(97\times97\) grid
+  of points that are not nodes of any method, and compared there with
+  the exact solution or with a reference run (\(p=12\), \(32\times32\)
+  elements).
+\item
+  Interpolation to the common grid for the spectral elements and
+  Chebyshev: \texttt{pp\_\allowbreak interpolation} (358) →
+  \texttt{Barycentric\allowbreak Weights} and \texttt{Polynomial\allowbreak Interpolation\allowbreak Matrix}
+  (\texttt{Kopriva\_\allowbreak functions.jl:\allowbreak 580,\ 675}), existing (switched).
+\item
+  Interpolation for the sine series: evaluation of the sine series at
+  the points, new (\texttt{pp\_\allowbreak methods}, 391).
+\item
+  Fields for plots: \texttt{write\_\allowbreak output}, existing.
+\end{itemize}
+
+\section{What is timed}
+
+\begin{itemize}
+\tightlist
+\item
+  Problem 1: assembly, condensation, preparation, setup, solve,
+  recovery, as in the reference report.
+\item
+  Problem 2: the setup (everything that depends on \(\boldsymbol\mu\)
+  and \(\Delta t\)) and the step.
+\item
+  Not timed: the mesh and basis setup of Section 2.2, the evaluation of
+  sources, the interpolation for the errors, and output.
+\end{itemize}
+
+\section{New code, by file}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+File
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Content
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Status
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak static\_\allowbreak condensation.jl} & Static
+condensation, solver wrappers, Problem 1 driver & existed on
+\texttt{sm/\allowbreak static-\allowbreak condensation-\allowbreak benchmark}; reorganized for sharing \\
+\texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak parametric\_\allowbreak parabolic.jl} & Problem 2: setup
+and step of the four methods, time loop, drivers & new \\
+\texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak fft\_\allowbreak laplace.jl}, \texttt{cheb\_\allowbreak laplace.jl} &
+Sine and Chebyshev solvers & existed; transforms now FFTW \\
+\texttt{problems/\allowbreak Parabolic/\allowbreak heat\allowbreak Parametric2d/\allowbreak } & Case files and meshes &
+new \\
+\texttt{tools/\allowbreak parametric\_\allowbreak parabolic\_\allowbreak sweep.jl},
+\texttt{tools/\allowbreak plot\_\allowbreak parametric\_\allowbreak parabolic\_\allowbreak snapshots.py} & Sweep and
+plot scripts & new \\
+\end{longtable}
+
+\section{Check against the rule ``never recode what exists in
+Jexpresso''}
+
+\subsection{Replaced}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Was
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Now
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Hand-written barycentric Lagrange interpolation
+(\texttt{pp\_\allowbreak lagrange\_\allowbreak row}, weights by hand) &
+\texttt{Barycentric\allowbreak Weights}, \texttt{Polynomial\allowbreak Interpolation\allowbreak Matrix} \\
+Chebyshev nodes written as \texttt{cospi(j/\allowbreak N)} in three places &
+\texttt{Chebyshev\allowbreak Gauss\allowbreak Lobatto\allowbreak Nodes\allowbreak And\allowbreak Weights!} through
+\texttt{cheb\_\allowbreak cgl\_\allowbreak nodes} \\
+Mass term of the heat matrix formed as \(\omega_k\omega_l J^e_{kl}\) by
+hand & diagonal of \texttt{sem.matrix.Me} from
+\texttt{build\_\allowbreak mass\_\allowbreak matrix!} \\
+\end{longtable}
+
+After the switches, all errors above \(10^{-9}\) changed by less than 5
+parts in \(10^{9}\), and those at rounding level by less than
+\(3\times10^{-15}\). The first two are outside the timed stages. The
+mass term is inside the timed setup; its cost is given below.
+
+\subsection{Inside timed code: options and
+decisions}
+
+\textbf{A. Mass term of the heat matrix} (\texttt{\_\allowbreak pp\_\allowbreak add\_\allowbreak mass!},
+setup stage of the full and condensed methods).
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Option
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Timing effect, \(p=8\), cloud machine
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Note
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+1. Read the diagonal of \texttt{sem.matrix.Me} & \(+0.03\) ms on a setup
+of 63 to 203 ms: none & Uses the Jexpresso matrix. Valid with inexact
+integration, the setting of the benchmark. \textbf{Chosen and
+implemented.} \\
+2. Add the whole \texttt{sem.matrix.Me} & \(+10\) to \(11\) ms: 6\%
+(full) to 15\% (condensed) of the setup & Also correct with exact
+integration. The cost comes from \texttt{Me} being stored dense,
+\(81\times81\) per element, although it is diagonal. \\
+3. Leave as it is & none & Rule not met in this place. \\
+\end{longtable}
+
+A possible optimization of the existing code, outside this work:
+\texttt{build\_\allowbreak mass\_\allowbreak matrix!} could store only the diagonal when
+integration is inexact. That would make options 1 and 2 the same.
+
+\textbf{B. Chebyshev transform.} Jexpresso has
+\texttt{Fast\allowbreak Chebyshev\allowbreak Transform} (\texttt{Kopriva\_\allowbreak functions.jl:\allowbreak 548}),
+built on its radix-2 FFT. The switch to FFTW was requested for the FFT;
+the Chebyshev solver was switched with it so that both transform methods
+use the same kind of library.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Option
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Timing effect
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Note
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+1. Keep FFTW for both & Chebyshev step, uniform material, \(p=8\),
+cloud: about 1.0 ms & Consistent with the FFT solver.
+\textbf{Chosen.} \\
+2. Go back to \texttt{Fast\allowbreak Chebyshev\allowbreak Transform} & about 3.1 ms for the
+same step & Uses the existing routine. Needs \(N\) to be a power of
+two. \\
+3. Optimize \texttt{Fast\allowbreak Chebyshev\allowbreak Transform} itself to call FFTW & as
+option 1 & Changes existing infrastructure used by other code. \\
+\end{longtable}
+
+\subsection{Written new because nothing usable
+exists}
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Backward Euler loop} (\texttt{pp\_\allowbreak march}). Jexpresso's
+  \texttt{time\_\allowbreak loop!}
+  (\texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak Time\allowbreak Integrators.jl:\allowbreak 222}) integrates a
+  right-hand-side function with OrdinaryDiffEq. It has no path that
+  builds one matrix, factorizes it once and reuses it at every step,
+  which is what the benchmark measures.
+\item
+  \textbf{Derivative in Chebyshev coefficient space} (in
+  \texttt{pp\_\allowbreak cheb\_\allowbreak setup}). \texttt{Chebyshev\allowbreak Derivative\allowbreak Coefficients}
+  exists (\texttt{Kopriva\_\allowbreak functions.jl:\allowbreak 98}) but cannot run: it refers
+  to variables that are not defined (\texttt{f} and the output array).
+  Fixing it is a change to existing code and was not done.
+\item
+  \textbf{Dirichlet values in Problem 2.} Problem 1 gets them from
+  \texttt{apply\_\allowbreak boundary\_\allowbreak conditions\_\allowbreak lin\_\allowbreak solve!}. Problem 2 imposes
+  \(u=0\) by restricting to the free nodes \texttt{mesh.O} and does not
+  read \texttt{user\_\allowbreak bc.jl}. It is correct for this problem but would
+  ignore a nonzero wall value.
+\item
+  \textbf{Source and initial values in Problem 2} come from the new case
+  functions \texttt{user\_\allowbreak pp\_\allowbreak source} and \texttt{user\_\allowbreak pp\_\allowbreak solution},
+  because they depend on the parameters \(\boldsymbol\mu\), which
+  \texttt{user\_\allowbreak source!} and \texttt{initialize.jl} do not receive.
+\end{itemize}
+
+\subsection{Not checked}
+
+The 3D branch of \texttt{static\_\allowbreak condensation.jl} and the code that
+existed before this work in \texttt{fft\_\allowbreak laplace.jl} and
+\texttt{cheb\_\allowbreak laplace.jl} (the standalone \texttt{:lfft} and
+\texttt{:lcheb} options) were not reviewed against the rule, except for
+the Chebyshev nodes.
+
+\end{document}
