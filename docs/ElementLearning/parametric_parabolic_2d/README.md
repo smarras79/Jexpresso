@@ -7,6 +7,7 @@ parameters (`PP_TIMED_STEPS=5`), case `problems/Parabolic/heatParametric2d`.
 - `*_errors.csv`: relative L2 and maximum errors at t = 0.1 for sample 1, with the FFTW transforms.
 - `temperature_snapshots.png`: made with `tools/plot_parametric_parabolic_snapshots.py`.
 
-The timings are from before the switch to FFTW and were taken on a shared cloud machine (Intel Xeon, 2.1 GHz, Julia 1.11.9, one BLAS
-thread), not on the Apple M2 of `jexpresso_vs_report_2d.pdf`. The full-system CG solves are
-relatively slower on it, so the CG speed-ups are not comparable with those of that report.
+The timings were taken on an Apple M2 (8 GB, macOS 26.5.1, Julia 1.11.9, one thread each for
+Julia, BLAS and FFTW) from commit 35ed9899, with the FFTW transforms. The machine was on battery
+with other applications open, so single values can be off by 20% or more. The errors were
+computed on a cloud machine. The 2D Poisson timings of the same day are in `../poisson_2d_m2`.
