@@ -325,6 +325,8 @@ function driver(nparts,
                 cheb_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
             elseif inputs[:lelementLearning]
                 element_learning_linsolve!(sem, params, qp, inputs, OUTPUT_DIR, TFloat, rank)
+            elseif inputs[:lparametric_parabolic]
+                parametric_parabolic_solve!(sem, params, qp, inputs, OUTPUT_DIR)
             elseif inputs[:lstatic_condensation]
                 static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
             else

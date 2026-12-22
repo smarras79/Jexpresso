@@ -831,6 +831,14 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if !haskey(inputs, :sc_nreps)
         inputs[:sc_nreps] = 3
     end
+
+    #
+    # Parametric parabolic benchmark (kernel/solvers/parametric_parabolic.jl);
+    # the :pp_* options are read there.
+    #
+    if !haskey(inputs, :lparametric_parabolic)
+        inputs[:lparametric_parabolic] = false
+    end
         
     #
     # DifferentialEquations.jl is used to solved the ODEs resulting from the method-of-lines

@@ -548,7 +548,7 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
         end
     end
 
-    if inputs[:lelementLearning] || inputs[:lstatic_condensation]
+    if inputs[:lelementLearning] || inputs[:lstatic_condensation] || inputs[:lparametric_parabolic]
         #
         # Element learning / static condensation node sets
         #

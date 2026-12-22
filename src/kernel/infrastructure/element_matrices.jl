@@ -372,7 +372,11 @@ function build_laplace_matrix(SD::NSD_1D, ψ, dψ, ω, mesh, metrics, N, Q, T)
 end
 
 
-function build_laplace_matrix(SD::NSD_2D, ψ, dψ, ω, nelem, mesh, metrics, N, Q, T)
+#
+# α (optional) is the diffusivity of -∇·(α∇u), given per element and quadrature
+# point as α[iel,k,l], so that it may jump between elements. Without it α = 1.
+#
+function build_laplace_matrix(SD::NSD_2D, ψ, dψ, ω, nelem, mesh, metrics, N, Q, T; α=nothing)
 
     Le = zeros(nelem, N+1, N+1, N+1, N+1)
 
@@ -382,19 +386,19 @@ function build_laplace_matrix(SD::NSD_2D, ψ, dψ, ω, nelem, mesh, metrics, N, 
     _build_laplace_matrix_2d!(Le, ψ, dψ, ω,
                               metrics.dξdx, metrics.dξdy,
                               metrics.dηdx, metrics.dηdy,
-                              metrics.Je, nelem, N, Q)
+                              metrics.Je, nelem, N, Q, α)
 
     return Le
 end
 
 #
-# Le[iel,m,n,i,j] = Σ_kl ω_k ω_l Je_kl (∂x Ψ_mn ∂x Ψ_ij + ∂y Ψ_mn ∂y Ψ_ij)
+# Le[iel,m,n,i,j] = Σ_kl ω_k ω_l Je_kl α_kl (∂x Ψ_mn ∂x Ψ_ij + ∂y Ψ_mn ∂y Ψ_ij)
 #
 # written per element as Ke = Gxᵀ W Gx + Gyᵀ W Gy, where row q = (k,l) of Gx, Gy
 # holds the physical gradient of every basis function at quadrature point q.
 # The two products are dense matrix-matrix multiplications (BLAS).
 #
-function _build_laplace_matrix_2d!(Le, ψ, dψ, ω, dξdx, dξdy, dηdx, dηdy, Je, nelem, N, Q)
+function _build_laplace_matrix_2d!(Le, ψ, dψ, ω, dξdx, dξdy, dηdx, dηdy, Je, nelem, N, Q, α=nothing)
 
     nloc = (N + 1)^2
     nq   = (Q + 1)^2
@@ -412,6 +416,7 @@ function _build_laplace_matrix_2d!(Le, ψ, dψ, ω, dξdx, dξdy, dηdx, dηdy, 
             ηx  = dηdx[iel,k,l]
             ηy  = dηdy[iel,k,l]
             wq  = ω[k]*ω[l]*Je[iel,k,l]
+            α === nothing || (wq *= α[iel,k,l])
             for n = 1:N+1, m = 1:N+1
                 I    = m + (n - 1)*(N + 1)
                 dΨdξ = dψ[m,k]*ψ[n,l]

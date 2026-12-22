@@ -278,6 +278,7 @@ include(joinpath( "kernel", "solvers", "Axb.jl"))
 include(joinpath( "kernel", "solvers", "fft_laplace.jl"))
 include(joinpath( "kernel", "solvers", "cheb_laplace.jl"))
 include(joinpath( "kernel", "solvers", "static_condensation.jl"))
+include(joinpath( "kernel", "solvers", "parametric_parabolic.jl"))
 
 include(joinpath("kernel", "operators", "build_rad.jl"))
 

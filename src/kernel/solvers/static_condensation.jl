@@ -134,34 +134,22 @@ function sc_element_matrices(sem, f_nodal)
 end
 
 #
-# Linear solvers for the restricted SPD systems.
-# Returns (x, t_setup, t_solve, iterations, converged).
-#   setup: factorisation (Cholesky) / preconditioner construction (CG)
+# Linear solvers for the restricted SPD systems, split into the part that depends
+# on the matrix only and the part repeated for every right-hand side.
 #
-function sc_solve(solver::AbstractString, A::SparseMatrixCSC{Float64,Int}, rhs::Vector{Float64},
-                  rtol::Float64, maxit::Int)
+# sc_solver_setup returns the factorisation (Cholesky) or the preconditioner (CG).
+#
+function sc_solver_setup(solver::AbstractString, A::SparseMatrixCSC{Float64,Int})
     if solver == "cholesky"
-        t0 = time_ns()
-        F  = cholesky(Symmetric(A))
-        t1 = time_ns()
-        x  = F \ rhs
-        t2 = time_ns()
-        return x, (t1 - t0)/1e9, (t2 - t1)/1e9, 0, true
+        return cholesky(Symmetric(A))
     elseif solver == "jacobi"
-        t0   = time_ns()
-        dinv = 1.0 ./ Vector(diag(A))
-        t1   = time_ns()
-        x, stats = Krylov.cg(A, rhs; M = Diagonal(dinv), ldiv = false,
-                             atol = 0.0, rtol = rtol, itmax = maxit)
-        t2   = time_ns()
-        return x, (t1 - t0)/1e9, (t2 - t1)/1e9, Int(stats.niter), Bool(stats.solved)
+        return Diagonal(1.0 ./ Vector(diag(A)))
     elseif solver == "amg"
         # Smoothed aggregation with the report's settings: constant candidate,
         # symmetric strength (θ = 0), standard aggregation, Jacobi prolongation
         # smoothing (ω = 4/3), symmetric Gauss-Seidel relaxation, pseudoinverse
         # coarse solve, V-cycle, at most 15 levels, coarse size 25.
         AMG = AlgebraicMultigrid
-        t0  = time_ns()
         ml  = AMG.smoothed_aggregation(A;
                                        strength     = AMG.SymmetricStrength(0.0),
                                        aggregate    = AMG.StandardAggregation(),
@@ -171,15 +159,35 @@ function sc_solve(solver::AbstractString, A::SparseMatrixCSC{Float64,Int}, rhs::
                                        max_levels   = 15,
                                        max_coarse   = 25,
                                        coarse_solver = AMG.Pinv)
-        P   = AMG.aspreconditioner(ml, AMG.V())
-        t1  = time_ns()
-        x, stats = Krylov.cg(A, rhs; M = P, ldiv = true,
-                             atol = 0.0, rtol = rtol, itmax = maxit)
-        t2  = time_ns()
-        return x, (t1 - t0)/1e9, (t2 - t1)/1e9, Int(stats.niter), Bool(stats.solved)
+        return AMG.aspreconditioner(ml, AMG.V())
     else
         error(" static condensation: :sc_solver => \"$solver\" is not implemented (available: \"cholesky\", \"jacobi\", \"amg\")")
     end
+end
+
+#
+# sc_solver_apply solves A x = rhs with the object P returned by sc_solver_setup.
+# Returns (x, iterations, converged).
+#
+function sc_solver_apply(solver::AbstractString, P, A::SparseMatrixCSC{Float64,Int}, rhs::Vector{Float64},
+                         rtol::Float64, maxit::Int)
+    solver == "cholesky" && return P \ rhs, 0, true
+    x, stats = Krylov.cg(A, rhs; M = P, ldiv = (solver == "amg"),
+                         atol = 0.0, rtol = rtol, itmax = maxit)
+    return x, Int(stats.niter), Bool(stats.solved)
+end
+
+#
+# Both parts, timed. Returns (x, t_setup, t_solve, iterations, converged).
+#
+function sc_solve(solver::AbstractString, A::SparseMatrixCSC{Float64,Int}, rhs::Vector{Float64},
+                  rtol::Float64, maxit::Int)
+    t0 = time_ns()
+    P  = sc_solver_setup(solver, A)
+    t1 = time_ns()
+    x, iters, converged = sc_solver_apply(solver, P, A, rhs, rtol, maxit)
+    t2 = time_ns()
+    return x, (t1 - t0)/1e9, (t2 - t1)/1e9, iters, converged
 end
 
 #
@@ -225,6 +233,62 @@ function _sc_full_solve(A::SparseMatrixCSC{Float64,Int}, b::Vector{Float64}, fre
 end
 
 #
+# Blocks of the element matrix of element iel in the local ordering (boundary
+# nodes first): A_oo, A_ob and, in Se[:,:,iel], A_bb.
+#
+function sc_local_blocks!(Aoo, Aob, Se, Le, perm, iel::Int, nelem::Int, nbdy::Int, nint::Int)
+    nloc = nbdy + nint
+    @inbounds for j = 1:nbdy
+        J = perm[j, iel]
+        for i = 1:nbdy
+            I = perm[i, iel]
+            Se[i, j, iel] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
+        end
+        for i = 1:nint
+            I = perm[nbdy + i, iel]
+            Aob[i, j] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
+        end
+    end
+    @inbounds for j = 1:nint
+        J = perm[nbdy + j, iel]
+        for i = 1:nint
+            I = perm[nbdy + i, iel]
+            Aoo[i, j] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
+        end
+    end
+    return nothing
+end
+
+#
+# Global skeleton matrix from the element Schur blocks, eq. (1.7a). τpos maps a
+# global node to its position in ∂τ.
+#
+function sc_assemble_skeleton(Se::Array{Float64,3}, conn::Matrix{Int}, τpos::Vector{Int},
+                              nbdy::Int, nelem::Int, nτ::Int)
+    nnzmax = nbdy*nbdy*nelem
+    Iv = Vector{Int}(undef, nnzmax)
+    Jv = Vector{Int}(undef, nnzmax)
+    Vv = Vector{Float64}(undef, nnzmax)
+    k  = 0
+    @inbounds for iel = 1:nelem
+        for j = 1:nbdy
+            jτ = τpos[conn[iel, j]]
+            for i = 1:nbdy
+                val = Se[i, j, iel]
+                if abs(val) > eps(Float64)
+                    k += 1
+                    Iv[k] = τpos[conn[iel, i]]
+                    Jv[k] = jτ
+                    Vv[k] = val
+                end
+            end
+        end
+    end
+    resize!(Iv, k); resize!(Jv, k); resize!(Vv, k)
+    return sparse(Iv, Jv, Vv, nτ, nτ)
+end
+
+#
 # Condensed solve.
 #
 function sc_condensed_solve(sem, f_nodal, gΓ, solver, lconn, perm, nbdy, nint, opts)
@@ -247,7 +311,6 @@ function _sc_condensed_solve(Le::Array{Float64}, b::Vector{Float64}, conn::Matri
                              nelem::Int, npoin::Int, lengthΓ::Int, rtol::Float64, maxit::Int)
 
     t    = sc_new_timings()
-    nloc = nbdy + nint
     nτ   = length(∂τ)
     nO   = length(∂O)
 
@@ -268,23 +331,8 @@ function _sc_condensed_solve(Le::Array{Float64}, b::Vector{Float64}, conn::Matri
     Aoo = zeros(Float64, nint, nint)
     Aob = zeros(Float64, nint, nbdy)
     @inbounds for iel = 1:nelem
-        for j = 1:nbdy
-            J = perm[j, iel]
-            for i = 1:nbdy
-                I = perm[i, iel]
-                Se[i, j, iel] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
-            end
-            for i = 1:nint
-                I = perm[nbdy + i, iel]
-                Aob[i, j] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
-            end
-        end
+        sc_local_blocks!(Aoo, Aob, Se, Le, perm, iel, nelem, nbdy, nint)
         for j = 1:nint
-            J = perm[nbdy + j, iel]
-            for i = 1:nint
-                I = perm[nbdy + i, iel]
-                Aoo[i, j] = Le[iel + nelem*((I - 1) + nloc*(J - 1))]
-            end
             tie[j, iel] = b[conn[iel, nbdy + j]]
         end
 
@@ -303,29 +351,11 @@ function _sc_condensed_solve(Le::Array{Float64}, b::Vector{Float64}, conn::Matri
     # Global skeleton system, eqs. (1.7a)-(1.7b)
     #
     t0 = time_ns()
-    nnzmax = nbdy*nbdy*nelem
-    Iv = Vector{Int}(undef, nnzmax)
-    Jv = Vector{Int}(undef, nnzmax)
-    Vv = Vector{Float64}(undef, nnzmax)
-    f̂  = b[∂τ]
-    k  = 0
-    @inbounds for iel = 1:nelem
-        for j = 1:nbdy
-            jτ = τpos[conn[iel, j]]
-            f̂[jτ] -= ge[j, iel]
-            for i = 1:nbdy
-                val = Se[i, j, iel]
-                if abs(val) > eps(Float64)
-                    k += 1
-                    Iv[k] = τpos[conn[iel, i]]
-                    Jv[k] = jτ
-                    Vv[k] = val
-                end
-            end
-        end
+    B = sc_assemble_skeleton(Se, conn, τpos, nbdy, nelem, nτ)
+    f̂ = b[∂τ]
+    @inbounds for iel = 1:nelem, j = 1:nbdy
+        f̂[τpos[conn[iel, j]]] -= ge[j, iel]
     end
-    resize!(Iv, k); resize!(Jv, k); resize!(Vv, k)
-    B = sparse(Iv, Jv, Vv, nτ, nτ)
     t[:assembly] = (time_ns() - t0)/1e9
 
     #
