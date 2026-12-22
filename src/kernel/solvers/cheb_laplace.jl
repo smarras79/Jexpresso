@@ -14,8 +14,8 @@
 #  defeats the Runge phenomenon and resolves boundary layers — see Kopriva).
 #
 #  Two methods are provided. (a) Fast-transform TAU solver, 2-D and 3-D,
-#  homogeneous Dirichlet data: cheb_fast_poisson_solve_nd below, built on the fast
-#  Chebyshev transform. (b) Chebyshev COLLOCATION, 2-D, general Dirichlet data. The 1-D CGL differentiation matrix comes from
+#  homogeneous Dirichlet data: cheb_fast_poisson_solve_nd below, built on FFTW's
+#  cosine transform. (b) Chebyshev COLLOCATION, 2-D, general Dirichlet data. The 1-D CGL differentiation matrix comes from
 #  Jexpresso's existing infrastructure — Kopriva's `CGLDerivativeMatrix`
 #  (src/kernel/infrastructure/Kopriva_functions.jl). The 2-D Laplacian on the
 #  tensor grid is  ∇² = D²ₓ ⊗ I + I ⊗ D²ᵧ ; Dirichlet rows are replaced by the
@@ -87,9 +87,9 @@ end
 
 # ── Fast-transform solver: Chebyshev tau with matrix diagonalization ─────────
 # (Haidvogel & Zang, J. Comput. Phys. 30, 1979.) For homogeneous Dirichlet data
-# on a box, in 2D or 3D, with N (a power of 2) intervals per direction:
-#   1. fast Chebyshev transform of f along every axis (Kopriva's
-#      FastChebyshevTransform, O(N log N) per line)
+# on a box, in 2D or 3D, with N intervals per direction:
+#   1. fast Chebyshev transform of f along every axis (FFTW's cosine transform,
+#      O(N log N) per line)
 #   2. tau equations for the modes 0 … N-2 of every axis; the two highest modes
 #      are eliminated with the boundary conditions, which leaves the 1-D operator
 #      T (N-1 × N-1). With T = P Λ P⁻¹ the system is diagonal:
@@ -131,15 +131,44 @@ function cheb_apply_along(A::Array{Float64}, M::AbstractMatrix{Float64}, d::Int)
     return permutedims(reshape(B, size(M, 1), sz[2:end]...), invperm(collect(perm)))
 end
 
-# One-off setup for N intervals per direction.
-function cheb_fast_setup(N::Int)
-    (N > 1 && (N & (N-1)) == 0) || error(" # cheb_fast_setup: N=$N must be a power of 2")
+# Chebyshev transforms of the values at the CGL nodes cos(πj/N), in place, with a
+# plan from fft_real_plan (FFTW.REDFT00 along every axis). FFTW's cosine transform is
+#   Y_k = X_0 + (-1)^k X_N + 2 Σ_{j=1}^{N-1} X_j cos(πjk/N).
+cheb_plan(N::Int, ND::Int) = fft_real_plan(ntuple(_ -> N+1, ND), ntuple(_ -> FFTW.REDFT00, ND))
+
+# Scale the first and last entries along every axis by `ends`, the others by `mid`.
+function cheb_scale!(A::Array{Float64,ND}, ends, mid) where {ND}
+    @inbounds for I in CartesianIndices(A)
+        s = 1.0
+        for d = 1:ND
+            s *= (I[d] == 1 || I[d] == size(A, d)) ? ends : mid
+        end
+        A[I] *= s
+    end
+    return A
+end
+
+function cheb_nodes_to_modes!(A::Array{Float64}, plan)
+    N = size(A, 1) - 1
+    plan*A
+    return cheb_scale!(A, 0.5/N, 1.0/N)
+end
+
+function cheb_modes_to_nodes!(A::Array{Float64}, plan)
+    cheb_scale!(A, 1.0, 0.5)
+    plan*A
+    return A
+end
+
+# One-off setup for N intervals per direction in ND dimensions.
+function cheb_fast_setup(N::Int, ND::Int)
+    N > 1 || error(" # cheb_fast_setup: N=$N must be at least 2")
     T, E = cheb_tau_operator(N)
     F    = eigen(T)
     maximum(abs, imag.(F.values)) <= 1e-8*maximum(abs, F.values) ||
         error(" # cheb_fast_setup: the tau operator has complex eigenvalues")
     P    = real.(F.vectors)
-    return (; N, λ = real.(F.values), P, Pinv = inv(P), E, w = InitializeFFT(2N, 1))
+    return (; N, λ = real.(F.values), P, Pinv = inv(P), E, plan = cheb_plan(N, ND))
 end
 
 # Solve -∇²u = f, u = 0 on the walls. `Fn` holds f at the CGL nodes
@@ -149,10 +178,7 @@ function cheb_fast_poisson_solve_nd(Fn::Array{Float64,ND}, Ls::NTuple{ND,Float64
     N = S.N
     all(==(N + 1), size(Fn)) || error(" # cheb_fast_poisson_solve_nd: the grid must have N+1 nodes along every axis")
     # 1. nodal values -> Chebyshev coefficients
-    A = Fn
-    for d = 1:ND
-        A = mapslices(v -> FastChebyshevTransform(v, S.w, 1), A; dims = d)
-    end
+    A = cheb_nodes_to_modes!(copy(Fn), S.plan)
     # 2. tau equations in the eigenbasis of T
     G = -A[ntuple(_ -> 1:N-1, ND)...]
     for d = 1:ND
@@ -173,10 +199,7 @@ function cheb_fast_poisson_solve_nd(Fn::Array{Float64,ND}, Ls::NTuple{ND,Float64
     for d = 1:ND
         G = cheb_apply_along(G, S.E, d)
     end
-    for d = 1:ND
-        G = mapslices(v -> FastChebyshevTransform(v, S.w, -1), G; dims = d)
-    end
-    return G
+    return cheb_modes_to_nodes!(G, S.plan)
 end
 
 # ── STRUCTURED_GRID VTK writer (the CGL grid is non-uniform) ─────────────────

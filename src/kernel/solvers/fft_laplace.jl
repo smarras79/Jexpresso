@@ -20,12 +20,10 @@
 #  problems/drivers.jl. It is spectrally exact: for a band-limited manufactured
 #  solution the error is at machine precision.
 #
-#  Infrastructure: the building-block transforms are Kopriva's FFT routines
-#  (InitializeFFT, Radix2FFT, Forward2DFFT, Backward2DFFT) in
-#  src/kernel/infrastructure/Kopriva_functions.jl, adjusted there to a clean,
-#  self-consistent (and unit-tested) convention. The N-D core here (fft_nd,
-#  fft_poisson_solve_nd) applies the 1-D Radix2FFT along each axis, so the same
-#  code path serves 2-D and 3-D.
+#  The transforms are FFTW's, through FFTW.jl. The N-D core here
+#  (fft_poisson_solve_nd) serves 2-D and 3-D. For homogeneous Dirichlet data the
+#  sine series is computed with FFTW's real sine transform
+#  (fft_dirichlet_setup, fft_dirichlet_solve).
 #
 #  TWO grid sources, selected by :fft_use_mesh in user_inputs.jl:
 #
@@ -66,16 +64,13 @@ end
 # space of the periodic Laplacian is fixed by setting the (0,0) mode to zero).
 function fft_poisson_solve(F::AbstractMatrix, kx::AbstractVector, ky::AbstractVector)
     N = size(F, 1); M = size(F, 2)
-    wf1 = InitializeFFT(N,  1); wf2 = InitializeFFT(M,  1)
-    wb1 = InitializeFFT(N, -1); wb2 = InitializeFFT(M, -1)
-
-    F̂ = Forward2DFFT(F, wf1, wf2)
+    F̂ = FFTW.fft(F)
     Û = zeros(ComplexF64, N, M)
     @inbounds for j = 1:M, i = 1:N
         λ = kx[i]*kx[i] + ky[j]*ky[j]      # eigenvalue of -∇² for this mode
         Û[i,j] = λ == 0.0 ? 0.0 : F̂[i,j] / λ
     end
-    return real.(Backward2DFFT(Û, wb1, wb2))
+    return real.(FFTW.ifft(Û))
 end
 
 # ── Legacy-VTK STRUCTURED_POINTS writer for the uniform FFT grid ──────────────
@@ -199,19 +194,6 @@ end
 # helper can be missed by a partial reload, leaving the caller calling an
 # undefined method.
 
-# Separable N-D FFT: apply the 1-D Radix2FFT along each axis in turn. `ws[d]` are
-# the twiddles for axis d (forward s=+1 or backward s=-1, from InitializeFFT).
-# `normalize` divides by the total point count — used on the forward transform so
-# it returns the Fourier coefficients (matching the 2-D Forward2DFFT convention).
-function fft_nd(A, ws; normalize::Bool)
-    B = ComplexF64.(A)
-    for d = 1:ndims(B)
-        B = mapslices(v -> Radix2FFT(v, ws[d]), B; dims = d)
-    end
-    normalize && (B ./= length(B))
-    return B
-end
-
 # Solve -∇²u = f on an N-D periodic grid by spectral diagonalization. `F` is the
 # sampled RHS (its size sets the per-axis point counts); `Ls` the per-axis period.
 # The constant null mode (|k|=0) is set to zero ⇒ the returned u is zero-mean.
@@ -219,9 +201,7 @@ function fft_poisson_solve_nd(F, Ls)
     dims = size(F)
     ND   = ndims(F)
     ks   = ntuple(d -> fft_wavenumbers(dims[d], Ls[d]), ND)
-    wf   = ntuple(d -> InitializeFFT(dims[d],  1), ND)
-    wb   = ntuple(d -> InitializeFFT(dims[d], -1), ND)
-    F̂    = fft_nd(F, wf; normalize = true)
+    F̂    = FFTW.fft(F)
     Û    = Array{ComplexF64}(undef, dims)
     @inbounds for I in CartesianIndices(F̂)
         λ = 0.0
@@ -230,27 +210,34 @@ function fft_poisson_solve_nd(F, Ls)
         end
         Û[I] = λ == 0.0 ? zero(ComplexF64) : F̂[I] / λ
     end
-    return real.(fft_nd(Û, wb; normalize = false))
+    return real.(FFTW.ifft(Û))
 end
 
-# Solve -∇²u = f with HOMOGENEOUS DIRICHLET data on a box, on a uniform grid.
-# `Fint` holds f at the interior points x_j = a + j h, j = 1 … n-1, of every
-# axis (size (n-1)^ND, n a power of 2); `Ls` are the box lengths. The odd
-# extension of f about every wall is periodic with period 2 Ls, so the periodic
-# solver above applies to it (this is the discrete sine transform written with
-# the complex FFT); the restriction of its solution to the box vanishes on the
-# walls. Returns u at the same interior points.
-function fft_poisson_dirichlet_nd(Fint::Array{Float64,ND}, Ls::NTuple{ND,Float64}) where {ND}
-    n = size(Fint, 1) + 1
-    all(==(n - 1), size(Fint)) || error(" # fft_poisson_dirichlet_nd: the grid must have the same size along every axis")
-    # odd extension along every axis: [0, f_1 … f_{n-1}, 0, -f_{n-1} … -f_1]
-    E = Fint
-    for d = 1:ND
-        z = zeros(Float64, ntuple(k -> k == d ? 1 : size(E, k), ND))
-        E = cat(z, E, z, -reverse(E; dims = d); dims = d)
-    end
-    U = fft_poisson_solve_nd(E, ntuple(d -> 2*Ls[d], ND))
-    return U[ntuple(_ -> 2:n, ND)...]
+# In-place real transform of FFTW for arrays of size `dims`, one kind per axis:
+# FFTW.RODFT00 (sine series, interior points) or FFTW.REDFT00 (cosine series, end
+# points included). FFTW measures its algorithms the first time a size is planned
+# and remembers the result, so planning the same size again is cheap.
+fft_real_plan(dims, kinds) = FFTW.plan_r2r!(zeros(Float64, dims), kinds; flags = FFTW.MEASURE)
+
+# -∇²u = f with HOMOGENEOUS DIRICHLET data on a box, on a uniform grid of n
+# intervals per axis; `Ls` are the box lengths. The sine modes sin(jπ(x-a)/L),
+# j = 1 … n-1, are the eigenfunctions of -∇². The setup holds the transform plan and
+# the eigenvalues, scaled because the sine transform applied twice gives (2n)^ND.
+function fft_dirichlet_setup(n::Int, Ls::NTuple{ND,Float64}) where {ND}
+    plan = fft_real_plan(ntuple(_ -> n-1, ND), ntuple(_ -> FFTW.RODFT00, ND))
+    λ    = [(2.0*n)^ND*sum(d -> (I[d]*π/Ls[d])^2, 1:ND) for I in CartesianIndices(ntuple(_ -> n-1, ND))]
+    return (; n, plan, λ)
+end
+
+# `Fint` holds f at the interior points x_j = a + j h, j = 1 … n-1, of every axis.
+# Returns u at the same points.
+function fft_dirichlet_solve(Fint::Array{Float64,ND}, S) where {ND}
+    all(==(S.n - 1), size(Fint)) || error(" # fft_dirichlet_solve: the grid must have n-1 interior points along every axis")
+    U = copy(Fint)
+    S.plan*U
+    U ./= S.λ
+    S.plan*U
+    return U
 end
 
 # L2 / L∞ error of the grid solution `u` vs the exact field sampled on the same

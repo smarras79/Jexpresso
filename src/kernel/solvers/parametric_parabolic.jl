@@ -190,11 +190,10 @@ end
 #
 # Sine series. The unknowns of the solver are the coefficients c of
 #   u = Σ_{j,l=1}^{n-1} c_jl sin(jπ(x-x0)/Lx) sin(lπ(y-y0)/Ly),
-# computed with the periodic FFT of the odd extension on 2n points per axis, as in
-# fft_poisson_dirichlet_nd. For varying α, ∇·(α∇u) is evaluated pseudo-spectrally:
-# ∇u is formed in coefficient space, multiplied by α on the grid and
-# differentiated in coefficient space again, with α extended evenly. ux and uy are
-# real and share one complex FFT in each direction.
+# computed with FFTW's real sine transform. For varying α, ∇·(α∇u) is evaluated
+# pseudo-spectrally: ∇u is formed in coefficient space, multiplied by α on the grid
+# and differentiated in coefficient space again. ux is a cosine series in x and a
+# sine series in y, uy the reverse. The plans and work arrays belong to the setup.
 #
 function pp_fft_setup(α::Matrix{Float64}, uniform::Bool, Ls, Δt)
     n    = size(α, 1) - 1
@@ -203,59 +202,46 @@ function pp_fft_setup(α::Matrix{Float64}, uniform::Bool, Ls, Δt)
     ky   = [l*π/Ls[2] for l = 1:n-1]
     ᾱ    = exp(sum(log, α)/length(α))
     den  = [s + ᾱ*(kx[j]^2 + ky[l]^2) for j = 1:n-1, l = 1:n-1]
-    wf   = InitializeFFT(2n, 1)
-    wb   = InitializeFFT(2n, -1)
-    idx  = [1:n+1; n:-1:2]
-    αext = uniform ? zeros(0, 0) : α[idx, idx]
-    return (; n, s, kx, ky, den, wf, wb, αext, uniform, ndof = (n-1)^2)
+    plan = fft_real_plan((n-1, n-1), (FFTW.RODFT00, FFTW.RODFT00))
+    grad = nothing
+    if !uniform
+        grad = (; plan_x = fft_real_plan((n+1, n-1), (FFTW.REDFT00, FFTW.RODFT00)),
+                  plan_y = fft_real_plan((n-1, n+1), (FFTW.RODFT00, FFTW.REDFT00)),
+                  αx = α[:, 2:n], αy = α[2:n, :],
+                  Wx = zeros(n+1, n-1), Wy = zeros(n-1, n+1))
+    end
+    return (; n, s, kx, ky, den, plan, grad, uniform, ndof = (n-1)^2)
 end
 
 function pp_sine_coefficients(F::Matrix{Float64}, S)       # F: values at the interior points
-    n = S.n
-    E = zeros(ComplexF64, 2n, 2n)
-    @inbounds for l = 1:n-1, j = 1:n-1
-        f = F[j, l]
-        E[1+j, 1+l] = f;        E[2n+1-j, 1+l] = -f
-        E[1+j, 2n+1-l] = -f;    E[2n+1-j, 2n+1-l] = f
-    end
-    Ê = fft_nd(E, (S.wf, S.wf); normalize = true)
-    return [-4*real(Ê[1+j, 1+l]) for j = 1:n-1, l = 1:n-1]
+    c = copy(F)
+    S.plan*c
+    c ./= S.n^2
+    return c
 end
 
 # Values of the series at the interior points.
 function pp_sine_values(c::Matrix{Float64}, S)
-    n = S.n
-    Û = zeros(ComplexF64, 2n, 2n)
-    @inbounds for l = 1:n-1, j = 1:n-1
-        v = -c[j, l]/4
-        Û[1+j, 1+l] = v;        Û[2n+1-j, 1+l] = -v
-        Û[1+j, 2n+1-l] = -v;    Û[2n+1-j, 2n+1-l] = v
-    end
-    U = fft_nd(Û, (S.wb, S.wb); normalize = false)
-    return [real(U[1+j, 1+l]) for j = 1:n-1, l = 1:n-1]
+    u = c ./ 4
+    S.plan*u
+    return u
 end
 
 # r = (1/Δt - ∇·α∇) c in coefficient space.
 function pp_sine_operator!(r::Matrix{Float64}, c, S)
     n, kx, ky = S.n, S.kx, S.ky
-    Ŵ = zeros(ComplexF64, 2n, 2n)                  # ux + i uy
+    (; plan_x, plan_y, αx, αy, Wx, Wy) = S.grad
+    # ux = Σ kx c cos sin and uy = Σ ky c sin cos; the cosine modes 0 and n are zero
+    fill!(Wx, 0.0); fill!(Wy, 0.0)
     @inbounds for l = 1:n-1, j = 1:n-1
-        v = -c[j, l]/4
-        a = im*kx[j]*v; b = ky[l]*v                # i kx û and -(i)(i ky û)
-        Ŵ[1+j, 1+l]       =  a - b
-        Ŵ[2n+1-j, 1+l]    =  a + b
-        Ŵ[1+j, 2n+1-l]    = -a - b
-        Ŵ[2n+1-j, 2n+1-l] = -a + b
+        Wx[1+j, l] = kx[j]*c[j, l]/4
+        Wy[j, 1+l] = ky[l]*c[j, l]/4
     end
-    W = fft_nd(Ŵ, (S.wb, S.wb); normalize = false)
-    W .*= S.αext
-    G = fft_nd(W, (S.wf, S.wf); normalize = true)
+    plan_x*Wx;    plan_y*Wy
+    Wx .*= αx;    Wy .*= αy
+    plan_x*Wx;    plan_y*Wy
     @inbounds for l = 1:n-1, j = 1:n-1
-        p  = G[1+j, 1+l]
-        m  = conj(G[2n+1-j, 2n+1-l])
-        a  = real(2im*(p + m))                     # α ux = Σ a cos sin
-        b  = real(2*(p - m))                       # α uy = Σ b sin cos
-        r[j, l] = S.s*c[j, l] + kx[j]*a + ky[l]*b
+        r[j, l] = S.s*c[j, l] + (kx[j]*Wx[1+j, l] + ky[l]*Wy[j, 1+l])/n^2
     end
     return r
 end
@@ -298,7 +284,7 @@ end
 function pp_cheb_setup(α::Matrix{Float64}, uniform::Bool, Ls, Δt)
     N    = size(α, 1) - 1
     s    = isinf(Δt) ? 0.0 : 1/Δt
-    base = cheb_fast_setup(N)
+    base = cheb_fast_setup(N, 2)
     ᾱ    = exp(sum(log, α)/length(α))
     sc   = (2/Ls[1], 2/Ls[2])
     λ    = base.λ
@@ -343,11 +329,8 @@ function LinearAlgebra.mul!(y::AbstractVector, A::PPChebOperator, x::AbstractVec
 end
 
 function pp_cheb_step!(U::Matrix{Float64}, S, F, rtol, maxit)
-    N, w = S.N, S.base.w
-    A = F
-    for d = 1:2
-        A = mapslices(v -> FastChebyshevTransform(v, w, 1), A; dims = d)
-    end
+    N = S.N
+    A = cheb_nodes_to_modes!(copy(F), S.base.plan)
     R = A[1:N-1, 1:N-1]
     iters, ok = 0, true
     if S.uniform
@@ -359,11 +342,8 @@ function pp_cheb_step!(U::Matrix{Float64}, S, F, rtol, maxit)
         X = reshape(x, n1, n1)
         iters, ok = Int(stats.niter), Bool(stats.solved)
     end
-    G = S.base.E*X*transpose(S.base.E)
-    for d = 1:2
-        G = mapslices(v -> FastChebyshevTransform(v, w, -1), G; dims = d)
-    end
-    U .= G
+    U .= S.base.E*X*transpose(S.base.E)
+    cheb_modes_to_nodes!(U, S.base.plan)
     return iters, ok
 end
 
@@ -521,6 +501,8 @@ function parametric_parabolic_solve!(sem, params, qp, inputs, OUTPUT_DIR)
     println(BLUE_FG(string(" # PARAMETRIC PARABOLIC BENCHMARK: nop = ", nop, " .......")))
     nblas = BLAS.get_num_threads()
     BLAS.set_num_threads(1)
+    nfftw = FFTW.get_num_threads()
+    FFTW.set_num_threads(1)
     try
         if !isempty(get(inputs, :pp_snapshots, Float64[]))
             pp_snapshot_runs(sem, params, inputs, cases, samples, dts[1], rtol, maxit, xe, ye, OUTPUT_DIR)
@@ -542,6 +524,7 @@ function parametric_parabolic_solve!(sem, params, qp, inputs, OUTPUT_DIR)
         end
     finally
         BLAS.set_num_threads(nblas)
+        FFTW.set_num_threads(nfftw)
     end
     println(BLUE_FG(string(" # PARAMETRIC PARABOLIC BENCHMARK ....... DONE")))
     return nothing

@@ -426,13 +426,14 @@ end
 # FFT and fast-Chebyshev solves of the same problem, for comparison with the
 # spectral-element solves. Both need a box with homogeneous Dirichlet data and
 # use N intervals per direction, N the number of intervals of the SEM grid along
-# one axis rounded up to a power of 2 (the transforms are radix-2):
-#   FFT        uniform grid, sine series through the odd extension
-#              (fft_poisson_dirichlet_nd in fft_laplace.jl)
+# one axis rounded up to a power of 2. The transforms are FFTW's, on one thread:
+#   FFT        uniform grid, sine series (fft_dirichlet_solve in fft_laplace.jl)
 #   Chebyshev  Chebyshev-Gauss-Lobatto grid, tau equations solved with the fast
 #              Chebyshev transform (cheb_fast_poisson_solve_nd in cheb_laplace.jl)
 # Timed like the SEM solves (one warm-up, nreps repetitions, one BLAS thread):
-#   setup  one-off operators (Chebyshev: tau operator and its eigen-decomposition)
+#   setup  one-off operators (transform plans; Chebyshev: tau operator and its
+#          eigen-decomposition). FFTW searches for the fastest algorithm in the
+#          warm-up and reuses it afterwards, so that search is not in the setup time
 #   solve  transforms and the solve in transform space
 # Sampling the right-hand side on the grid is not timed, as for the SEM load vector.
 #
@@ -472,18 +473,18 @@ function sc_spectral_comparison(mesh, params, inputs, nreps)
     for irep = 0:nreps
         GC.gc()
         t0 = time_ns()
-        Uf = fft_poisson_dirichlet_nd(Fu, Ls)
-        tf = (time_ns() - t0)/1e9
+        Sf = fft_dirichlet_setup(N, Ls)
+        t1 = time_ns()
+        Uf = fft_dirichlet_solve(Fu, Sf)
+        t2 = time_ns()
+        irep > 0 && push!(rows, (method = "fft", rep = irep, setup = (t1 - t0)/1e9, solve = (t2 - t1)/1e9))
         GC.gc()
         t0 = time_ns()
-        S  = cheb_fast_setup(N)
+        S  = cheb_fast_setup(N, ND)
         t1 = time_ns()
         Uc = cheb_fast_poisson_solve_nd(Fc, Ls, S)
         t2 = time_ns()
-        if irep > 0
-            push!(rows, (method = "fft",       rep = irep, setup = 0.0,          solve = tf))
-            push!(rows, (method = "chebyshev", rep = irep, setup = (t1 - t0)/1e9, solve = (t2 - t1)/1e9))
-        end
+        irep > 0 && push!(rows, (method = "chebyshev", rep = irep, setup = (t1 - t0)/1e9, solve = (t2 - t1)/1e9))
     end
     ef = errors(Uf, xu)
     ec = errors(Uc, xc)
@@ -573,6 +574,8 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
     #-----------------------------------------------------
     nblas = BLAS.get_num_threads()
     BLAS.set_num_threads(1)
+    nfftw = FFTW.get_num_threads()
+    FFTW.set_num_threads(1)
     full = nothing
     cond = nothing
     spec = nothing
@@ -595,6 +598,7 @@ function static_condensation_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
         end
     finally
         BLAS.set_num_threads(nblas)
+        FFTW.set_num_threads(nfftw)
     end
 
     #-----------------------------------------------------

@@ -48,6 +48,7 @@ using CSV, DataFrames
 using LoopVectorization
 # using Geodesy
 using LinearAlgebra
+import FFTW
 # PERF: `using LinearOperators` moved into _ensure_rt_loaded!() —
 # the only call site is src/kernel/operators/Axb_rad_mpi.jl, which is
 # part of the radiative-transfer code path.
