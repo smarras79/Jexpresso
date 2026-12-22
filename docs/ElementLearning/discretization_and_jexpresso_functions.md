@@ -1,16 +1,16 @@
 ---
 title: "Discretization of the Poisson and parametric heat benchmarks, and the Jexpresso functions behind each step"
-subtitle: "Branch `claude/project-thread-ovzcn4`, commit `25407a18`, 22 December 2026. 2D only."
+subtitle: "Branch `claude/project-thread-ovzcn4`, the commit after `e573ba73`, 22 December 2026. 2D only."
 ---
 
 # Summary
 
 - Both benchmarks take the mesh, the LGL nodes and weights, the Lagrange basis, the metric terms, the mass matrix, the element stiffness matrices and their assembly from the existing Jexpresso infrastructure. None of these is rebuilt.
 - New code is limited to what Jexpresso did not have: static condensation, the backward Euler loop with a reused matrix, the sine and Chebyshev solvers, and the benchmark drivers.
-- A check of the code against the rule "never recode what Jexpresso already has" found three repeats in my code. Two were outside the timed stages and are replaced (interpolation to the error points, Chebyshev nodes). One is inside a timed stage (the mass term of the heat matrix) and is left as it is until a choice is made. Section 8 gives the options.
-- Two points need a decision because they touch timed code: the mass term, and whether the Chebyshev transform should be FFTW or Jexpresso's own `FastChebyshevTransform`.
+- A check of the code against the rule "never recode what Jexpresso already has" found three repeats in my code. All three are replaced: the interpolation to the error points, the Chebyshev nodes, and the mass term of the heat matrix. Section 8 gives the details.
+- Two points touched timed code and were decided by Simone Marras on 22 December 2026: the mass term reads the diagonal of the Jexpresso mass matrix, and the Chebyshev transform stays on FFTW.
 
-File paths are relative to the repository root. Line numbers refer to the commit above.
+File paths are relative to the repository root. Line numbers refer to commit `25407a18` and may be off by a few lines later.
 
 # 1. The two problems
 
@@ -123,7 +123,7 @@ The matrix depends on $\boldsymbol\mu$ and $\Delta t$ only. Each method is there
 |---|---|---|
 | $\alpha$ at the quadrature points of every element | `pp_diffusivity` (59), from the case's `user_pp_diffusivity` and `mesh.coords`, `mesh.connijk` | new |
 | $K^e(\alpha)$ | `build_laplace_matrix(...; α)` in `pp_element_matrices` (75) | existing |
-| $+\,M^e/\Delta t$ on the diagonal | `_pp_add_mass!` (84): forms $\omega_k\omega_l J^e_{kl}$ from `sem.ω` and `sem.metrics.Je` | **repeats `build_mass_matrix!`**, see Section 8 |
+| $+\,M^e/\Delta t$ on the diagonal | `_pp_add_mass!` (84): reads the diagonal of `sem.matrix.Me`, built by `build_mass_matrix!` | existing matrix (switched, Section 8) |
 | Full: assembly and restriction to free nodes | `DSS_laplace_sparse`, `mesh.O`, in `pp_full_setup` (95) | existing |
 | Full and condensed: factorization or preconditioner | `sc_solver_setup` | shared with Problem 1 |
 | Condensed setup: $A_{oo}^{-1}$, $A_{oo}^{-1}A_{ob}$, skeleton matrix | `_pp_condensed_setup` (128), with `sc_local_maps`, `sc_local_blocks!`, `sc_assemble_skeleton` | shared with Problem 1 |
@@ -166,7 +166,7 @@ For varying $\alpha$, the flux $\alpha\nabla u$ is formed at the nodes and the s
 | Step | Function | Source |
 |---|---|---|
 | CGL nodes | `cheb_cgl_nodes` (`cheb_laplace.jl:44`) → `ChebyshevGaussLobattoNodesAndWeights!` (`basis_structs.jl:320`) | existing (switched today) |
-| Transform nodes ↔ modes | `cheb_nodes_to_modes!` (157), `cheb_modes_to_nodes!` (163) → FFTW REDFT00 | FFTW; **Jexpresso has `FastChebyshevTransform`**, see Section 8 |
+| Transform nodes ↔ modes | `cheb_nodes_to_modes!` (157), `cheb_modes_to_nodes!` (163) → FFTW REDFT00 | FFTW, by decision (Section 8) |
 | Tau operator, its eigen-decomposition | `cheb_tau_operator` (110), `cheb_fast_setup` (170), `eigen` from LinearAlgebra | new |
 | Problem 1 solve | `cheb_fast_poisson_solve_nd` (183) | new |
 | Problem 2 setup, operator and step | `pp_cheb_setup` (284), `pp_cheb_operator` (311), `pp_cheb_step!` (331), `Krylov.gmres` | new |
@@ -198,22 +198,23 @@ For varying $\alpha$, the flux $\alpha\nabla u$ is formed at the nodes and the s
 
 # 8. Check against the rule "never recode what exists in Jexpresso"
 
-## 8.1 Replaced today (outside the timed stages; errors unchanged)
+## 8.1 Replaced
 
 | Was | Now |
 |---|---|
 | Hand-written barycentric Lagrange interpolation (`pp_lagrange_row`, weights by hand) | `BarycentricWeights`, `PolynomialInterpolationMatrix` |
 | Chebyshev nodes written as `cospi(j/N)` in three places | `ChebyshevGaussLobattoNodesAndWeights!` through `cheb_cgl_nodes` |
+| Mass term of the heat matrix formed as $\omega_k\omega_l J^e_{kl}$ by hand | diagonal of `sem.matrix.Me` from `build_mass_matrix!` |
 
-After the switch, all errors above $10^{-9}$ changed by less than 5 parts in $10^{9}$, and those at rounding level by less than $3\times10^{-15}$. No timed code changed.
+After the switches, all errors above $10^{-9}$ changed by less than 5 parts in $10^{9}$, and those at rounding level by less than $3\times10^{-15}$. The first two are outside the timed stages. The mass term is inside the timed setup; its cost is given below.
 
-## 8.2 Inside timed code: options, no change made yet
+## 8.2 Inside timed code: options and decisions
 
 **A. Mass term of the heat matrix** (`_pp_add_mass!`, setup stage of the full and condensed methods).
 
 | Option | Timing effect, $p=8$, cloud machine | Note |
 |---|---|---|
-| 1. Read the diagonal of `sem.matrix.Me` | $+0.03$ ms on a setup of 63 to 203 ms: none | Uses the Jexpresso matrix. Valid with inexact integration, the setting of the benchmark. Recommended. |
+| 1. Read the diagonal of `sem.matrix.Me` | $+0.03$ ms on a setup of 63 to 203 ms: none | Uses the Jexpresso matrix. Valid with inexact integration, the setting of the benchmark. **Chosen and implemented.** |
 | 2. Add the whole `sem.matrix.Me` | $+10$ to $11$ ms: 6% (full) to 15% (condensed) of the setup | Also correct with exact integration. The cost comes from `Me` being stored dense, $81\times81$ per element, although it is diagonal. |
 | 3. Leave as it is | none | Rule not met in this place. |
 
@@ -223,7 +224,7 @@ A possible optimization of the existing code, outside this work: `build_mass_mat
 
 | Option | Timing effect | Note |
 |---|---|---|
-| 1. Keep FFTW for both | Chebyshev step, uniform material, $p=8$, cloud: about 1.0 ms | Consistent with the FFT solver. Recommended. |
+| 1. Keep FFTW for both | Chebyshev step, uniform material, $p=8$, cloud: about 1.0 ms | Consistent with the FFT solver. **Chosen.** |
 | 2. Go back to `FastChebyshevTransform` | about 3.1 ms for the same step | Uses the existing routine. Needs $N$ to be a power of two. |
 | 3. Optimize `FastChebyshevTransform` itself to call FFTW | as option 1 | Changes existing infrastructure used by other code. |
 

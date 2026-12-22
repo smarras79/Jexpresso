@@ -71,20 +71,24 @@ function pp_diffusivity(mesh, case, μ)
     return α
 end
 
-# Element matrices K_e(α) + M_e/Δt; the LGL mass matrix is diagonal.
+# Element matrices K_e(α) + M_e/Δt. K_e comes from build_laplace_matrix. M_e is the
+# element mass matrix of the SEM setup (sem.matrix.Me, from build_mass_matrix!); with
+# inexact LGL integration it is diagonal, so only its diagonal is read.
 function pp_element_matrices(sem, α, Δt)
     N  = size(sem.basis.ψ, 1) - 1
     Q  = size(sem.basis.ψ, 2) - 1
     Le = build_laplace_matrix(sem.mesh.SD, sem.basis.ψ, sem.basis.dψ, sem.ω,
                               sem.mesh.nelem, sem.mesh, sem.metrics, N, Q, Float64; α = α)
-    isinf(Δt) || _pp_add_mass!(Le, sem.ω, sem.metrics.Je, 1/Δt)
+    isinf(Δt) || _pp_add_mass!(Le, sem.matrix.Me, 1/Δt)
     return Le
 end
 
-function _pp_add_mass!(Le, ω, Je, s)
+# Le[iel,k,l,k,l] += s Me[I,I,iel], I = k + (l-1)ngl
+function _pp_add_mass!(Le, Me, s)
     nelem, ngl = size(Le, 1), size(Le, 2)
     @inbounds for l = 1:ngl, k = 1:ngl, iel = 1:nelem
-        Le[iel, k, l, k, l] += s*ω[k]*ω[l]*Je[iel, k, l]
+        I = k + (l - 1)*ngl
+        Le[iel, k, l, k, l] += s*Me[I, I, iel]
     end
     return Le
 end
