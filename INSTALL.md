@@ -14,6 +14,8 @@ serial and then in parallel with MPI.
 | Run in parallel with MPI | §1–§4, then §5 |
 | Run AMR cases (`theta_amr`, …) on macOS | §1–§4, §5, then §7 |
 | Iterate quickly on code | §6 |
+| Run the North Atlantic basin on GPUs | §1–§3, §5 and [JACC setup](docs/sphere_jacc.md) |
+| Build a local manual | [Documentation build](#8-build-the-manual) |
 
 ---
 
@@ -25,11 +27,13 @@ serial and then in parallel with MPI.
 ## 1. Download the repositories
 
 ```bash
-git clone git@github.com:smarras79/Jexpresso.git
+git clone --branch hw/jegeom-mesh git@github.com:smarras79/Jexpresso.git
 git clone git@github.com:smarras79/JexpressoMeshes.git
+git clone https://github.com/Jexpresso/JeGeom.jl.git
 ```
 
-`JexpressoMeshes` holds the sample meshes used by the bundled test cases.
+`JexpressoMeshes` holds the sample meshes. Keep all three checkouts in
+the same parent directory for the commands below.
 
 ## 2. Link the sample meshes
 
@@ -42,17 +46,31 @@ ln -s ../JexpressoMeshes/meshes .
 
 From inside `Jexpresso/`:
 
-**3a. Instantiate the dependencies** (precompilation deferred so we control it
-explicitly):
+**3a. Set up JeGeom and instantiate dependencies**
+
+For a fresh clone, select the exact [JeGeom.jl](https://github.com/Jexpresso/JeGeom.jl)
+revision used by the [CI setup action](.github/actions/setup-jegeom/action.yml).
 
 ```bash
-julia --project=. -e 'ENV["JULIA_PKG_PRECOMPILE_AUTO"]=0; using Pkg; Pkg.instantiate()'
+ref=$(awk '$1 == "ref:" {print $2}' .github/actions/setup-jegeom/action.yml)
+git -C ../JeGeom.jl checkout --detach "$ref"
 ```
 
-> **Going parallel?** Stop here and do [§5](#5-running-in-parallel-with-mpi)
-> *before* precompiling. Binding MPI rebuilds `MPI` and the C libraries that
-> link against it, which forces a recompile anyway — doing MPI first saves you
-> a full precompilation pass.
+To use a development checkout instead, skip the checkout step and set
+`JEGEOM_PATH` below to the path of your working copy.
+
+```bash
+export JEGEOM_PATH=../JeGeom.jl
+JULIA_PKG_PRECOMPILE_AUTO=0 julia --project=. -e '
+    using Pkg
+    Pkg.develop(path=ENV["JEGEOM_PATH"])
+    Pkg.instantiate()'
+```
+
+Julia stores the path in the local `Manifest.toml`. Repeat this step for a
+fresh environment or after moving the checkout. For parallel runs, choose
+your MPI implementation in [§5](#5-running-in-parallel-with-mpi) before
+precompiling.
 
 **3b. Precompile:**
 
@@ -79,30 +97,10 @@ If the case runs to completion, your serial Jexpresso is ready. 🎉
 
 ## 5. Running in parallel with MPI
 
-`MPI.jl` does not contain an MPI implementation; it binds to one at build time,
-and `MPIPreferences` records which. The workflow is the same for every route:
-
-> **install MPI → point `MPIPreferences` at it → rebuild `MPI` and the
-> MPI-linked C libraries → precompile → launch with the matching `mpiexec`.**
-
-You may have several MPIs installed at once and rebind whenever you like
-(§5.2, case 2). What is never allowed is mixing them **within one run** — the
-`libmpi` MPI.jl loads, the `mpiexec` that launches the job, the MPI baked into
-`P4est_jll`/`P4est_wrapper` (§5.3), and, for coupled runs, the MPI `Alya.x` was
-linked with must all come from the same installation.
-
-> **Two rules that are easy to miss:**
->
-> 1. **Build in a clean shell.** Any `Pkg.instantiate`/`Pkg.build` picks up
->    whatever `mpicc` is first on `PATH`. If you have exported a Homebrew MPI
->    `bin` dir in `~/.zshrc` (as §6.1 suggests for *launching*), open a shell
->    where it is not active before building — `which mpicc` must print nothing.
-> 2. **Switching between a system MPI and a JLL MPI needs a fresh Manifest.**
->    `P4est_jll` ships one build per MPI (`MPICH_jll`, `OpenMPI_jll`,
->    `MPItrampoline_jll` for system MPIs), and the variant is chosen when the
->    Manifest is *resolved*, not when `MPI` is rebuilt. Rebinding without
->    `rm -f Manifest.toml` + `Pkg.instantiate()` leaves two MPIs in one process
->    (see §5.7).
+Use one MPI implementation for Julia, JeGeom's p4est library, the launcher
+and any coupled executable such as `Alya.x`. Choose a route below, configure
+`MPIPreferences` in the Jexpresso project and verify it in a fresh process.
+The AMR tests launch ranks with `MPI.mpiexec()`.
 
 | Route | What provides MPI | When to choose it |
 |-------|-------------------|-------------------|
@@ -155,10 +153,7 @@ project root.
 julia --project=. -e 'using MPIPreferences; MPIPreferences.use_jll_binary("MPICH_jll")'
 ```
 
-Name `"MPICH_jll"` explicitly. The bare `use_jll_binary()` defaults to
-`MPItrampoline_jll`, a shim that sits between MPI.jl and MPICH; naming the
-library directly guarantees MPI.jl, `P4est_jll` and `P4est_wrapper` all load
-the *same* `libmpi` file from `~/.julia/artifacts/`, which is what AMR needs.
+Start a new Julia process after changing this preference.
 
 **Route A or B, case 1 — only one system MPI installed**
 
@@ -261,37 +256,14 @@ Before every parallel run, confirm all three agree: `which mpiexec mpirun mpif90
 > **Ubuntu/Debian:** `update-alternatives --config mpi` only changes what the
 > bare `mpicc`/`mpirun` names resolve to; it has no effect on MPI.jl.
 
-### 5.3 Rebuild `MPI` **and the MPI-linked C libraries**, then precompile
+### 5.3 Resolve and precompile
 
-Three things in the dependency tree are tied to a specific `libmpi`:
-
-- `MPI` itself.
-- **`P4est_jll`** — the p4est library, shipped in one variant per MPI. The
-  variant is selected when the Manifest is resolved (`Pkg.instantiate()`).
-- **`P4est_wrapper`** — `GridapP4est`'s bindings, built by its `deps/build.jl`
-  against the p4est/MPI it finds *at build time*. `Pkg.instantiate()` builds it
-  once (§3a) and never rebuilds it on its own.
-
-If any of the three is bound to a different MPI than MPI.jl, the first AMR call
-loads two MPIs into one process. On macOS this shows up either as a
-**`Segmentation fault: 11` in `_platform_memmove` right after the gmsh mesh is
-read** (backtrace of nothing but `dyld` frames), or as
-**`Attempting to use an MPI routine (internal_Comm_size) before initializing
-… MPICH`** right after `Into p4est_new`.
-
-So after **every** `MPIPreferences` change — in a shell where `which mpicc`
-prints nothing — rebuild them in this order:
+JeGeom uses P4est.jl. After changing the MPI preference, start a new
+process and instantiate the environment with the new preference in place.
 
 ```bash
-julia --project=. -e 'using Pkg; Pkg.build("MPI"; verbose=true)'
-julia --project=. -e 'using Pkg; Pkg.build("P4est_wrapper"; verbose=true)'
-julia --project=. -e 'using Pkg; Pkg.build("GridapP4est"; verbose=true)'
-julia --project=. -e 'using Pkg; Pkg.precompile()'
+julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
 ```
-
-If you changed *route* (system ↔ JLL), do `rm -f Manifest.toml` and
-`Pkg.instantiate()` **before** these builds so `P4est_jll` is re-resolved to
-the matching variant.
 
 ### 5.4 Verify the binding
 
@@ -312,9 +284,7 @@ under the prefix chosen in §5.2 (not the ambiguous `/opt/homebrew/lib`), and
 `mpiexec` must come from the same prefix **and** match `which mpiexec` in the
 shell you launch from.
 
-**The decisive check — exactly one `libmpi` in the process.** This catches a
-`P4est_jll`/`P4est_wrapper` bound to a different MPI, which the checks above
-cannot see:
+Check that Jexpresso and p4est load a single `libmpi`.
 
 ```bash
 # macOS
@@ -325,8 +295,8 @@ LD_DEBUG=libs julia --project=. -e 'using Jexpresso' 2>&1 | grep -i 'libmpi\.' |
 
 All lines must point at one directory. Two different `libmpi` paths (e.g. one
 under `/opt/homebrew/...` and one under `~/.julia/artifacts/...`) means the
-Manifest was resolved for a different route than `LocalPreferences.toml` now
-records — fix per §5.3.
+runtime is loading incompatible MPI libraries. Check the preference in
+§5.2 and repeat §5.3 before launching again.
 
 `bash tools/check_mpi_setup.sh` runs all of these checks, plus the launcher,
 and times out instead of hanging.
@@ -388,15 +358,8 @@ For daily use, [`jexp_mpich.sh`](jexp_mpich.sh) in the repo root wraps this
 - **Hang in `MPI.Init` with OpenMPI 5 on macOS (Route A).** A known PMIx
   handshake deadlock. Switch to Route C: redo §5.2–§5.6 with the JLL binary.
 
-- **Segfault in `_platform_memmove` right after `Done reading … .msh`, or
-  `Attempting to use an MPI routine (internal_Comm_size) before initializing
-  … MPICH` right after `Into p4est_new` (AMR cases, macOS).** Two MPIs are
-  loaded: MPI.jl initialised one, p4est is calling the other. Confirm with the
-  one-`libmpi` check in §5.4, then fix per §5.3 — `rm -f Manifest.toml`,
-  `Pkg.instantiate()`, the three `Pkg.build`s, `Pkg.precompile()`, all in a
-  shell where `which mpicc` prints nothing — the copy-pasteable version is
-  the reset recipe in §7.2. The full walk-through is in
-  [FAQ.md](FAQ.md#amr-case-segfaults-in-_platform_memmove-or-aborts-with-attempting-to-use-an-mpi-routine-before-initializing).
+- **AMR aborts while initializing p4est.** Check the loaded MPI libraries
+  with §5.4 and ensure the launcher matches `MPI.mpiexec()`.
 
 - **MPICH aborts in `MPI_Finalize` with an `OFI` / `nic=utunN` error.**
   MPICH's libfabric netmod picked a VPN/tunnel device as its NIC. Pin the
@@ -441,21 +404,9 @@ For daily use, [`jexp_mpich.sh`](jexp_mpich.sh) in the repo root wraps this
 
 #### Switching MPI implementations later
 
-Rebinding is the `MPIPreferences` call **plus** a clean rebuild of everything
-linked against MPI; otherwise you get the old library under the new preference:
-
-```bash
-which mpicc                    # must print nothing — otherwise open a clean shell first
-rm -f LocalPreferences.toml Manifest.toml
-# → re-run the §5.2 block for the MPI you want
-julia --project=. -e 'ENV["JULIA_PKG_PRECOMPILE_AUTO"]=0; using Pkg; Pkg.instantiate()'
-julia --project=. -e 'using Pkg; Pkg.build("MPI"; verbose=true); Pkg.build("P4est_wrapper"; verbose=true); Pkg.build("GridapP4est"; verbose=true)'
-julia --project=. -e 'using Pkg; Pkg.precompile()'
-bash tools/check_mpi_setup.sh
-```
-
-`Manifest.toml` is gitignored; deleting it costs one re-resolve and is what
-moves `P4est_jll` onto the new MPI's variant.
+Set the new preference in §5.2, instantiate and precompile in a new process
+(§5.3), then verify the binding and launcher (§5.4). If creating a fresh
+Manifest, repeat §3a so Julia knows where to find JeGeom.
 
 > **Coupled runs need one more thing to match.** `AlyaProxy/Alya.x` has its own
 > MPI baked in at link time. After switching, rebuild it with the matching
@@ -482,9 +433,8 @@ stage the depot to node-local disk): [`auxiliary/slurm/README.md`](auxiliary/slu
 
 ## 6. Daily workflow — fast iteration
 
-Every fresh Julia process pays a one-time JIT cost (`sem_setup`, the `with_mpi`
-closure, the SciML integrator, the VTK writer…), typically 30–60 s of silent
-wall time after `# Read inputs dict ... DONE`.
+The first run in a fresh Julia process compiles mesh setup, time integration
+and output routines. This can take 30–60 s after `# Read inputs dict ... DONE`.
 
 ### Serial: stay in one REPL
 
@@ -528,13 +478,8 @@ export OPENBLAS_NUM_THREADS=1
 The thread settings matter: Jexpresso is essentially pure MPI, and without
 them *N* ranks each start *N* BLAS threads and fight over the same cores.
 
-> **The `PATH` line is for Route B (Homebrew MPICH) launches only.** It puts
-> Homebrew's `mpicc`/`mpiexec` first for *every* shell, and any `Pkg.build`
-> run from such a shell will link `P4est_wrapper` against Homebrew's MPI even
-> when MPI.jl is bound to a JLL — the two-MPI failure in §5.7. Either wrap it
-> in the `use-mpich` function from §5.2 and call it only before launching, or
-> run builds in a shell where `which mpicc` prints nothing. On Route C leave it
-> out entirely and launch with MPI.jl's `mpiexec()` (§5.6).
+> The `PATH` line is for Homebrew MPICH launches (Route B). For the
+> bundled MPICH (Route C), omit it and use `MPI.mpiexec()` (§5.6).
 
 **One-time sysimage** — the single biggest win:
 
@@ -592,227 +537,57 @@ rebuilding the sysimage more often than needed.
 
 ---
 
-## 7. AMR on macOS (Apple Silicon): the patched GridapP4est fork
+## 7. AMR with JeGeom
 
-The registered `GridapP4est 0.3.11` does not support AMR on macOS:
-`@cfunction` closures aren't supported on ARM64, and there is a Julia/C struct
-stride mismatch for the p4est iterator structs (ARM64 with Julia ≥ 1.11, x86_64
-with Julia ≥ 1.12). Both surface in the refinement callbacks that run *after*
-the coarse octree model is built, so every `:lamr`/`:lpreadapt`/
-`:linitial_refine` case (see [docs/amr_setup.md](docs/amr_setup.md)) needs the
-patched fork on macOS:
-<https://github.com/Hwang1229/GridapP4est.jl/tree/arm64-cfunction-fix>.
-
-**You do not install the fork by hand.** `Project.toml` pins it in a
-`[sources]` block, so `Pkg.instantiate()` resolves `GridapP4est` to the fork on
-every platform. The block must be present — check for it, and add it if a merge
-or an older branch dropped it:
+After §3 and §5, check the MPI launcher and the AMR code paths before
+running a full simulation.
 
 ```bash
-grep -A2 '^\[sources' Project.toml
-```
-
-```toml
-[sources]
-GridapP4est = {url = "https://github.com/Hwang1229/GridapP4est.jl", rev = "arm64-cfunction-fix"}
-```
-
-Then verify the fork actually resolved (the URL must appear):
-
-```bash
-julia --project=. -e 'using Pkg; Pkg.status("GridapP4est")'
-# expect: [c2c8e14b] GridapP4est v0.3.11 `https://github.com/Hwang1229/GridapP4est.jl#arm64-cfunction-fix`
-```
-
-Plain `GridapP4est v0.3.11` with no URL means the registry version is in use.
-That happens if the `[sources]` block is missing, or if `Manifest.toml` was
-resolved before the block was added — `Pkg.instantiate()` does not re-resolve
-an existing Manifest. Fix: add the block if needed, then
-`rm -f Manifest.toml` and re-run §3a. The tell-tale runtime error for the
-registry version on Apple Silicon is
-`ERROR: LoadError: cfunction: closures are not supported on this platform`
-in `UniformlyRefinedForestOfOctreesDiscreteModels.jl`.
-
-To work from an editable local clone instead (overrides the pin on your machine
-only):
-
-```bash
-git clone -b arm64-cfunction-fix git@github.com:Hwang1229/GridapP4est.jl.git ~/GridapP4est.jl
-julia --project=. -e 'using Pkg; Pkg.develop(path=expanduser("~/GridapP4est.jl"))'
-```
-
-> The `AssertionError: A check failed` at
-> `OctreeDistributedDiscreteModels.jl:325` is a *different*, platform-independent
-> issue (a `Dp != Dc` coarse mesh), handled in code by
-> `_flatten_model_to_cell_dim` in `src/kernel/mesh/mesh.jl` — see the
-> [FAQ entry](FAQ.md#amr-theta_amr-and-other-lamrlinitial_refine-cases-fails-with-assertionerror-a-check-failed-in-octreedistributeddiscretemodel).
->
-> `dlopen` failures for `libp4est`/`libjansson`, or a `SystemError: opening
-> file ".../artifacts/..."` during precompile, are an unrelated
-> artifact-corruption issue — see
-> [FAQ: missing file inside a Julia artifact](FAQ.md#a-package-fails-to-precompile-with-a-missing-file-inside-a-julia-artifact).
-
-### 7.1 AMR quick-start on macOS (clean build → `theta_amr`)
-
-```bash
-# 0. Prereqs
-julia --version                              # 1.11.9
-
-# 1. Clone side by side
-git clone git@github.com:smarras79/Jexpresso.git
-git clone git@github.com:smarras79/JexpressoMeshes.git
-cd Jexpresso
-git checkout sm/newmaster
-
-# 2. Link the sample meshes (provides hexa_TFI_10x10.msh)
-ln -s ../JexpressoMeshes/meshes .
-ls -l meshes/gmsh_grids/hexa_TFI_10x10.msh   # must resolve
-
-# 3. Clean shell: no Homebrew MPI on PATH while building (see §5 rules)
-which mpicc                                  # must print nothing
-
-# 4. Make sure the fork pin is present (add it if not — §7)
-grep -A2 '^\[sources' Project.toml           # must show the Hwang1229 URL
-
-# 5. Bind MPI FIRST — Route C, naming MPICH_jll explicitly. The preference must
-#    exist before the Manifest is resolved, because P4est_jll's MPI variant is
-#    chosen at resolve time. (A first instantiate is needed only so that
-#    MPIPreferences itself is available.)
-julia --project=. -e 'ENV["JULIA_PKG_PRECOMPILE_AUTO"]=0; using Pkg; Pkg.instantiate()'
-rm -f LocalPreferences.toml
-julia --project=. -e 'using MPIPreferences; MPIPreferences.use_jll_binary("MPICH_jll")'
-
-# 6. Fresh resolve with that preference in place (clones the fork; needs network)
-rm -f Manifest.toml
-julia --project=. -e 'ENV["JULIA_PKG_PRECOMPILE_AUTO"]=0; using Pkg; Pkg.instantiate()'
-julia --project=. -e 'using Pkg; Pkg.status("GridapP4est")'
-#    expect: ...GridapP4est.jl#arm64-cfunction-fix
-
-# 7. macOS hostname fix (§5.5)
-echo "127.0.0.1   $(hostname -s)" | sudo tee -a /etc/hosts
-echo "127.0.0.1   $(hostname)"    | sudo tee -a /etc/hosts
-
-# 8. Rebuild MPI and everything linked against it (§5.3), then precompile
-julia --project=. -e 'using Pkg; Pkg.build("MPI"; verbose=true)'
-julia --project=. -e 'using Pkg; Pkg.build("P4est_wrapper"; verbose=true)'
-julia --project=. -e 'using Pkg; Pkg.build("GridapP4est"; verbose=true)'
-julia --project=. -e 'using Pkg; Pkg.precompile()'
-
-# 9. Verify exactly one libmpi is loaded, and it is the artifact (§5.4)
-DYLD_PRINT_LIBRARIES=1 julia --project=. -e 'using Jexpresso' 2>&1 | grep -i 'libmpi\.'
-#    every line under ~/.julia/artifacts/...; nothing under /opt/homebrew
-
-# 10. Sanity-check a non-AMR case first
-julia --project=. -e 'using Jexpresso; Jexpresso.run_case("CompEuler","theta")'
-
-# 11. Run the AMR case
+julia --project=. test/ci_amr.jl
 julia --project=. -e 'using Jexpresso; Jexpresso.run_case("CompEuler","theta_amr")'
 ```
 
-**Updating an existing clone** (e.g. you hand-added the fork earlier): force a
-clean re-resolve so the `[sources]` pin and new mesh code are picked up.
-`LocalPreferences.toml` is kept, so the MPI variant stays consistent.
+The [AMR guide](docs/amr_setup.md) describes mesh refinement and restart
+options. For an existing checkout, inspect the active mesh packages with
+`julia --project=. -e 'using Pkg; Pkg.status(["JeGeom", "P4est"]; mode=Pkg.PKGMODE_MANIFEST)'`.
+
+### Curved meshes and GPUs
+
+The [North Atlantic example](problems/ShallowWater/NorthAtlanticReducedGravity20S75N/README.md)
+includes the basin mesh and monthly wind data. Its production settings
+request 40 model years. For a first GPU run, use the short
+[JACC regression](docs/sphere_jacc.md) in a separate Julia environment.
+Use the same JeGeom checkout in both environments. Set `JEGEOM` to the
+absolute path of that checkout before changing directories.
+
+See [shell restart](docs/sphere_restart.md) for changing the MPI size
+and [validation results](docs/src/features/performance.md) for the measured
+configurations and tolerances.
+
+## 8. Build the manual
+
+Run from the Jexpresso root using the same JeGeom checkout as in section 3.
 
 ```bash
-cd Jexpresso
-git pull
-which mpicc                    # must print nothing
-rm -f Manifest.toml            # gitignored; forces a from-scratch resolve
-julia --project=. -e 'ENV["JULIA_PKG_PRECOMPILE_AUTO"]=0; using Pkg; Pkg.instantiate()'
-julia --project=. -e 'using Pkg; Pkg.build("MPI"; verbose=true); Pkg.build("P4est_wrapper"; verbose=true); Pkg.build("GridapP4est"; verbose=true); Pkg.precompile()'
+export JEGEOM_PATH=../JeGeom.jl
+julia --project=docs -e '
+    using Pkg
+    Pkg.develop([PackageSpec(path=abspath(ENV["JEGEOM_PATH"])),
+                 PackageSpec(path=pwd())])
+    Pkg.instantiate()'
+DOCUMENTER_OFFLINE=true julia --project=docs docs/make.jl
 ```
 
-**If `theta_amr` still misbehaves**, the error text tells you which step was
-skipped. In the order they appear during a run:
+Open `docs/build/index.html`. The offline option generates file links,
+skips Git metadata and disables deployment. Dependency installation may
+need network access. Some fonts and scripts load from a CDN.
 
-| Symptom | Cause | Fix |
-|---|---|---|
-| `Segmentation fault: 11` in `_platform_memmove` right after `Done reading … .msh`; `lldb` backtrace is all `dyld` frames | Two MPIs loaded (one system, one JLL) | §7.2 reset recipe; see [FAQ](FAQ.md#amr-case-segfaults-in-_platform_memmove-or-aborts-with-attempting-to-use-an-mpi-routine-before-initializing) |
-| `Attempting to use an MPI routine (internal_Comm_size) before initializing … MPICH` right after `Into p4est_new` | Same: MPI.jl initialised one MPICH, p4est calls another | Same |
-| `ERROR: LoadError: cfunction: closures are not supported on this platform` | Registry `GridapP4est`, not the fork | Steps 4 and 6; see [FAQ](FAQ.md#amr-case-fails-with-cfunction-closures-are-not-supported-on-this-platform) |
-| `could not load library ".../libp4est.4.dylib" … Library not loaded: @rpath/libmpi.12.dylib` | `P4est_jll` resolved to its MPICH build while MPI.jl is on another MPI (typically `OpenMPI_jll`, for which no p4est build exists on Apple Silicon) | §7.2 reset recipe |
-| `AssertionError: A check failed` at `OctreeDistributedDiscreteModels.jl:325` | `Dp != Dc` coarse mesh | Handled by `_flatten_model_to_cell_dim`; see [FAQ](FAQ.md#amr-theta_amr-and-other-lamrlinitial_refine-cases-fails-with-assertionerror-a-check-failed-in-octreedistributeddiscretemodel) |
-
-To read the embedding dimension of the mesh for the last case:
-
-```bash
-julia --project=. -e 'using GridapGmsh; println(typeof(GmshDiscreteModel("./meshes/gmsh_grids/hexa_TFI_10x10.msh")))'
-#    {2,3,...} = Dp=3 (flattened at runtime);  {2,2,...} = already flat
-```
-
-Other macOS stumbles (`dlopen`/`libjansson`, `gethostbyname failed`, hangs at
-`MPI.Init`) are in [FAQ.md](FAQ.md#run).
-
-### 7.2 macOS reset recipe: when AMR breaks with any of the errors above
-
-Not every Mac hits these problems — an install that was done in the right order
-from the start (an iMac set up straight from §7.1, say) never sees them. They
-show up on machines whose MPI binding has been changed over time: a Homebrew
-MPI put on `PATH` in `~/.zshrc`, a `use_system_binary` call made after the
-Manifest was resolved, an experiment with `OpenMPI_jll`, a fork pin added
-after the first `instantiate`. Each leaves one of `MPI`, `P4est_jll`,
-`P4est_wrapper` or `GridapP4est` bound to something different from the others,
-and the symptoms cycle through the table above as you fix them one at a time.
-
-The following sequence resets all of them at once to the one configuration
-verified to work end to end on Apple Silicon (`MPICH_jll` everywhere, patched
-`GridapP4est` fork, no Homebrew MPI involved). It is safe to run whenever a Mac
-AMR build is in doubt, and it takes a few minutes:
-
-```bash
-cd Jexpresso
-which mpicc                                  # must print nothing — otherwise open a shell where no Homebrew MPI is on PATH
-
-# 1. Bind MPI.jl to the bundled MPICH, by name
-rm -f LocalPreferences.toml
-julia --project=. -e 'using MPIPreferences; MPIPreferences.use_jll_binary("MPICH_jll")'
-
-# 2. Throw away everything that could remember a previous binding: the Manifest
-#    (P4est_jll MPI variant) and the precompile caches of the MPI-linked chain
-rm -f Manifest.toml
-rm -rf ~/.julia/compiled/v1.11/P4est_jll ~/.julia/compiled/v1.11/P4est_wrapper ~/.julia/compiled/v1.11/GridapP4est ~/.julia/compiled/v1.11/MPI ~/.julia/compiled/v1.11/Jexpresso
-
-# 3. Fresh resolve with the preference already in place
-julia --project=. -e 'ENV["JULIA_PKG_PRECOMPILE_AUTO"]=0; using Pkg; Pkg.instantiate()'
-julia --project=. -e 'using Pkg; Pkg.status("GridapP4est")'   # fork URL must show; if not, add the [sources] block (§7) and redo from step 2
-
-# 4. Rebuild the MPI-linked chain, then precompile
-julia --project=. -e 'using Pkg; Pkg.build("MPI"; verbose=true); Pkg.build("P4est_wrapper"; verbose=true); Pkg.build("GridapP4est"; verbose=true)'
-julia --project=. -e 'using Pkg; Pkg.precompile()'
-
-# 5. Verify: exactly one libmpi, and it is the MPICH_jll artifact
-DYLD_PRINT_LIBRARIES=1 julia --project=. -e 'using Jexpresso' 2>&1 | grep -i 'libmpi\.'
-#   expect exactly one line: ~/.julia/artifacts/<hash>/lib/libmpi.12.dylib
-
-# 6. Run — the grep should print nothing
-julia --project=. -e 'using Jexpresso; Jexpresso.run_case("CompEuler","theta_amr")' 2>&1 | grep -n -A12 'ERROR'
-```
-
-Adjust the `v1.11` in step 2 to your Julia minor version. After this, parallel
-runs use MPI.jl's launcher (`./jexp_mpich.sh N EQS CASE` or `mpiexec()` from
-`using MPI`), never Homebrew's `mpiexec`.
-
-**Why `MPICH_jll` and not the alternatives.** On Apple Silicon:
-
-- `use_jll_binary("OpenMPI_jll")` binds MPI.jl fine, but there is no
-  OpenMPI-linked `P4est_jll` build for `aarch64-apple-darwin`; the resolver
-  silently hands you the MPICH one and the first AMR call fails with
-  `Library not loaded: @rpath/libmpi.12.dylib`.
-- A system MPI (Homebrew MPICH or OpenMPI, Routes A/B) makes `P4est_jll` pick
-  its matching JLL-built variant, and macOS `dyld` then loads that artifact's
-  `libmpi` *next to* the system one instead of substituting it (Linux dedupes
-  by soname; macOS resolves `@rpath` by path). Result: the segfault or the
-  "MPI routine before initializing" abort. Routes A/B with AMR on macOS
-  therefore require a p4est you build yourself against the system MPI and
-  point `P4est_wrapper` at via `P4EST_ROOT_DIR` — not covered here.
-- The bare `use_jll_binary()` picks `MPItrampoline_jll`, which adds a shim
-  between MPI.jl and MPICH and has also been seen to end up with two copies.
-
-`MPICH_jll`, named explicitly, is the one choice where MPI.jl, `P4est_jll` and
-`P4est_wrapper` all resolve to a single library file with no extra work.
-
-
----
+Edit the [home page](docs/src/index.md), [tutorials](docs/src/tutorials/running-jexpresso.md)
+and [performance results](docs/src/features/performance.md) in `docs/src/`.
+The [build script](docs/make.jl) reads the [AMR](docs/amr_setup.md),
+[restart](docs/sphere_restart.md) and [JACC](docs/sphere_jacc.md) guides
+directly from `docs/`. Check navigation after a build. The example commands
+in the manual do not run as part of the build.
 
 ## Adding your own test cases
 
@@ -820,38 +595,6 @@ See [ADD_A_NEW_TEST.md](ADD_A_NEW_TEST.md).
 
 ## Notes on package versions
 
-Jexpresso pins several packages whose latest versions are incompatible. This
-list is an informational snapshot; the authoritative versions are in
-[`Project.toml`](Project.toml). `GridapP4est` in particular is not plain
-`=0.3.11` but the patched fork via `[sources]` (§7).
-
-```
-[compat]
-BenchmarkTools = "1.8.0"
-CSV = "0.10.16"
-Crayons = "=4.1.1"
-Gridap = "=0.18.12"
-GridapDistributed = "=0.4.7"
-GridapGmsh = "=0.7.2"
-GridapP4est = "=0.3.11"
-JACC = "1.0.0"
-JLD2 = "0.5.15"
-KrylovPreconditioners = "0.3.5"
-LinearOperators = "2.11.0"
-MPI = "=0.20.22"
-MPIPreferences = "=0.1.11"
-ONNXRunTime = "1.3.1"
-PProf = "3.2.0"
-Preferences = "1.5.2"
-PrettyTables = "=2.4.0"
-Profile = "1.11.0"
-QuadGK = "2.11.2"
-Roots = "2.2.13"
-SciMLBase = "2.148.0"
-Serialization = "1.11.0"
-Thermodynamics = "=0.12.7"
-TimerOutputs = "0.5.29"
-TrixiBase = "0.1.8"
-UUIDs = "1.11.0"
-UnicodePlots = "=3.7.2"
-```
+The `[compat]` section of [Project.toml](Project.toml) lists supported
+versions. Run `julia --project=. -e 'using Pkg; Pkg.status()'` to see the
+versions in the active project.

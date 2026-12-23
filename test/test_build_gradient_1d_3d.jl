@@ -2,9 +2,9 @@
 # Run from the repository root with:
 #   julia --project=. test/test_build_gradient_1d_3d.jl
 
-using Test, Jexpresso, MPI, PartitionedArrays
+using Test, Jexpresso, MPI
 
-MPI.Init()
+MPI.Initialized() || MPI.Init()
 const COMM = MPI.COMM_WORLD
 const RANK = MPI.Comm_rank(COMM)
 const PROJECT_ROOT = normpath(joinpath(@__DIR__, ".."))
@@ -100,7 +100,7 @@ function compare_gradient(sem, dimension)
     return errors
 end
 
-with_mpi() do distribute
+let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
     @testset "1D build_gradient against analytic polynomials" begin
         sem = setup_sem(distribute, RANK; nsd=1, read_gmsh=false)
         errors = compare_gradient(sem, 1)

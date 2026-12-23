@@ -352,6 +352,10 @@ function _sphere_dsgs_norms!(ds::St_sphere_dsgs{TF}, q, qe, M, gip2owner, rank::
     if ds.lglobal && MPI.Comm_size(comm) > 1
         b = TF[dφ, dm]; MPI.Allreduce!(b, MPI.MAX, comm); dφ, dm = b[1], b[2]
     end
+    _sphere_dsgs_denominators!(ds, φ̄, dφ, dm)
+end
+
+function _sphere_dsgs_denominators!(ds::St_sphere_dsgs{TF}, φ̄, dφ, dm) where {TF}
     φs  = max(φ̄, ds.φwet)
     rel = TF(1.0e-3)
     ds.nφ = _dsgs_denom(dφ, rel*φs) + TF(1.0e-16)
@@ -364,9 +368,6 @@ end
 # kernel on a due call, after the element's divergence and before its
 # viscous term.
 @inline function _sphere_dsgs_element!(ds::St_sphere_dsgs{TF}, iel::Int, q, qe, connijk, ngl::Int) where {TF}
-    hold   = ds.nhist < ds.hold
-    i2h    = one(TF)/ds.h
-    w1 = TF(1.5)*i2h; w2 = -TF(2)*i2h; w3 = TF(0.5)*i2h
     φwet = ds.φwet
     nφ = ds.nφ; nm = ds.nm
     @inbounds if ds.lelement
@@ -391,6 +392,27 @@ end
         nφ = _dsgs_denom(dφ, rel*φs) + TF(1.0e-16)
         nm = _dsgs_denom(dm, rel*φs*sqrt(φs)) + TF(1.0e-16)
     end
+    ν, νres, νcap, ratio = _sphere_dsgs_coefficient(ds, iel, q, connijk, ngl, nφ, nm)
+    if ν > ds.μstab[iel]
+        _dsgs_stab_report(ν, ds.μstab[iel], νcap)
+        ν = ds.μstab[iel]
+        ds.nstab += 1
+    end
+    ds.ν[iel] = ν
+    # diagnostics
+    ds.νmax = max(ds.νmax, ν); ds.rmax = max(ds.rmax, ratio); ds.νsum += ν
+    νres >= νcap && νcap > zero(TF) && (ds.ncap += 1)
+    ds.nel += 1
+    _dsgs_record!(ratio, ν)
+    return ν
+end
+
+# Shared by the CPU element loop and the JACC element kernel.
+@inline function _sphere_dsgs_coefficient(ds, iel, q, connijk, ngl, nφ::TF, nm) where {TF}
+    hold   = ds.nhist < ds.hold
+    i2h    = one(TF)/ds.h
+    w1 = TF(1.5)*i2h; w2 = -TF(2)*i2h; w3 = TF(0.5)*i2h
+    φwet = ds.φwet
     ratio = zero(TF); λ = zero(TF)
     @inbounds for j = 1:ngl, i = 1:ngl
         ip = connijk[iel,i,j]
@@ -421,28 +443,18 @@ end
     νcap = ds.Cmax*Δ*λ
     ν    = max(zero(TF), min(νcap, νres))
     ds.Cmin > zero(TF) && (ν = max(ν, ds.Cmin*Δ*λ))
-    if ν > ds.μstab[iel]
-        _dsgs_stab_report(ν, ds.μstab[iel], νcap)
-        ν = ds.μstab[iel]
-        ds.nstab += 1
-    end
-    ds.ν[iel] = ν
-    # diagnostics
-    ds.νmax = max(ds.νmax, ν); ds.rmax = max(ds.rmax, ratio); ds.νsum += ν
-    νres >= νcap && νcap > zero(TF) && (ds.ncap += 1)
-    ds.nel += 1
-    _dsgs_record!(ratio, ν)
-    return ν
+    return ν, νres, νcap, ratio
 end
 
-# Nodal field for output: the largest ν_e of this rank's elements at a node.
+# Nodal output uses the largest incident element coefficient across partitions.
 sphere_dsgs_nodal!(::Nothing, args...) = nothing
-function sphere_dsgs_nodal!(ds::St_sphere_dsgs{TF}, connijk, nelem::Int, ngl::Int) where {TF}
+function sphere_dsgs_nodal!(ds::St_sphere_dsgs{TF}, connijk, nelem::Int, ngl::Int, dss1=nothing) where {TF}
     fill!(ds.νnode, zero(TF))
     @inbounds for iel = 1:nelem, j = 1:ngl, i = 1:ngl
         ip = connijk[iel,i,j]
         ds.νnode[ip] = max(ds.νnode[ip], ds.ν[iel])
     end
+    dss1 === nothing || assemble_mpi!(ds.νnode, dss1; operator=max)
     return ds.νnode
 end
 

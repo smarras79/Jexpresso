@@ -4,6 +4,10 @@ function user_inputs()
     year = 360.0 * day # seconds in a 360-day model year
     lvl = 0 #initial mesh refinement. lvl=1 means it will be split once. etc.
     
+    adaptive = false
+    max_level = lvl + 1
+    dt = 500.0 / 2^(adaptive ? max_level : lvl)
+
     inputs = Dict(
         #-----------------------------------------------------------------------
         # NorthAtlanticReducedGravity20S75N: one-active-layer, nonlinear
@@ -27,10 +31,10 @@ function user_inputs()
         :ode_solver           => SSPRK54(),
         :lcfl_dt              => false,
         :cfl                  => 0.5,
-        :Δt                   => 500.0/lvl^2,
+        :Δt                   => dt,
         :tinit                => 0.0,
         :tend                 => 40.0 * year,
-        :max_steps            => 2_073_600,
+        :max_steps            => ceil(Int, 40.0 * year / dt),
         :ndiagnostics_outputs => 960,
         :ndiagnostics_prints  => 200,
         :lmin_h_diagnostic    => true,
@@ -62,13 +66,15 @@ function user_inputs()
         # Spherical-shell geometry and solid basin walls.
         #-----------------------------------------------------------------------
         :lspherical_shell      => true,
+        :ljacc                 => false,  # one GPU per MPI rank on fixed or adaptive meshes
         :sphere_radius         => 6.37122e6,
         :lproject_to_sphere    => true,
         :cubed_sphere_map      => :none,
         :sphere_metrics        => :curl_invariant,
         :llagrange_projection  => true,
         :lcheck_grid           => true,
-        :lstop_on_bad_grid     => false, # M4 assumes a full sphere, not this basin
+        :lstop_on_bad_grid     => true,
+        :sphere_area           => 5.773921523901833e13, # m², great-circle edges and 75°N arc
         :lsphere_walls         => true,
         :sphere_wall_normals   => :consistent,
         # The northern wall of this mesh is the 75N parallel. Snap its
@@ -124,6 +130,10 @@ function user_inputs()
         #---------------------------------------------------------------------------
         :linitial_refine     => lvl>0,
         :init_refine_lvl     => lvl,
+        :lamr                => adaptive,
+        :amr_max_level       => max_level,
+        :amr_freq            => 100,
+        :amr_depth_range     => 1.0,  # refine at this depth range (m)
         #-----------------------------------------------------------------------
         # Output.
         #-----------------------------------------------------------------------

@@ -15,6 +15,249 @@ mutable struct LegendrePoly
     p00_2::Float64 # Second derivative of p00
 end
 
+# Write a value to every local copy of a global point (periodic duplicates chain).
+@inline function _nc_assign_ip!(M, ip0, val, ip_dup_next)
+    ip = ip0
+    while true
+        M[ip] = val
+        ip = ip_dup_next[ip]
+        (ip == 0 || ip == ip0) && break
+    end
+    return nothing
+end
+
+@inline function _nc_assign_gip!(M, gip, val, gip2ip, ip_dup_next)
+    _nc_assign_ip!(M, gip2ip[gip], val, ip_dup_next)
+    return nothing
+end
+
+mutable struct _NcfSyncPlan
+    ns::Int
+    ips::Vector{Int}
+    write::BitVector
+    gips::Vector{Int}
+    send_slots::Vector{Int}
+    send_counts::Vector{Int32}
+    recv_counts::Vector{Int32}
+    recv_dest::Vector{Int}
+    nf::Int
+    vals::Vector{Float64}
+    sendv::Vector{Float64}
+    recvv::Vector{Float64}
+    backv::Vector{Float64}
+    chosen::Vector{Int}
+    sc::Vector{Int32}
+    rc::Vector{Int32}
+end
+
+function _ensure_ncf_sync_plan!(mesh)::_NcfSyncPlan
+    mesh.ncf_sync !== nothing && return mesh.ncf_sync
+    comm = get_mpi_comm()
+    np = MPI.Comm_size(comm)
+    rank = MPI.Comm_rank(comm)
+    if np <= 1
+        mesh.ncf_sync = _NcfSyncPlan(0, Int[], BitVector(), Int[], Int[],
+                                     Int32[], Int32[], Int[],
+                                     0, Float64[], Float64[], Float64[],
+                                     Float64[], Int[], Int32[], Int32[])
+        return mesh.ncf_sync::_NcfSyncPlan
+    end
+    write_gips = Set{Int}()
+    for arr in (mesh.IPc_list, mesh.IPc_list_pg)
+        if arr isa AbstractMatrix && size(arr, 2) > 0
+            for j = 1:size(arr, 2), i = 1:size(arr, 1)
+                ip = Int(arr[i, j])
+                ip >= 1 && push!(write_gips, Int(mesh.ip2gip[ip]))
+            end
+        end
+    end
+    parts = MPI.gather(collect(write_gips), comm; root = 0)
+    allg = rank == 0 ? reduce(vcat, parts; init = Int[]) : Int[]
+    allg = MPI.bcast(allg, 0, comm)
+    T = Set{Int}(allg)
+    ips0 = Int[]; gips0 = Int[]; owners0 = Int[]; write0 = BitVector()
+    seen = Set{Int}()
+    for ip = 1:Int(mesh.npoin)
+        g = Int(mesh.ip2gip[ip])
+        (g in T && !(g in seen)) || continue
+        push!(seen, g)
+        push!(ips0, ip); push!(gips0, g)
+        push!(owners0, Int(mesh.gip2owner[ip]))
+        push!(write0, g in write_gips)
+    end
+    # First exchange: owners learn which of their gips are shared with other ranks.
+    groups0 = [Int[] for _ = 1:np]
+    for j = 1:length(ips0)
+        o = owners0[j]
+        o != rank && push!(groups0[o + 1], j)
+    end
+    sc0 = Vector{Int32}(undef, np)
+    send_g0 = Int64[]
+    for o = 1:np
+        sc0[o] = Int32(length(groups0[o]))
+        for j in groups0[o]
+            push!(send_g0, gips0[j])
+        end
+    end
+    rc0 = MPI.Alltoall(MPI.UBuffer(sc0, 1), comm)
+    recv_g0 = Vector{Int64}(undef, sum(rc0))
+    MPI.Alltoallv!(MPI.VBuffer(send_g0, sc0), MPI.VBuffer(recv_g0, rc0), comm)
+    shared_on_owner = Set{Int}(Int(g) for g in recv_g0)
+    keep = [owners0[j] != rank ||
+            (owners0[j] == rank && (gips0[j] in shared_on_owner))
+            for j = 1:length(ips0)]
+    ips = ips0[keep]; gips = gips0[keep]
+    owners = owners0[keep]; write = write0[keep]
+    ns = length(ips)
+    send_groups = [Int[] for _ = 1:np]
+    for j = 1:ns
+        o = owners[j]
+        o != rank && push!(send_groups[o + 1], j)
+    end
+    send_slots = Int[]
+    send_counts = Vector{Int32}(undef, np)
+    for o = 1:np
+        append!(send_slots, send_groups[o])
+        send_counts[o] = Int32(length(send_groups[o]))
+    end
+    recv_counts = MPI.Alltoall(MPI.UBuffer(send_counts, 1), comm)
+    send_gip = Int64[gips[j] for j in send_slots]
+    recv_gip = Vector{Int64}(undef, sum(recv_counts))
+    MPI.Alltoallv!(MPI.VBuffer(send_gip, send_counts),
+                   MPI.VBuffer(recv_gip, recv_counts), comm)
+    slot_of = Dict{Int,Int}(gips[j] => j for j = 1:ns)
+    recv_dest = Vector{Int}(undef, length(recv_gip))
+    for (k, g) in enumerate(recv_gip)
+        j = get(slot_of, Int(g), 0)
+        j == 0 && error("NCF sync: owner missing gip $(g)")
+        recv_dest[k] = j
+    end
+    mesh.ncf_sync = _NcfSyncPlan(ns, ips, write, gips, send_slots,
+                                 send_counts, recv_counts, recv_dest,
+                                 0, Float64[], Float64[], Float64[],
+                                 Float64[], Int[], Int32[], Int32[])
+    return mesh.ncf_sync::_NcfSyncPlan
+end
+
+function _nc_sync_buffers!(plan::_NcfSyncPlan, nf::Int)
+    if plan.nf != nf
+        ns = plan.ns
+        plan.nf = nf
+        plan.vals = Vector{Float64}(undef, ns * nf)
+        plan.sendv = Vector{Float64}(undef, length(plan.send_slots) * nf)
+        plan.recvv = Vector{Float64}(undef, sum(plan.recv_counts) * nf)
+        plan.backv = Vector{Float64}(undef, length(plan.recv_dest) * nf)
+        plan.chosen = Vector{Int}(undef, ns)
+        np = MPI.Comm_size(get_mpi_comm())
+        resize!(plan.sc, np)
+        resize!(plan.rc, np)
+        for i = 1:np
+            plan.sc[i] = Int32(plan.send_counts[i] * nf)
+            plan.rc[i] = Int32(plan.recv_counts[i] * nf)
+        end
+    end
+    return nothing
+end
+
+function _nc_sync_ncf!(a, mesh)
+    plan = _ensure_ncf_sync_plan!(mesh)::_NcfSyncPlan
+    comm = get_mpi_comm()
+    np = MPI.Comm_size(comm)
+    np <= 1 && return nothing
+    ismat = ndims(a) == 2
+    nf = ismat ? size(a, 2) : 1
+    _nc_sync_buffers!(plan, nf)
+    ns = plan.ns
+    rank = MPI.Comm_rank(comm)
+    vals = plan.vals
+    for j = 1:ns
+        base = (j - 1) * nf
+        if plan.write[j]
+            ip = plan.ips[j]
+            for f = 1:nf
+                vals[base + f] = ismat ? Float64(a[ip, f]) : Float64(a[ip])
+            end
+        else
+            for f = 1:nf
+                vals[base + f] = NaN
+            end
+        end
+    end
+    sendv = plan.sendv
+    for (k, j) in enumerate(plan.send_slots)
+        src = (j - 1) * nf
+        dst = (k - 1) * nf
+        for f = 1:nf
+            sendv[dst + f] = vals[src + f]
+        end
+    end
+    sc = plan.sc
+    rc = plan.rc
+    recvv = plan.recvv
+    MPI.Alltoallv!(MPI.VBuffer(sendv, sc), MPI.VBuffer(recvv, rc), comm)
+    chosen = plan.chosen
+    fill!(chosen, typemax(Int))
+    for j = 1:ns
+        if plan.write[j]
+            chosen[j] = rank
+        end
+    end
+    k = 1
+    for src_rank = 0:np-1
+        nc = Int(plan.recv_counts[src_rank + 1])
+        for _ = 1:nc
+            ub = (k - 1) * nf
+            j = plan.recv_dest[k]
+            k += 1
+            if !isnan(recvv[ub + 1]) && src_rank < chosen[j]
+                chosen[j] = src_rank
+                vb = (j - 1) * nf
+                for f = 1:nf
+                    vals[vb + f] = recvv[ub + f]
+                end
+            end
+        end
+    end
+    backv = plan.backv
+    for (k, j) in enumerate(plan.recv_dest)
+        src = (j - 1) * nf
+        dst = (k - 1) * nf
+        for f = 1:nf
+            backv[dst + f] = vals[src + f]
+        end
+    end
+    back_recv = plan.sendv
+    MPI.Alltoallv!(MPI.VBuffer(backv, rc), MPI.VBuffer(back_recv, sc), comm)
+    for (k, j) in enumerate(plan.send_slots)
+        src = (k - 1) * nf
+        dst = (j - 1) * nf
+        for f = 1:nf
+            vals[dst + f] = back_recv[src + f]
+        end
+    end
+    for j = 1:ns
+        base = (j - 1) * nf
+        ip0 = plan.ips[j]
+        for f = 1:nf
+            v = vals[base + f]
+            if isnan(v)
+                v = ismat ? Float64(a[ip0, f]) : Float64(a[ip0])
+            end
+            if ismat
+                ip = ip0
+                while true
+                    a[ip, f] = v
+                    ip = mesh.ip_dup_next[ip]
+                    (ip == 0 || ip == ip0) && break
+                end
+            else
+                _nc_assign_ip!(a, ip0, v, mesh.ip_dup_next)
+            end
+        end
+    end
+    return nothing
+end
+
 # Function to construct the Legendre polynomial and its derivatives
 function legendre_poly_loc(n::Int, x::Float64)::LegendrePoly
     # Initialize all polynomials and their derivatives
@@ -718,686 +961,6 @@ end
 
 
 
-const get_d_to_face_to_parent_face = Gridap.Adaptivity.get_d_to_face_to_parent_face
-
-
-function mod_mesh_adaptive!(partitioned_model_coarse, ref_coarse_flags, omesh, mesh::St_mesh, inputs, nparts, distribute)
-
-    # determine backend
-    backend = CPU()
-    comm = get_mpi_comm()
-    rank = MPI.Comm_rank(comm)
-    
-    #
-    # Read GMSH grid from file
-    #      
-    parts  = distribute(LinearIndices((nparts,)))
-    mesh.parts = distribute(LinearIndices((nparts,)))
-    mesh.nparts = nparts
-    ladpative = 1
-    if ladpative == 0
-        gmodel = GmshDiscreteModel(inputs[:gmsh_filename], renumber=true)
-        partitioned_model = GmshDiscreteModel(parts, inputs[:gmsh_filename], renumber=true)
-    elseif ladpative == 1
-        # ref_coarse_flags=map(parts,partition(get_cell_gids(partitioned_model_coarse.dmodel))) do rank,indices
-        #     flags=zeros(Cint,length(indices))
-        #     flags.=nothing_flag
-        #     if rank == 3
-        #         flags .= refine_flag
-        #     end
-        #     flags
-        # end
-        partitioned_model,glue_adapt=Gridap.Adaptivity.adapt(partitioned_model_coarse,ref_coarse_flags);
-    end
-
-
-
-    cell_gids = local_views(partition(get_cell_gids(partitioned_model))).item_ref[]
-    dmodel = local_views(partitioned_model.dmodel.models).item_ref[]
-    model  = DiscreteModelPortion(dmodel, own_to_local(cell_gids))
-    topology      = get_grid_topology(model)
-    gtopology      = get_grid_topology(model)
-    mesh.nsd      = num_cell_dims(model)
-    
-    POIN_flg = 0
-    EDGE_flg = 1
-    FACE_flg = 2
-    ELEM_flg = 3
-    
-    if mesh.nsd == 3
-        mesh.SD = NSD_3D()
-
-        mesh.NNODES_EL  = 8
-        mesh.NEDGES_EL  = 12
-        mesh.NFACES_EL  = 6
-        mesh.EDGE_NODES = 2
-        mesh.FACE_NODES = 4
-    elseif mesh.nsd == 2
-
-        mesh.SD = NSD_2D()
-        ELEM_flg = FACE_flg
-        
-        mesh.NNODES_EL  = 4
-        mesh.NEDGES_EL  = 4
-        mesh.NFACES_EL  = 1
-        mesh.EDGE_NODES = 2
-        mesh.FACE_NODES = 4
-    elseif mesh.nsd == 1
-        mesh.SD = NSD_1D()
-
-        mesh.NNODES_EL  = 2
-        mesh.NEDGES_EL  = 1
-        mesh.NFACES_EL  = 0
-        mesh.EDGE_NODES = 2
-        mesh.FACE_NODES = 0
-    else
-        error( " WRONG NSD: This is not theoretical physics: we only handle 1, 2, or 3 dimensions!")
-    end
-    
-    vtk_directory = "./refine/" 
-    writevtk(partitioned_model, vtk_directory)
-    
-
-    p2pp = Geometry.get_face_to_parent_face(model,0)
-
-    pgids = local_views(partition(get_face_gids(partitioned_model,POIN_flg))).item_ref[]
-    edgids = local_views(partition(get_face_gids(partitioned_model,EDGE_flg))).item_ref[]
-    fgids = local_views(partition(get_face_gids(partitioned_model,FACE_flg))).item_ref[]
-    elgids = local_views(partition(get_face_gids(partitioned_model,ELEM_flg))).item_ref[]
-    point2ppoint = local_to_global(pgids)[p2pp]
-    edge2pedge = local_to_global(edgids)
-    face2pface = local_to_global(fgids)
-    elm2pelm = local_to_global(elgids)
-
-
-    mesh.gnpoin_linear = num_faces(partitioned_model.dmodel,POIN_flg)    
-    mesh.gnpoin        = mesh.gnpoin_linear         #This will be updated for the high order grid
-    mesh.gnedges       = num_faces(partitioned_model,EDGE_flg)
-    mesh.gnfaces       = num_faces(partitioned_model,FACE_flg)   
-    mesh.gnelem        = num_faces(partitioned_model,ELEM_flg)
-
-
-    mesh.npoin_linear = num_faces(model,POIN_flg)    
-    mesh.npoin        = mesh.npoin_linear         #This will be updated for the high order grid
-    mesh.nedges       = num_faces(model,EDGE_flg)
-    mesh.nfaces       = num_faces(model,FACE_flg)   
-    mesh.nelem        = num_faces(model,ELEM_flg)
-
-
-    
-    if (ladpative == 1)
-        mesh.nelem_bdy    = length(get_boundary_cells(model,mesh.nsd))
-        mesh.nfaces_bdy   = length(get_boundary_faces(model,mesh.nsd,FACE_flg))
-        mesh.nedges_bdy   = length(get_boundary_faces(model,mesh.nsd,EDGE_flg))
-    else 
-        mesh.nelem_bdy    = count(get_isboundary_face(topology,mesh.nsd))
-        mesh.nfaces_bdy   = count(get_isboundary_face(topology,mesh.nsd-1))
-        mesh.nedges_bdy   = count(get_isboundary_face(topology,mesh.nsd-2))
-    end
-    mesh.nelem_int    = mesh.nelem - mesh.nelem_bdy
-    mesh.nfaces_int   = mesh.nfaces - mesh.nfaces_bdy
-    mesh.nedges_int   = mesh.nedges - mesh.nedges_bdy
-
-    #get_isboundary_face(topology,mesh.nsd-1)
-    println(" # GMSH LINEAR GRID PROPERTIES")
-    println(" # N. Global points         : ", mesh.gnpoin_linear)
-    println(" # N. Global elements       : ", mesh.gnelem)
-    println(" # N. Global edges          : ", mesh.gnedges)
-    println(" # N. Global faces          : ", mesh.gnfaces)    
-    println(" # N. points         : ", mesh.npoin_linear)
-    println(" # N. elements       : ", mesh.nelem)
-    println(" # N. edges          : ", mesh.nedges)
-    println(" # N. faces          : ", mesh.nfaces)    
-    println(" # N. internal elem  : ", mesh.nelem_int)
-    println(" # N. internal edges : ", mesh.nedges_int) 
-    println(" # N. internal faces : ", mesh.nfaces_int)    
-    println(" # N. boundary elem  : ", mesh.nelem_bdy)
-    println(" # N. boundary edges : ", mesh.nedges_bdy)
-    println(" # N. boundary faces : ", mesh.nfaces_bdy)
-    println(" # GMSH LINEAR GRID PROPERTIES ...................... END")
-    
-    ngl                     = mesh.nop + 1
-    tot_linear_poin         = mesh.npoin_linear
-    
-    tot_edges_internal_nodes = mesh.nedges*(ngl-2)
-    tot_faces_internal_nodes = mesh.nfaces*(ngl-2)*(ngl-2)
-    tot_vol_internal_nodes   = mesh.nelem*(ngl-2)^(mesh.nsd)
-    
-    el_edges_internal_nodes = mesh.NEDGES_EL*(ngl-2)
-    el_faces_internal_nodes = mesh.NFACES_EL*(ngl-2)*(ngl-2)
-    el_vol_internal_nodes   = (ngl-2)^(mesh.nsd)
-    
-    #Update number of grid points from linear count to total high-order points
-    mesh.npoin = tot_linear_poin + tot_edges_internal_nodes + tot_faces_internal_nodes + (mesh.nsd - 2)*tot_vol_internal_nodes
-    
-    if (mesh.nop > 1)
-        println(" # GMSH HIGH-ORDER GRID PROPERTIES")
-        println(" # N. edges internal points   : ", tot_edges_internal_nodes)
-        println(" # N. faces internal points   : ", tot_faces_internal_nodes)
-        println(" # N. volumes internal points : ", tot_vol_internal_nodes)
-        println(" # N. total high order points : ", mesh.npoin)
-        println(" # GMSH HIGH-ORDER GRID PROPERTIES ...................... END")
-    end
-    
-    #
-    # Resize as needed
-    #
-    # These three lines used to REBIND mesh.x/y/z to fresh arrays after npoin
-    # changed. coords is one array, so the equivalent is one reallocation --
-    # and it must stay three rows, which is what every consumer now indexes.
-    mesh.coords = KernelAbstractions.zeros(backend, TFloat, 3, Int64(mesh.npoin))
-
-    mesh.ip2gip = KernelAbstractions.zeros(backend, TInt, Int64(mesh.npoin))
-    mesh.gip2owner = KernelAbstractions.ones(backend, TInt, Int64(mesh.npoin))*local_views(parts).item_ref[]
-    
-    
-    mesh.conn_edge_el = KernelAbstractions.zeros(backend, TInt, 2, Int64(mesh.NEDGES_EL), Int64(mesh.nelem))    
-    mesh.conn_face_el = KernelAbstractions.zeros(backend, TInt,  4, Int64(mesh.NFACES_EL), Int64(mesh.nelem))  
-    mesh.bdy_edge_in_elem = KernelAbstractions.zeros(backend, TInt,  Int64(mesh.nedges_bdy))  
-    mesh.poin_in_edge = KernelAbstractions.zeros(backend, TInt,  Int64(mesh.nedges), Int64(mesh.ngl))
-    mesh.poin_in_bdy_edge = KernelAbstractions.zeros(backend, TInt,  Int64(mesh.nedges_bdy), Int64(mesh.ngl))
-    
-    mesh.poin_in_face     = KernelAbstractions.zeros(backend, TInt,  Int64(mesh.nfaces), Int64(mesh.ngl), Int64(mesh.ngl))
-    mesh.edge_type        = Array{Union{Nothing, String}}(nothing, Int64(mesh.nedges))
-    mesh.bdy_edge_type    = Array{Union{Nothing, String}}(nothing, Int64(mesh.nedges_bdy))
-    mesh.bdy_edge_type_id = KernelAbstractions.zeros(backend, TInt,  Int64(mesh.nedges_bdy))  
-    
-    if mesh.nsd > 2
-        mesh.poin_in_bdy_face = KernelAbstractions.zeros(backend, TInt, Int64(mesh.nfaces_bdy), Int64(mesh.ngl), Int64(mesh.ngl))
-        mesh.face_type = Array{Union{Nothing, String}}(nothing, Int64(mesh.nfaces))
-        mesh.bdy_face_type = Array{Union{Nothing, String}}(nothing, Int64(mesh.nfaces_bdy))
-        mesh.bdy_face_in_elem = KernelAbstractions.zeros(backend, TInt,  Int64(mesh.nfaces_bdy))
-    end
-    mesh.npoin_el         = mesh.NNODES_EL + el_edges_internal_nodes + el_faces_internal_nodes + (mesh.nsd - 2)*el_vol_internal_nodes
-    mesh.conn = KernelAbstractions.zeros(backend,TInt, Int64(mesh.nelem), Int64(mesh.npoin_el))
-    
-    #
-    # Connectivity matrices
-    #
-    mesh.cell_node_ids     = get_cell_node_ids(get_grid(model))
-    mesh.conn_unique_faces = get_face_nodes(model, FACE_flg) #faces --> 4 nodes
-    mesh.conn_unique_edges = get_face_nodes(model, EDGE_flg) #edges --> 2 nodes
-
-    mesh.cell_edge_ids     = get_faces(topology, mesh.nsd, 1) #edge map from local to global numbering i.e. iedge_g = cell_edge_ids[1:NELEM][1:NEDGES_EL]
-    mesh.cell_face_ids     = get_faces(topology, mesh.nsd, mesh.nsd-1) #face map from local to global numbering i.e. iface_g = cell_face_ids[1:NELEM][1:NFACE_EL]
-    mesh.face_edge_ids     = get_faces(topology,mesh.nsd-1, 1)
-    mesh.edge_g_color::Array{Int64, 1} = zeros(Int64, mesh.nedges)
-    # @info rank,node_global
-
-    #
-    # element refinement level
-    #
-    mesh.ad_lvl = KernelAbstractions.zeros(backend, TInt, Int64(mesh.nelem))
-
-    glue = local_views(glue_adapt).item_ref[]
-    r_c_flags = local_views(ref_coarse_flags).item_ref[]
-    for i = 1:omesh.nelem
-        elem_idx = glue.o2n_faces_map[i]
-        for j in elem_idx
-            mesh.ad_lvl[j] = omesh.ad_lvl[i]
-            if r_c_flags[i] == 1
-                mesh.ad_lvl[j] += 1
-            elseif r_c_flags[i] == 2
-                mesh.ad_lvl[j] -= 1
-            end
-        end
-    end
-    # @info rank, mesh.ad_lvl
-
-
-    if (mesh.nsd == 1)
-        nothing
-    elseif (mesh.nsd == 2)
-    
-        mesh.connijk = KernelAbstractions.zeros(backend, TInt, Int64(mesh.nelem), Int64(mesh.ngl), Int64(mesh.ngl),1)
-    
-        # PERF: cache cell_node_ids Table row (8 accesses per element).
-        _cache_node_ids = array_cache(mesh.cell_node_ids)
-        for iel = 1:mesh.nelem
-            node_ids = getindex!(_cache_node_ids, mesh.cell_node_ids, iel)
-            mesh.conn[iel, 1] = node_ids[1]
-            mesh.conn[iel, 2] = node_ids[2]
-            mesh.conn[iel, 3] = node_ids[4]
-            mesh.conn[iel, 4] = node_ids[3]
-
-            #
-            # 3-----4
-            # |     |
-            # |     |
-            # 1-----2
-            #
-            mesh.connijk[iel, 1,      1] = node_ids[2]
-            mesh.connijk[iel, 1,    ngl] = node_ids[1]
-            mesh.connijk[iel, ngl,  ngl] = node_ids[3]
-            mesh.connijk[iel, ngl,    1] = node_ids[4]
-
-            # @printf(" [1,1] [ngl, 1] [1, ngl] [ngl, ngl] %d %d %d %d\n", mesh.connijk[iel, 1, 1], mesh.connijk[iel, ngl, 1] , mesh.connijk[iel, 1,ngl], mesh.connijk[iel, ngl, ngl] )
-        end
-        #
-        # Fill in elements dictionary needed by NodeOrdering.jl
-        #
-        elements = Dict(
-            kk => mesh.conn[kk, 1:4]
-            for kk = 1:mesh.nelem)
-        element_types = Dict(
-            kk => :Quad4
-            for kk = 1:mesh.nelem)
-        
-        #
-        # Rewrite coordinates in RCM order:
-        #
-        # filename = "./COORDS_LO_" + rank + ".dat" 
-        open("./COORDS_LO_$rank.dat", "w") do f
-            # PERF: hoist Gridap accessor once instead of per-node.
-            node_coords = get_node_coordinates(get_grid(model))
-            for ip = 1:mesh.npoin_linear
-
-                mesh.coords[1,ip] = node_coords[ip][1]
-                mesh.coords[2,ip] = node_coords[ip][2]
-
-                mesh.ip2gip[ip] = point2ppoint[ip]
-                # mesh.gip2owner[ip] = 1
-                @printf(f, " %.6f %.6f 0.000000 %d %d\n", mesh.coords[1,ip],  mesh.coords[2,ip], ip, point2ppoint[ip])
-            end
-        end #f
-
-    elseif (mesh.nsd == 3)
-        
-        mesh.connijk = KernelAbstractions.zeros(backend, TInt, Int64(mesh.nelem), Int64(mesh.ngl), Int64(mesh.ngl), Int64(mesh.ngl))
-        mesh.conn_edgesijk = KernelAbstractions.zeros(backend, TInt, Int64(mesh.nelem), Int64(mesh.NEDGES_EL))
-
-        # PERF: cache cell_node_ids Table row (16 accesses per element).
-        _cache_node_ids = array_cache(mesh.cell_node_ids)
-        for iel = 1:mesh.nelem
-            node_ids = getindex!(_cache_node_ids, mesh.cell_node_ids, iel)
-            #CGNS numbering: OK ref: HEXA...
-            mesh.conn[iel, 1] = node_ids[1]#9
-            mesh.conn[iel, 2] = node_ids[5]#11
-            mesh.conn[iel, 3] = node_ids[6]#6
-            mesh.conn[iel, 4] = node_ids[2]#1
-            mesh.conn[iel, 5] = node_ids[3]#10
-            mesh.conn[iel, 6] = node_ids[7]#12
-            mesh.conn[iel, 7] = node_ids[8]#5
-            mesh.conn[iel, 8] = node_ids[4]#4
-
-            #OK
-            mesh.connijk[iel, 1, 1, 1]       = node_ids[2]
-            mesh.connijk[iel, ngl, 1, 1]     = node_ids[1]
-            mesh.connijk[iel, ngl, ngl, 1]   = node_ids[5]
-            mesh.connijk[iel, 1, ngl, 1]     = node_ids[6]
-            mesh.connijk[iel, 1, 1, ngl]     = node_ids[4]
-            mesh.connijk[iel, ngl, 1, ngl]   = node_ids[3]
-            mesh.connijk[iel, ngl, ngl, ngl] = node_ids[7]
-            mesh.connijk[iel, 1, ngl, ngl]   = node_ids[8]
-
-        end
-        
-        #
-        # Fill in elements dictionary needed by NodeOrdering.jl
-        #
-        elements = Dict(
-            kk => mesh.conn[kk, 1:8]
-            for kk = 1:mesh.nelem)
-        element_types = Dict(
-            kk => :Hexa8
-            for kk = 1:mesh.nelem)
-        
-        #
-        #Use NodeNumbering.jl
-        #
-        #adjacency = create_adjacency_graph(elements, element_types)
-        #degrees = node_degrees(adjacency)
-        #neworder = RCM(adjacency, degrees, tot_linear_poin, tot_linear_poin)
-        #finalorder = renumbering(neworder)
-        #RCM_adjacency = create_RCM_adjacency(adjacency, finalorder)
-        #newmatrix = adjacency_visualization(RCM_adjacency)
-        #display(UnicodePlots.heatmap(newmatrix))
-        
-        
-        #
-        # Rewrite coordinates in RCM order:
-        #
-        open("./COORDS_LO_$rank.dat", "w") do f
-            #open("./COORDS_LO.dat", "w") do f
-            # PERF: hoist Gridap accessor once instead of per-node.
-            node_coords = get_node_coordinates(get_grid(model))
-            for ip = 1:mesh.npoin_linear
-                mesh.coords[1,ip] = node_coords[ip][1]
-                mesh.coords[2,ip] = node_coords[ip][2]
-                mesh.coords[3,ip] = node_coords[ip][3]
-                mesh.ip2gip[ip] = point2ppoint[ip]
-                # mesh.gip2owner[ip] = 1
-                @printf(f, " %.6f %.6f %.6f %d %d\n", mesh.coords[1,ip],  mesh.coords[2,ip], mesh.coords[3,ip], ip, point2ppoint[ip])
-            end
-        end #f
-    end
-
-
-    #
-    # Add high-order points to edges, faces, and elements (volumes)
-    #
-    # initialize LGL struct and buyild Gauss-Lobatto-xxx points
-    lgl = basis_structs_ξ_ω!(inputs[:interpolation_nodes], mesh.nop, backend)
-
-    println(" # POPULATE GRID with SPECTRAL NODES ............................ ")
-    #
-    # Edges
-    #
-    populate_conn_edge_el!(mesh, mesh.SD)
-    add_high_order_nodes_edges!(mesh, lgl, mesh.SD, backend, edge2pedge)
-
-    #
-    # Faces
-    #
-    populate_conn_face_el!(mesh, mesh.SD)
-    add_high_order_nodes_faces!(mesh, lgl, mesh.SD, face2pface)
-
-    #
-    # Volume
-    #
-    # NOTICE: in 2D we consider only edges. faces are the elements.
-    #         
-    add_high_order_nodes_volumes!(mesh, lgl, mesh.SD, elm2pelm)
-
-    mesh.gnpoin = MPI.Allreduce(maximum(mesh.ip2gip), MPI.MAX, comm)
-    # @info mesh.gnpoin
-    mesh.gip2owner = find_gip_owner(mesh.ip2gip)
-    
-    for ip = mesh.npoin_linear+1:mesh.npoin
-        mesh.coords[1,ip] = mesh.x_ho[ip]
-        mesh.coords[2,ip] = mesh.y_ho[ip]
-        mesh.coords[3,ip] = 0.0
-        if (mesh.nsd > 2)
-            mesh.coords[3,ip] = mesh.z_ho[ip]
-        end
-    end
-    
-    mesh.xmax = maximum(@view(mesh.coords[1,:]))
-    mesh.xmin = minimum(@view(mesh.coords[1,:]))
-    mesh.ymax = maximum(@view(mesh.coords[2,:]))
-    mesh.ymin = minimum(@view(mesh.coords[2,:]))
-    if (mesh.nsd > 2)
-        mesh.zmax = maximum(@view(mesh.coords[3,:]))
-        mesh.zmin = minimum(@view(mesh.coords[3,:]))
-    end
-
-    for ip = 1: mesh.npoin
-        if mesh.gip2owner[ip] != rank+1
-            # @info mesh.coords[1,ip], mesh.coords[2,ip], mesh.gip2owner[ip], rank+1
-        end
-    end
-
-    #----------------------------------------------------------------------
-    # Extract boundary edges and faces nodes:
-    #----------------------------------------------------------------------
-    #
-    # Bdy edges
-    #
-    if mesh.nsd == 2
-        # isboundary_edge = compute_isboundary_face(topology, EDGE_flg)
-        isboundary_edge = fill(false, mesh.nedges)  
-        
-        # @info isboundary_edge
-        #
-        # Get labels contained in the current GMSH grid:
-        #
-        n_semi_inf = 0
-        labels = get_face_labeling(model)
-        # @info rank, labels.tag_to_name
-        for ilabel in labels.tag_to_name
-            edges_to_tag  = get_face_tag_index(labels,ilabel,EDGE_flg)
-            idx_edges_inflow = findall( x -> x == 1, edges_to_tag)
-            #    
-            # Tag the boundary edge with its type as defined in the user-provided GMSH file:
-            #
-            for idx in idx_edges_inflow
-                mesh.edge_type[idx] = ilabel
-                isboundary_edge[idx] = true
-            end
-            # @info mesh.edge_type
-        end
-        # @info rank, isboundary_edge
-        iedge_bdy = 1
-        for iedge = 1:mesh.nedges #total nedges
-            if isboundary_edge[iedge] == true
-                # if rank == 1
-                #     @info mesh.coords[1,mesh.poin_in_edge[iedge, 1]], mesh.coords[2,mesh.poin_in_edge[iedge, 1]]
-                # end
-                for igl = 1:mesh.ngl
-                    mesh.poin_in_bdy_edge[iedge_bdy, igl] = mesh.poin_in_edge[iedge, igl]
-                    mesh.bdy_edge_type[iedge_bdy] = mesh.edge_type[iedge]
-                end
-                if (mesh.bdy_edge_type[iedge_bdy] == "Laguerre")
-                    n_semi_inf += 1
-                end
-                iedge_bdy += 1
-            end
-        end
-        for iel = 1:mesh.nelem
-            for iedge_bdy = 1:mesh.nedges_bdy
-                if issubset(mesh.poin_in_bdy_edge[iedge_bdy, :], mesh.connijk[iel, :, :])
-                    mesh.bdy_edge_in_elem[iedge_bdy] = iel
-                end
-            end
-        end
-        # build mesh data structs for Laguerre semi-infinite elements
-        if ("Laguerre" in mesh.bdy_edge_type)
-            gr = basis_structs_ξ_ω!(LGR(), mesh.ngr-1,inputs[:laguerre_beta],backend) 
-            factorx = inputs[:xfac_laguerre]#0.1
-            factory = inputs[:yfac_laguerre]#0.025
-            mesh.connijk_lag = KernelAbstractions.zeros(backend, TInt, Int64(n_semi_inf), Int64(mesh.ngl), Int64(mesh.ngr),1)
-            bdy_normals = zeros(n_semi_inf, 2)
-            bdy_tangents = zeros(n_semi_inf, 2)
-            e_iter = 1
-            iter = mesh.npoin + 1
-            x_new = KernelAbstractions.zeros(backend, TFloat, mesh.npoin + n_semi_inf*(mesh.ngl-1)*(mesh.ngr-1)+mesh.ngr-1)
-            y_new = KernelAbstractions.zeros(backend, TFloat, mesh.npoin + n_semi_inf*(mesh.ngl-1)*(mesh.ngr-1)+mesh.ngr-1)
-            x_new[1:mesh.npoin] .= @view(mesh.coords[1,:])
-            y_new[1:mesh.npoin] .= @view(mesh.coords[2,:])
-            for iedge = 1:size(mesh.bdy_edge_type,1)
-                if (mesh.bdy_edge_type[iedge] == "Laguerre") 
-                    iel = mesh.bdy_edge_in_elem[iedge]
-                    #find tangent and normal vectors to the boundary
-                    ip = mesh.poin_in_bdy_edge[iedge,1]
-                    ip1 = mesh.poin_in_bdy_edge[iedge,2]
-                    #tangent vector 
-                    x = mesh.coords[1,ip]
-                    x1 = mesh.coords[1,ip1]
-                    y = mesh.coords[2,ip]
-                    y1 = mesh.coords[2,ip1]
-                    tan = [x-x1, y-y1]
-                    # deduce normal vector components
-                    if (tan[2] > 1e-7)
-                        x2 = 1.0
-                        y2 = -x2*tan[1]/tan[2]
-                    else
-                        y2 = 1.0
-                        x2 = -y2*tan[2]/tan[1]
-                    end
-                    nor = [x2,y2]
-                    # generate unit versions of tangent and normal vectors
-                    modu = sqrt(tan[1]^2+tan[2]^2)
-                    tan = tan * (1/modu)
-                    modu = sqrt(nor[1]^2+nor[2]^2)
-                    nor = nor * (1/modu)
-                    #make sure normal is outward facing
-                    l = 1
-                    m = 1
-                    l1 = 1
-                    m1 = 1
-                    for ii=1:mesh.ngl
-                        for jj=1:mesh.ngl
-                            if (mesh.connijk[iel,ii,jj] == ip)
-                                l=ii
-                                m=jj
-                            end
-                            if (mesh.connijk[iel,ii,jj] == ip1)
-                                l1 = ii
-                                m1 = jj
-                            end
-                        end
-                    end
-                    if (l == l1)
-                        ip2 = mesh.connijk[iel,3,m]
-                    else
-                        ip2 = mesh.connijk[iel,l,3]
-                    end
-                    v = [mesh.coords[1,ip2]-x, mesh.coords[2,ip2]-y]
-                    if (dot(v,nor) > 0.0)
-                        nor .= -nor
-                    end
-                    bdy_normals[e_iter,:] .= nor
-                    bdy_tangents[e_iter,:] .= tan
-                    for i=1:mesh.ngl
-                        ip = mesh.poin_in_bdy_edge[iedge,i]
-                        mesh.connijk_lag[e_iter,i,1] = ip
-                        for j=2:mesh.ngr
-			                if (inputs[:xscale]==1.0)
-                                x_temp = mesh.coords[1,ip] + nor[1]*gr.ξ[j]*factorx
-                            else
-                                x_temp = mesh.coords[1,ip] + nor[1]*gr.ξ[j]*factorx/(inputs[:xscale] * 0.5)
-			                end
-                            if (inputs[:yscale] == 1.0)
-			                    y_temp = mesh.coords[2,ip] + nor[2]*gr.ξ[j]*factory
-			                else 
-                                y_temp = mesh.coords[2,ip] + nor[2]*gr.ξ[j]*factory/(inputs[:yscale] * 0.5)
-                            end
-			                matched = 0
-                            if (i == mesh.ngl || i == 1)
-                                iter_end = 0
-                                while (matched == 0 && iter_end == 0)
-                                    for e_check = 1:n_semi_inf
-                                        for i_check =1:mesh.ngl
-                                            for j_check =1:mesh.ngr
-                                                ip_check = mesh.connijk_lag[e_check,i_check,j_check]
-                                                if (ip_check != 0.0 && e_check != e_iter)
-                                                    if (AlmostEqual(x_temp,x_new[ip_check]) && AlmostEqual(y_temp,y_new[ip_check]))
-                                                        mesh.connijk_lag[e_iter,i,j] = ip_check
-                                                        matched = 1
-                                                    end
-                                                end
-                                            end
-                                        end 
-                                    end
-                                    iter_end = 1
-                                end    
-                            else
-                                x_new[iter] = x_temp#mesh.coords[1,ip] + nor[1]*gr.ξ[j]*factorx
-                                y_new[iter] = y_temp#mesh.coords[2,ip] + nor[2]*gr.ξ[j]*factory
-                                mesh.connijk_lag[e_iter,i,j] = iter
-                                iter += 1
-                                matched = 1
-                            end
-                            if (matched == 0)
-                                x_new[iter] = x_temp#mesh.coords[1,ip] + nor[1]*gr.ξ[j]*factorx
-                                y_new[iter] = y_temp#mesh.coords[2,ip] + nor[2]*gr.ξ[j]*factory
-                                mesh.connijk_lag[e_iter,i,j] = iter
-                                iter += 1 
-                            end
-                            
-                            #@info nor[1],nor[2],x_new[iter],y_new[iter], mesh.coords[1,ip],mesh.coords[2,ip]
-                        end
-                    end
-                    e_iter += 1
-                end
-            end
-            #@info mesh.npoin, iter - 1, mesh.ngr, n_semi_inf, e_iter - 1
-            mesh.npoin_original = mesh.npoin
-            mesh.npoin = iter -1
-            # Rebind, not element-write: mesh.npoin has just changed, so the
-            # array is reallocated at the new size and the (possibly longer)
-            # x_new/y_new are copied into its first mesh.npoin columns. Row 3
-            # stays zero, as the z array it replaces was here.
-            mesh.coords = KernelAbstractions.zeros(backend, TFloat, 3, Int64(mesh.npoin))
-            @views mesh.coords[1,1:mesh.npoin] .= x_new[1:mesh.npoin]
-            @views mesh.coords[2,1:mesh.npoin] .= y_new[1:mesh.npoin]
-            mesh.nelem_semi_inf = n_semi_inf
-        end
-
-    elseif mesh.nsd > 2
-        # isboundary_face = compute_isboundary_face(topology, FACE_flg)
-        isboundary_face = fill(false, mesh.nfaces)  
-        #
-        # Get labels contained in the current GMSH grid:
-        #
-        labels = get_face_labeling(model)
-        for ilabel in labels.tag_to_name
-            faces_to_tag  = get_face_tag_index(labels,ilabel,FACE_flg)
-            idx_faces_inflow = findall( x -> x == 1, faces_to_tag)
-            #    
-            # Tag the boundary edge with its type as defined in the user-provided GMSH file:
-            #
-            for idx in idx_faces_inflow
-                mesh.face_type[idx] = ilabel
-                isboundary_face[idx] = true
-            end
-        end
-        get_bdy_poin_in_face_on_edges!(mesh, @view(isboundary_face[:]), mesh.SD)
-        iface_bdy = 1
-        for iface in findall(x -> x == true, isboundary_face) #total nedges
-            # if isboundary_face[iface] == true
-            for igl = 1:mesh.ngl
-                for jgl = 1:mesh.ngl
-                    mesh.poin_in_bdy_face[iface_bdy, igl,jgl] = mesh.poin_in_face[iface, igl,jgl]
-                    mesh.bdy_face_type[iface_bdy] = mesh.face_type[iface]
-                    #@info "face point number", mesh.poin_in_face[iface,igl,jgl],iface,igl,jgl
-                end
-            end
-            iface_bdy += 1
-            # end
-        end
-        for iel = 1:mesh.nelem
-            for iface_bdy = 1:mesh.nfaces_bdy
-                if issubset(mesh.poin_in_bdy_face[iface_bdy, :,:], mesh.connijk[iel, :, :, :])
-                    mesh.bdy_face_in_elem[iface_bdy] = iel
-                end
-            end
-        end
-        #=for iface =1:mesh.nfaces_bdy
-            for i=1:mesh.ngl
-                for j=1:mesh.ngl
-                    ip = mesh.poin_in_bdy_face[iface,i,j]
-                    @info "bdy points coords", mesh.coords[1,ip],mesh.coords[2,ip],mesh.coords[3,ip]
-                end
-            end
-        end=#
-    end
-
-    #----------------------------------------------------------------------
-    # END Extract boundary edges and faces nodes
-    #----------------------------------------------------------------------
-    #
-    #
-    # Free memory of obsolete arrays
-    #
-    mesh.x_ho = zeros(1)
-    mesh.y_ho = zeros(1)
-    mesh.z_ho = zeros(1)
-    GC.gc()
-    #
-
-    write_vtk_grid_only(mesh.SD, mesh, "VTK_grid_refined", "./", parts, nparts)
-
-
-    #show(stdout, "text/plain", mesh.conn')
-    println(" # POPULATE GRID with SPECTRAL NODES ............................ DONE")
-    # @info glue.n2o_cell_to_child_id
-    # @info rank, glue.o2n_faces_map, glue.n2o_cell_to_child_id
-    return partitioned_model, glue.n2o_faces_map[mesh.nsd+1]
-end
-
-function projection_solutions(q_src, ref_coarse_flags, partitioned_model, omesh, nmesh, inputs, nparts, distribute)
-
-
-    # Read gmsh grid using the GridapGmsh reader
-    # @info q_src[:,4]
-    partitioned_model_refined, n2o_ele_map = mod_mesh_adaptive!(partitioned_model, ref_coarse_flags, omesh, nmesh, inputs, nparts, distribute)
-    q_dst = KernelAbstractions.zeros(CPU(),  TFloat, (nmesh.npoin, size(q_src, 2)))
-    p8est_transfer_q!(q_dst, q_src, omesh.ad_lvl, nmesh.ad_lvl, nmesh, omesh, n2o_ele_map, nmesh.SD)
-    return q_dst, partitioned_model_refined
-end
-
-
 function DSS_nc_gather_mass!(M, mesh, SD::NSD_2D, QT::Inexact, Mel::AbstractArray, conn::AbstractArray, conn_facets::AbstractArray,
                              non_conforming_facets, non_conforming_facets_parents_ghost, ip2gip, gip2ip, gip_gather_ghost, gip_gather_owner, N, interp)
 
@@ -1466,7 +1029,7 @@ function DSS_nc_gather_mass!(M, mesh, SD::NSD_2D, QT::Inexact, Mel::AbstractArra
         for i = 1:ngl
             ipc = IPc[i]
             ipp = IPp[i]
-            if ipc == ipp
+            if ip2gip[ipc] == ip2gip[ipp]
                 continue
             end
             for j = 1:ngl
@@ -1548,7 +1111,7 @@ function DSS_nc_gather_mass!(M, mesh, SD::NSD_2D, QT::Inexact, Mel::AbstractArra
 end
 
 function DSS_nc_scatter_mass!(M, SD::NSD_2D, QT::Inexact, Mel::AbstractArray, conn::AbstractArray, conn_facets::AbstractArray,
-                              non_conforming_facets, non_conforming_facets_children_ghost, ip2gip, gip2ip, gip_scatter_ghost, gip_scatter_owner, N, interp)
+                              non_conforming_facets, non_conforming_facets_children_ghost, ip2gip, gip2ip, gip_scatter_ghost, gip_scatter_owner, N, interp, ip_dup_next)
     # gather and scatter
     ngl = N+1
     Ms = KernelAbstractions.zeros(CPU(),  TFloat, ngl)
@@ -1600,7 +1163,7 @@ function DSS_nc_scatter_mass!(M, SD::NSD_2D, QT::Inexact, Mel::AbstractArray, co
         for i = 1:ngl
             ipc = IPc[i]
             ipp = IPp[i]
-            M[ipc] = M_scatter_tmp[i]
+            _nc_assign_ip!(M, ipc, M_scatter_tmp[i], ip_dup_next)
         end
     end
 
@@ -1659,7 +1222,7 @@ function DSS_nc_scatter_mass!(M, SD::NSD_2D, QT::Inexact, Mel::AbstractArray, co
     M_local = send_and_receive(M_scatter_ghost, gip_scatter_owner, comm)[1]
     gip_local = send_and_receive(gip_scatter_ghost, gip_scatter_owner, comm)[1]
     for (gip, m_value) in zip(gip_local, M_local)
-        M[gip2ip[gip]] = m_value
+        _nc_assign_gip!(M, gip, m_value, gip2ip, ip_dup_next)
     end
 
 end
@@ -1725,7 +1288,7 @@ function DSS_nc_gather_rhs!(M, SD::NSD_2D, QT::Inexact, Mel::AbstractArray, conn
             for i = 1:ngl
                 ipc = IPc[i]
                 ipp = IPp[i]
-                if ipc == ipp
+                if ip2gip[ipc] == ip2gip[ipp]
                     continue
                 end
                 for j = 1:ngl
@@ -1839,29 +1402,40 @@ function DSS_nc_gather_rhs!(M, SD::NSD_2D, QT::Inexact, Mel::AbstractArray,
             m = 1:ngl
             n = ngl
         end
-        IPc  = @view(IPc_list[:,idx])
-        IPp  = @view(IPp_list[:,idx])
-        Lt  = @view(interp[:,:,half])'
         for ieq = 1:neqs
             fill!(Mg, zero(TFloat))
             fill!(M_gatter_tmp, zero(TFloat))
 
-            
-            Mg[:] .= Mel[cell_ip_child,m,n,ieq] #if inexact
-            for i = 1:ngl
-                ipc = IPc[i]
-                ipp = IPp[i]
-                if ipc == ipp
+            if local_parent_facet_id == 1
+                @inbounds for k = 1:ngl
+                    Mg[k] = Mel[cell_ip_child, ngl, k, ieq]
+                end
+            elseif local_parent_facet_id == 2
+                @inbounds for k = 1:ngl
+                    Mg[k] = Mel[cell_ip_child, 1, k, ieq]
+                end
+            elseif local_parent_facet_id == 3
+                @inbounds for k = 1:ngl
+                    Mg[k] = Mel[cell_ip_child, k, 1, ieq]
+                end
+            else
+                @inbounds for k = 1:ngl
+                    Mg[k] = Mel[cell_ip_child, k, ngl, ieq]
+                end
+            end
+            @inbounds for i = 1:ngl
+                ipc = IPc_list[i, idx]
+                ipp = IPp_list[i, idx]
+                if ip2gip[ipc] == ip2gip[ipp]
                     continue
                 end
                 for j = 1:ngl
-                    M_gatter_tmp[j] += Lt[j,i] * Mg[i]
+                    M_gatter_tmp[j] += interp[i, j, half] * Mg[i]
                 end
-                
             end
-            for j = 1:ngl
-                ipp = IPp[j]
-                M[ipp,ieq] += M_gatter_tmp[j]
+            @inbounds for j = 1:ngl
+                ipp = IPp_list[j, idx]
+                M[ipp, ieq] += M_gatter_tmp[j]
             end
         end
     end
@@ -1887,27 +1461,38 @@ function DSS_nc_gather_rhs!(M, SD::NSD_2D, QT::Inexact, Mel::AbstractArray,
             n = ngl
         end
 
-        IPc  = @view(IPc_list_pg[:,idx])
-        Lt   = @view(interp[:,:,half])'
-        
         for ieq = 1:neqs
             fill!(Mg, zero(TFloat))
             fill!(M_gatter_tmp, zero(TFloat))
 
-            Mg[:] .= Mel[cell_ip_child,m,n,ieq] #if inexact
+            if local_parent_facet_id == 1
+                @inbounds for k = 1:ngl
+                    Mg[k] = Mel[cell_ip_child, ngl, k, ieq]
+                end
+            elseif local_parent_facet_id == 2
+                @inbounds for k = 1:ngl
+                    Mg[k] = Mel[cell_ip_child, 1, k, ieq]
+                end
+            elseif local_parent_facet_id == 3
+                @inbounds for k = 1:ngl
+                    Mg[k] = Mel[cell_ip_child, k, 1, ieq]
+                end
+            else
+                @inbounds for k = 1:ngl
+                    Mg[k] = Mel[cell_ip_child, k, ngl, ieq]
+                end
+            end
 
-
-            for i = 1:ngl
-                ipc = ip2gip[IPc[i]]
+            @inbounds for i = 1:ngl
+                ipc = ip2gip[IPc_list_pg[i, idx]]
                 ipp = gip_gather_ghost[(idx-1) * ngl + i]
                 if ipc == ipp
                     continue
                 end
                 for j = 1:ngl
-                    ipp = (idx-1) * ngl + j
-                    M_gather_ghost[ipp, ieq] += Lt[j,i] * Mg[i]
+                    ipp2 = (idx-1) * ngl + j
+                    M_gather_ghost[ipp2, ieq] += interp[i, j, half] * Mg[i]
                 end
-                
             end
         end
     end
@@ -2038,7 +1623,7 @@ function DSS_nc_scatter_rhs!(M, SD::NSD_2D, QT::Inexact,
                              non_conforming_facets_children_ghost, cache_ghost_c,
                              Ms, M_scatter_tmp, M_scatter_ghost,
                              IPc_list, IPp_list, IPp_list_cg,
-                             gip2ip, gip_local, N, interp)
+                             gip2ip, gip_local, N, interp, ip_dup_next)
     ngl = N+1
 
     for (idx, ncf) in enumerate(non_conforming_facets)
@@ -2073,7 +1658,7 @@ function DSS_nc_scatter_rhs!(M, SD::NSD_2D, QT::Inexact,
         end
         for i = 1:ngl
             ipc = IPc[i]
-            M[ipc] = M_scatter_tmp[i]
+            _nc_assign_ip!(M, ipc, M_scatter_tmp[i], ip_dup_next)
         end
     end
 
@@ -2115,7 +1700,7 @@ function DSS_nc_scatter_rhs!(M, SD::NSD_2D, QT::Inexact,
     end
     send_and_receive!(cache_ghost_c, M_scatter_ghost)
     for (gip, m_value) in zip(gip_local, cache_ghost_c.combined_recv_data)
-        M[gip2ip[gip]] = m_value
+        _nc_assign_gip!(M, gip, m_value, gip2ip, ip_dup_next)
     end
 end
 
@@ -2203,7 +1788,7 @@ function DSS_nc_gather_mass!(M, mesh, SD::NSD_3D, QT::Inexact, Mel::AbstractArra
                 i = i1 + (i2 - 1) * ngl
                 ipc = IPc[i]
                 ipp = IPp[i]
-                if ipc == ipp
+                if ip2gip[ipc] == ip2gip[ipp]
                     continue
                 end
                 for j2 = 1:ngl
@@ -2321,7 +1906,7 @@ function DSS_nc_gather_mass!(M, mesh, SD::NSD_3D, QT::Inexact, Mel::AbstractArra
 end
 
 function DSS_nc_scatter_mass!(M, SD::NSD_3D, QT::Inexact, Mel::AbstractArray, conn::AbstractArray, conn_facets::AbstractArray,
-                              non_conforming_facets, non_conforming_facets_children_ghost, ip2gip, gip2ip, gip_scatter_ghost, gip_scatter_owner, N, interp)
+                              non_conforming_facets, non_conforming_facets_children_ghost, ip2gip, gip2ip, gip_scatter_ghost, gip_scatter_owner, N, interp, ip_dup_next)
     ngl           = N+1
     ngl2          = ngl * ngl
     L_1           = KernelAbstractions.zeros(CPU(),  TFloat, ngl, ngl)
@@ -2399,7 +1984,7 @@ function DSS_nc_scatter_mass!(M, SD::NSD_3D, QT::Inexact, Mel::AbstractArray, co
         end
         for i = 1:ngl2
             ipc = IPc[i]
-            M[ipc] = M_scatter_tmp[i]
+            _nc_assign_ip!(M, ipc, M_scatter_tmp[i], ip_dup_next)
         end
     end
 
@@ -2484,7 +2069,7 @@ function DSS_nc_scatter_mass!(M, SD::NSD_3D, QT::Inexact, Mel::AbstractArray, co
     M_local = send_and_receive(M_scatter_ghost, gip_scatter_owner, comm)[1]
     gip_local = send_and_receive(gip_scatter_ghost, gip_scatter_owner, comm)[1]
     for (gip, m_value) in zip(gip_local, M_local)
-        M[gip2ip[gip]] = m_value
+        _nc_assign_gip!(M, gip, m_value, gip2ip, ip_dup_next)
     end
 
 end
@@ -2547,7 +2132,7 @@ function DSS_nc_gather_rhs!(M, SD::NSD_3D, QT::Inexact, Mel::AbstractArray,
                     i   = i1 + (i2 - 1) * ngl
                     ipc = IPc[i]
                     ipp = IPp[i]
-                    if ipc == ipp
+                    if ip2gip[ipc] == ip2gip[ipp]
                         continue
                     # M_gatter_tmp[i] -= Mg[i]
                     end
@@ -2762,7 +2347,7 @@ function DSS_nc_scatter_rhs!(M, SD::NSD_3D, QT::Inexact,
                              non_conforming_facets_children_ghost, cache_ghost_c,
                              Ms, M_scatter_tmp, M_scatter_ghost,
                              IPc_list, IPp_list, IPp_list_cg,
-                             gip2ip, gip_local, N, interp)
+                             gip2ip, gip_local, N, interp, ip_dup_next)
     ngl           = N+1
     ngl2          = ngl * ngl
     
@@ -2812,7 +2397,7 @@ function DSS_nc_scatter_rhs!(M, SD::NSD_3D, QT::Inexact,
         end
         for i = 1:ngl2
             ipc = IPc[i]
-            M[ipc] = M_scatter_tmp[i]
+            _nc_assign_ip!(M, ipc, M_scatter_tmp[i], ip_dup_next)
         end
     end
 
@@ -2865,7 +2450,7 @@ function DSS_nc_scatter_rhs!(M, SD::NSD_3D, QT::Inexact,
     send_and_receive!(cache_ghost_c, M_scatter_ghost)
     # gip_local1 = send_and_receive(gip_scatter_ghost, gip_scatter_owner, comm)[1]
     for (gip, m_value) in zip(gip_local, cache_ghost_c.combined_recv_data)
-        M[gip2ip[gip]] = m_value
+        _nc_assign_gip!(M, gip, m_value, gip2ip, ip_dup_next)
     end
 end
 
@@ -2915,8 +2500,13 @@ function conformity4ncf_q!(q, q_el_tmp, q_tmp, vaux, g_dss_cache,
                                 mesh.non_conforming_facets_children_ghost, cache_ghost_c,
                                 q_el, q_el_pro, q_ghost_c,
                                 mesh.IPc_list, mesh.IPp_list, mesh.IPp_list_cg,
-                                mesh.gip2ip, mesh.cgip_local, ngl-1, interp)
+                                mesh.gip2ip, mesh.cgip_local, ngl-1, interp, mesh.ip_dup_next)
         end
+    end
+    if ladapt == true
+        _nc_sync_ncf!(q_tmp, mesh)
+    end
+    for ieq = 1:neqs
         q[:,ieq] .= @view(q_tmp[:,ieq])
     end
 
@@ -2983,81 +2573,17 @@ function conformity4ncf_q!(q, q_el_tmp, q_tmp, vaux, g_dss_cache,
                                 mesh.non_conforming_facets_children_ghost, cache_ghost_c,
                                 q_el, q_el_pro, q_ghost_c,
                                 mesh.IPc_list, mesh.IPp_list, mesh.IPp_list_cg,
-                                mesh.gip2ip, mesh.cgip_local, ngl-1, interp)
+                                mesh.gip2ip, mesh.cgip_local, ngl-1, interp, mesh.ip_dup_next)
         end
+    end
+    if (ladapt == true)
+        _nc_sync_ncf!(q_tmp, mesh)
+    end
+    for ieq = 1:neqs
         q[:,ieq] .= @view(q_tmp[:,ieq])
     end
 end
 
-
-function test_projection_solutions(omesh, qp, partitioned_model, inputs, nparts, distribute)
-
-
-    q_src = KernelAbstractions.zeros(CPU(),  TFloat, (omesh.npoin, qp.neqs+1))
-    q_src .= qp.qn .- qp.qe
-    
-    nmesh = St_mesh{TInt,TFloat, CPU()}(nsd=TInt(inputs[:nsd]),
-    nop=TInt(inputs[:nop]),
-    ngr=TInt(inputs[:nop_laguerre]+1),
-    SD=NSD_1D())
-
-    ref_coarse_flags=map(omesh.parts,partition(get_cell_gids(partitioned_model.dmodel))) do rank,indices
-        flags=zeros(Cint,length(indices))
-        flags.=nothing_flag
-        for el_i = 1:omesh.nelem
-            for i = 1:omesh.ngl
-                for j = 1:omesh.ngl, k = 1:omesh.ngl
-                    ip = omesh.connijk[el_i,i,j,k]
-                    if abs(q_src[ip,5]) > 0.0
-                        flags[el_i] = refine_flag
-                    end
-                end
-            end
-        end
-        # @info "ref_coarse_flags", rank, flags
-        flags
-    end
-
-    q_dst, partitioned_model_refined = projection_solutions(q_src, ref_coarse_flags, partitioned_model, omesh, nmesh, inputs, nparts, distribute)
-
-    ref_coarse_flags2=map(nmesh.parts,partition(get_cell_gids(partitioned_model_refined.dmodel))) do rank,indices
-        flags=zeros(Cint,length(indices))
-        flags.=nothing_flag
-        for el_i = 1:nmesh.nelem
-            for i = 1:nmesh.ngl
-                for j = 1:omesh.ngl, k = 1:omesh.ngl
-                    ip = nmesh.connijk[el_i,i,j,k]
-                    if abs(q_dst[ip,5]) > 0.2
-                        flags[el_i] = refine_flag
-                    end
-                    if (abs(q_dst[ip,5]) < 0.05 && abs(q_dst[ip,5] > 0.01))
-                        flags[el_i] = coarsen_flag
-                    end
-                end
-            end
-        end
-        # @info "ref_coarse_flags", rank, flags
-        flags
-    end
-
-    nmesh2 = St_mesh{TInt,TFloat, CPU()}(nsd=TInt(inputs[:nsd]),
-    nop=TInt(inputs[:nop]),
-    ngr=TInt(inputs[:nop_laguerre]+1),
-    SD=NSD_1D())
-    q_dst2, partitioned_model_refined2 = projection_solutions(q_dst, ref_coarse_flags2, partitioned_model_refined, nmesh, nmesh2, inputs, nparts, distribute)
-    # @info n2o_ele_map2
-    
-    comm = get_mpi_comm()
-
-    MPI.Barrier(comm)
-    @mystop("my stop at mesh.jl L135")
-end
-
-
-# NOTE: periodic-NCF pairs are merged into non_conforming_facets by
-# collect_periodic_ncf_pairs_3D! (see restructure_for_periodicity.jl).
-# DSS_nc_gather_rhs! / DSS_nc_scatter_rhs! handle them automatically —
-# no separate DSS_nc_per_* functions are needed.
 
 function reconcile_periodic_flags(a, b)
     # Refine takes priority; coarsen only if both agree.
@@ -3147,7 +2673,7 @@ function amr_strategy!(args...)
 
     amr_freq = inputs[:amr_freq]
     Δt_amr   = amr_freq * inputs[:Δt]
-    tspan    = [t, t + Δt_amr]
+    tspan    = [t, min(t + Δt_amr, inputs[:tend])]
     nparams, nu =  params_setup(sem,
                               qp,
                               inputs,
@@ -3156,137 +2682,10 @@ function amr_strategy!(args...)
                               tspan)
     
     uaux2u!(nu, uaux_new, nparams.neqs, nparams.mesh.npoin)
-    prob = ODEProblem(rhs!,
+    prob = ODEProblem{true, FullSpecialize}(rhs!,
                     nu,
                     nparams.tspan,
                     nparams);
     
     return prob, partitioned_model_new
-end
-
-
-function redistributed_q!(u, u_old, glue_redistribute, connijk, old_connijk, ngl, SD::NSD_2D)
-
-    neq = size(u_old,2)
-    lids_rcv, lids_snd, parts_rcv, parts_snd, new2old = GridapDistributed.get_glue_components(glue_redistribute,Val(false))
-    id2send      = local_views(lids_snd).item_ref[]
-    num2send     = id2send.ptrs[end]-1
-    u2send  = KernelAbstractions.zeros(CPU(), TFloat, Int64(num2send * ngl*ngl*neq))
-    u2owner = KernelAbstractions.zeros(CPU(), TInt, Int64(num2send * ngl*ngl*neq))
-    cnt = 1
-    for (i, part) in enumerate(local_views(parts_snd).item_ref[])
-        for idx in getindex(id2send, i)
-            for l = 1:ngl
-                for m = 1:ngl
-                    ip = old_connijk[idx,l,m]
-                    for ieq = 1:neq
-                        u2send[cnt]  = u_old[ip,ieq]
-                        u2owner[cnt] = part-1
-                        cnt += 1
-                    end
-                end
-            end
-        end
-    end
-    
-    u2recv, u2recver = send_and_receive(u2send, u2owner, comm)
-
-    id2recv = local_views(lids_rcv).item_ref[]
-    cnt = 1
-    for (i, part) in enumerate(local_views(parts_rcv).item_ref[])
-        for idx in getindex(id2recv, i)
-            for l = 1:ngl
-                for m = 1:ngl
-                    ip = connijk[idx,l,m]
-                    for ieq = 1:neq
-                        u[ip,ieq]  = u2recv[cnt]
-                        if part-1 != u2recver[cnt]
-                            @mystop("part-1 != u2recver[cnt]")
-                        end
-                        cnt += 1
-                    end
-                end
-            end
-        end
-    end
-    for (id, n2o_id) in enumerate(local_views(new2old).item_ref[])
-        if n2o_id == 0
-            continue
-        end
-        for l = 1:ngl
-            for m = 1:ngl
-                old_ip = old_connijk[n2o_id,l,m]
-                new_ip = connijk[id,l,m]
-                for ieq = 1:neq
-                    u[new_ip,ieq]  = u_old[old_ip,ieq]
-                end
-            end
-        end
-    end
-end
-
-function redistributed_q!(u, u_old, glue_redistribute, connijk, old_connijk, ngl, SD::NSD_3D)
-
-    neq = size(u_old,2)
-    lids_rcv, lids_snd, parts_rcv, parts_snd, new2old = GridapDistributed.get_glue_components(glue_redistribute,Val(false))
-    id2send      = local_views(lids_snd).item_ref[]
-    num2send     = id2send.ptrs[end]-1
-    u2send  = KernelAbstractions.zeros(CPU(), TFloat, Int64(num2send * ngl*ngl*ngl*neq))
-    u2owner = KernelAbstractions.zeros(CPU(), TInt, Int64(num2send * ngl*ngl*ngl*neq))
-    cnt = 1
-    for (i, part) in enumerate(local_views(parts_snd).item_ref[])
-        for idx in getindex(id2send, i)
-            for l = 1:ngl
-                for m = 1:ngl
-                    for n = 1:ngl
-                        ip = old_connijk[idx,l,m,n]
-                        for ieq = 1:neq
-                            u2send[cnt]  = u_old[ip,ieq]
-                            u2owner[cnt] = part-1
-                            cnt += 1
-                        end
-                    end
-                end
-            end
-        end
-    end
-    
-    u2recv, u2recver = send_and_receive(u2send, u2owner, comm)
-
-    id2recv = local_views(lids_rcv).item_ref[]
-    cnt = 1
-    for (i, part) in enumerate(local_views(parts_rcv).item_ref[])
-        for idx in getindex(id2recv, i)
-            for l = 1:ngl
-                for m = 1:ngl
-                    for n = 1:ngl
-                        ip = connijk[idx,l,m,n]
-                        for ieq = 1:neq
-                            u[ip,ieq]  = u2recv[cnt]
-                            if part-1 != u2recver[cnt]
-                                @mystop("part-1 != u2recver[cnt]")
-                            end
-                            cnt += 1
-                        end
-                    end
-                end
-            end
-        end
-    end
-    for (id, n2o_id) in enumerate(local_views(new2old).item_ref[])
-        if n2o_id == 0
-            continue
-        end
-        for l = 1:ngl
-            for m = 1:ngl
-                for n = 1:ngl
-                    old_ip = old_connijk[n2o_id,l,m,n]
-                    new_ip = connijk[id,l,m,n]
-                    for ieq = 1:neq
-                        u[new_ip,ieq]  = u_old[old_ip,ieq]
-                    end
-                end
-            end
-        end
-    end
 end

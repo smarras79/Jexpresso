@@ -41,7 +41,7 @@
 # All of it runs under BOTH cell partitions of the gmsh grid, :lxy_partition =>
 # true (x-y columns) and false (p4est, Morton curve), and each also checks that
 # every element is an element of exactly one rank — the invariant the false
-# path used to break by integrating Gridap's ghost cells as elements (the area
+# path used to break by integrating ghost cells as elements (the area
 # then fails high). test/test_mesh_partition.jl compares the two partitions
 # node by node on the North Atlantic basin.
 #
@@ -54,8 +54,10 @@ using Jexpresso
 using Jexpresso: mod_mesh_mesh_driver, build_sphere_metrics, check_sphere_metrics,
                  build_sphere_params, sphere_rhs!, sphere_filter!,
                  sphere_relative_vorticity!
-using PartitionedArrays, MPI
+using MPI
 using Printf
+
+MPI.Initialized() || MPI.Init()
 
 const CASE_MSH = joinpath(@__DIR__, "..", "problems", "ShallowWater", "SWsphere",
                           "cubed_sphere.msh")
@@ -144,7 +146,7 @@ function worst_shared_disagreement(gips, vals, comm)
 end
 
 
-with_mpi() do distribute
+let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
 
     comm   = MPI.COMM_WORLD
     rank   = MPI.Comm_rank(comm)

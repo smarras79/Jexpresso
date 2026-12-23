@@ -37,8 +37,10 @@ using Test
 using Jexpresso
 using Jexpresso: mod_mesh_mesh_driver, build_sphere_metrics, check_sphere_metrics,
                  sphere_metrics_form
-using PartitionedArrays, MPI
+using MPI
 using Printf
+
+MPI.Initialized() || MPI.Init()
 
 const CASE_MSH = joinpath(@__DIR__, "..", "problems", "ShallowWater", "SWsphere",
                           "cubed_sphere.msh")
@@ -182,7 +184,7 @@ end
 
     isfile(CASE_MSH) || error("missing $CASE_MSH — it ships with the SWsphere case")
 
-    with_mpi() do distribute
+    let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
 
         @test sphere_metrics_form(Dict{Symbol,Any}())                      == :cross_product
         @test sphere_metrics_form(Dict(:sphere_metrics => "cp"))           == :cross_product
@@ -284,7 +286,7 @@ end
 #---------------------------------------------------------------------------------
 @testset "spherical shell: :conformal is refused on a grid with corner nodes" begin
 
-    with_mpi() do distribute
+    let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
 
         inputs = shell_inputs(4, :radial)
         inputs[:cubed_sphere_map] = :conformal

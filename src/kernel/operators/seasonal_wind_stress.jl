@@ -164,9 +164,18 @@ function seasonal_wind_apply!(RHS::AbstractMatrix{T}, q,
     tau = wind.tau_cartesian
 
     @inbounds for ip in 1:npoin
-        h = q[ip,1] / wind.gprime
+        _sphere_wind_node!(ip, RHS, q, tau, month0, month1, alpha, beta, scale,
+                           wind.gprime, wind.hmin, wind.wet_depth, wind.dry_relaxation, taper)
+    end
+    return RHS
+end
+
+@inline function _sphere_wind_node!(ip, RHS, q, tau, month0, month1, alpha::T, beta, scale,
+                                    gprime, hmin, wet_depth, dry_relaxation, taper) where {T}
+    @inbounds begin
+        h = q[ip,1] / gprime
         if taper
-            s = clamp((h - wind.hmin) / (wind.wet_depth - wind.hmin),
+            s = clamp((h - hmin) / (wet_depth - hmin),
                       zero(T), one(T))
             # The smoothstep used by mk/playground: no slope discontinuity at
             # either side of the wet/dry transition.
@@ -181,12 +190,12 @@ function seasonal_wind_apply!(RHS::AbstractMatrix{T}, q,
         # Artificial dry-film nodes receive no wind and relax any momentum
         # imported by the continuous operator. This is the spherical analogue
         # of ReducedGravity_entrain's complementary dry relaxation.
-        sigma = (one(T) - wet) * wind.dry_relaxation
+        sigma = (one(T) - wet) * dry_relaxation
         RHS[ip,2] -= sigma*q[ip,2]
         RHS[ip,3] -= sigma*q[ip,3]
         RHS[ip,4] -= sigma*q[ip,4]
     end
-    return RHS
+    return nothing
 end
 
 """

@@ -1,9 +1,12 @@
 # `user_inputs.jl`
-Every user-defined problem has its own namelist/input file called `user_inputs.jl`.
-A sample user_inputs.jl file with all possible entries (notice that not all entries are necessary).
-Use `#` to comment a line. When a line is commented or not explicitaly give, default values will be used. 
-The entries (with default values) are defined in `src/io/mod_inputs.jl`.
+Each case defines `user_inputs()` in its own `user_inputs.jl`. The example
+below shows a selection of keys. Omit a key to use the default defined in
+`src/io/mod_inputs.jl`.
 
+Use `:linitial_refine` for a uniform split and `:lamr` for dynamic mesh
+changes. Read the [AMR guide](../../amr_setup.md) before enabling a marking
+hook. The [curved shell guide](../../sphere_restart.md) covers spherical
+geometry, fixed time steps and checkpoint files.
 
 ```
 function user_inputs()
@@ -60,7 +63,7 @@ function user_inputs()
 	#---------------------------------------------------------------------------
         # AMR: Adaptive Mesh Refinement (different from initial_refinement)
         #---------------------------------------------------------------------------
-        :ladapt              => false,
+        :lamr                => false,
         :amr_freq            => 200, #AMR is triggered every :amr_freq steps
         :amr_max_level       => 2,   #levels of oct/quadtree subdivisions
 	#---------------------------------------------------------------------------

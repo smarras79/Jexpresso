@@ -29,8 +29,10 @@ using Test
 using Jexpresso
 using Jexpresso: mod_mesh_mesh_driver, build_sphere_metrics, build_sphere_params,
                  build_sphere_viscosity
-using PartitionedArrays, MPI
+using MPI
 using Random, Printf
+
+MPI.Initialized() || MPI.Init()
 
 const CASE_MSH = joinpath(@__DIR__, "..", "problems", "ShallowWater", "SWsphere",
                           "cubed_sphere.msh")
@@ -95,7 +97,7 @@ l2(v, M) = sqrt(sum(M[ip]*v[ip]^2 for ip = 1:length(v)))
 
     isfile(CASE_MSH) || error("missing $CASE_MSH — it ships with the SWsphere case")
 
-    with_mpi() do distribute
+    let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
 
         nop    = 5
         inputs = shell_inputs(nop; :lvisc => true, :μ => 1.0, :ivisc_equations => [1])

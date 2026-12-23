@@ -163,7 +163,7 @@
 #     to build_metric_terms!.
 #
 #   * REFINEMENT NEEDS THE CIRCLE STATED, not fitted. Refinement happens on the
-#     straight-sided Gridap model and this routine then runs on the result, which
+#     straight-sided model and this routine then runs on the result, which
 #     is the right order — but it means each new boundary vertex arrives at the
 #     MIDPOINT OF A CHORD, a sagitta inside the circle (3.8e-3 on shock_circle at
 #     :init_refine_lvl => 1). The snap handles that: vertices are moved too, and
@@ -511,7 +511,7 @@ end
 snap_nodes_to_exact_geometry!(mesh::St_mesh, lgl, inputs::Dict{Symbol,Any}, ::NSD_1D) = nothing
 snap_nodes_to_exact_geometry!(mesh::St_mesh, lgl, inputs::Dict{Symbol,Any}, ::NSD_3D) = nothing
 
-function snap_nodes_to_exact_geometry!(mesh::St_mesh, lgl, inputs::Dict{Symbol,Any}, ::NSD_2D)
+function snap_nodes_to_exact_geometry!(mesh::St_mesh, lgl, inputs::Dict{Symbol,Any}, ::NSD_2D, model=nothing)
 
     spec = get(inputs, :exact_geometry, nothing)
     (spec === nothing || isempty(spec)) && return nothing
@@ -583,7 +583,7 @@ function snap_nodes_to_exact_geometry!(mesh::St_mesh, lgl, inputs::Dict{Symbol,A
         ncurved_tags += 1
 
         
-        vtol = 1.0e-10*_shape_scale(shape)
+        vtol = (shell ? 8eps(TFloat) : 1.0e-10)*_shape_scale(shape)
 
         dmax = 0.0
         dvert = 0.0
@@ -671,6 +671,10 @@ function snap_nodes_to_exact_geometry!(mesh::St_mesh, lgl, inputs::Dict{Symbol,A
     δ = shell ? (δx, δy, δz) : (δx, δy)       # the BOUNDARY data, from above
     δ_gh, mismatch, nelem_curved, dmax_int =
         _gordon_hall_blend(δ, on_curved, mesh.connijk, wlo, whi, ngl, Int(mesh.nelem))
+
+    if shell && model !== nothing && haskey(inputs, :_sphere_root_blend)
+        _sphere_root_blend!(δ_gh, on_curved, mesh, model, ξ, inputs, comm)
+    end
 
     # The argument above makes the blend single-valued on each rank, and the
     # displacement exchange extends it across ranks: a node held by several
@@ -985,4 +989,26 @@ function _check_curved_elements(mesh::St_mesh, ξ::AbstractVector, on_curved, co
                  msg_rank = rank, suppress = mesh.msg_suppress)
 
     return nothing
+end
+
+# A shared root edge can be evaluated in opposite directions. Use one copy
+# before evaluating the wind, the wall normal or the tangent projection.
+function _sync_shell_nodes!(mesh, comm)
+    MPI.Comm_size(comm) == 1 && return
+    length(mesh.lat) == mesh.npoin || return
+    rank = MPI.Comm_rank(comm)
+    xyz = zeros(TFloat, mesh.npoin, 3)
+    for ip in 1:mesh.npoin
+        mesh.gip2owner[ip] == rank || continue
+        xyz[ip,1] = mesh.x[ip]
+        xyz[ip,2] = mesh.y[ip]
+        xyz[ip,3] = mesh.z[ip]
+    end
+    assemble_mpi!(xyz, setup_assembler(mesh.SD, xyz, mesh.ip2gip, mesh.gip2owner))
+    for ip in 1:mesh.npoin
+        mesh.x[ip], mesh.y[ip], mesh.z[ip] = xyz[ip,1], xyz[ip,2], xyz[ip,3]
+        mesh.lon[ip] = atan(xyz[ip,2], xyz[ip,1])
+        mesh.lat[ip] = asin(clamp(xyz[ip,3]/mesh.radius, -1.0, 1.0))
+    end
+    return
 end

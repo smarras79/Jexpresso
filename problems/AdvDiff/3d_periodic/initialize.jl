@@ -1,8 +1,5 @@
 function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, TFloat)
-    """
-
-            """
-    println(" Initialize fields for 3D CompEuler with θ equation ........................ ")
+    println(" Initialize 3D periodic advection field ...")
     
     #---------------------------------------------------------------------------------
     # Solution variables:
@@ -11,8 +8,12 @@ function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
     # defines neqs, which is the second dimension of q = define_q()
     # 
     #---------------------------------------------------------------------------------
-    qvars = ("u")
+    qvars = ["u"]
     q = define_q(SD, mesh.nelem, mesh.npoin, mesh.ngl, qvars, TFloat, inputs[:backend]; neqs=length(qvars))
+    if get(inputs, :lrestart_amr, false)
+        read_vtk_amr_restart!(q, mesh, inputs; output_dir=OUTPUT_DIR, varnames=qvars)
+        return q
+    end
     #---------------------------------------------------------------------------------
     
     if (inputs[:backend] == CPU())
@@ -124,6 +125,7 @@ function user_get_adapt_flags!(adapt_flags, inputs, old_ad_lvl, q, qe,
                                 qs, qg, Pr, Ps, Pg,
                                 S_micro, qsatt,
                                 connijk, nelem, ngl,
+                                coords,
                                 max_level)
     ips         = KernelAbstractions.zeros(CPU(), TInt, ngl * ngl * ngl)
     tol         = 0.1

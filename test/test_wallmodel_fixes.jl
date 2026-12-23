@@ -131,15 +131,15 @@ end
     @testset "Performance Improvements" begin
         mesh = create_mock_mesh_1d(100, 8)
 
-        # Test that pre-allocation pattern works
-        RH = zeros(mesh.ngl)
-        RHu = zeros(mesh.ngl)
-
-        # Simulate the loop
-        allocations_before = @allocated begin
+        function fill_residuals!(mesh, RH, RHu, reuse)
             for ie = 1:mesh.nelem
-                fill!(RH, 0.0)
-                fill!(RHu, 0.0)
+                if reuse
+                    fill!(RH, 0.0)
+                    fill!(RHu, 0.0)
+                else
+                    RH = zeros(mesh.ngl)
+                    RHu = zeros(mesh.ngl)
+                end
                 for i = 1:mesh.ngl
                     RH[i] = rand()
                     RHu[i] = rand()
@@ -147,17 +147,12 @@ end
             end
         end
 
-        # Compare to old pattern (allocating inside loop)
-        allocations_after = @allocated begin
-            for ie = 1:mesh.nelem
-                RH_old = zeros(mesh.ngl)
-                RHu_old = zeros(mesh.ngl)
-                for i = 1:mesh.ngl
-                    RH_old[i] = rand()
-                    RHu_old[i] = rand()
-                end
-            end
-        end
+        # Compile both paths before measuring the allocations in the loop.
+        RH, RHu = zeros(mesh.ngl), zeros(mesh.ngl)
+        fill_residuals!(mesh, RH, RHu, true)
+        fill_residuals!(mesh, RH, RHu, false)
+        allocations_before = @allocated fill_residuals!(mesh, RH, RHu, true)
+        allocations_after = @allocated fill_residuals!(mesh, RH, RHu, false)
 
         println("✓ Allocations with reuse: $allocations_before bytes")
         println("✓ Allocations with new arrays: $allocations_after bytes")
@@ -220,8 +215,9 @@ end
             ρdiff = zeros(T, ngl, nelem)
         end
 
-        @test alloc_new < alloc_old
-        @test alloc_new ≈ sizeof(T) * ngl * nelem
+        # Allocation counts include the array header as well as the data.
+        @test alloc_new >= sizeof(T) * ngl * nelem
+        @test alloc_old == 2 * alloc_new
     end
 end
 

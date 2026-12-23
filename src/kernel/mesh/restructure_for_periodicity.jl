@@ -1397,6 +1397,12 @@ function restructure4periodicity_2D(mesh, norm, periodic_direction)
 end
 
 
+# Fixed-precision coordinate key with signed zero normalized to +0.0.
+@inline function _periodic_r5(v::Real)
+    w = round(Float64(v); digits=5)
+    return w == 0.0 ? 0.0 : w
+end
+
 function restructure4periodicity_3D_sorted!(mesh, norm, periodic_direction)
     comm = get_mpi_comm()
     rank    = MPI.Comm_rank(comm)
@@ -1464,7 +1470,7 @@ function restructure4periodicity_3D_sorted!(mesh, norm, periodic_direction)
         # Deduplicate by (x, y, z, is_corner) so that at NCF periodic positions a
         # child-corner node and a coarse-neighbor mid-edge node at the same coordinate
         # are both kept and paired independently with their correct periodic partners.
-        coords = collect(zip(round.(x; digits=5), round.(y; digits=5), round.(z; digits=5), global_is_corner))
+        coords = collect(zip(_periodic_r5.(x), _periodic_r5.(y), _periodic_r5.(z), global_is_corner))
         uniq_idx = unique(i -> coords[i], eachindex(coords))
         un_gathered_x = collect(@view x[uniq_idx])
         un_gathered_y = collect(@view y[uniq_idx])
@@ -1496,7 +1502,7 @@ function restructure4periodicity_3D_sorted!(mesh, norm, periodic_direction)
             max_node_lookup = Dict{NTuple{3,Float64}, NTuple{3,Int}}()
             for idx in eachindex(ax_arr)
                 abs(ax_arr[idx] - axmax) < 1e-4 || continue
-                key = (round(t1_arr[idx]; digits=5), round(t2_arr[idx]; digits=5),
+                key = (_periodic_r5(t1_arr[idx]), _periodic_r5(t2_arr[idx]),
                        Float64(un_is_corner[idx]))
                 max_node_lookup[key] = (un_updated_global_per_gip[idx],
                                         un_updated_global_owner[idx], idx)
@@ -1505,7 +1511,7 @@ function restructure4periodicity_3D_sorted!(mesh, norm, periodic_direction)
             vec = fill!(similar(norm), 0.0)
             for idx_i in eachindex(ax_arr)
                 abs(ax_arr[idx_i] - axmin) < 1e-4 || continue
-                key = (round(t1_arr[idx_i]; digits=5), round(t2_arr[idx_i]; digits=5),
+                key = (_periodic_r5(t1_arr[idx_i]), _periodic_r5(t2_arr[idx_i]),
                        Float64(un_is_corner[idx_i]))
                 # No max-side node at same position with same corner type →
                 # NCF-periodic or hanging node; leave unmerged.

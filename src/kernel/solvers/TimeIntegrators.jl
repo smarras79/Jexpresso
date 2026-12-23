@@ -183,7 +183,8 @@ function precompile_warmup_run!(inputs, params, u,
     #
     # Warming up past the hold costs a few steps of one extra solve and makes
     # the number the check reads the one the run will actually carry.
-    Δt_warmup    = Float32(inputs[:Δt])
+    ad_lvl_max   = MPI.Allreduce(maximum(params.mesh.ad_lvl; init=0), MPI.MAX, comm)
+    Δt_warmup    = Float32(inputs[:Δt] / (2.0^ad_lvl_max))
     t0_warmup    = params.tspan[1]
     ldsgs_warmup = (params.VT == DSGS() || params.VT == DSGS_MHD() || params.VT == DSGS_SW()) &&
                    get(inputs, :lvisc, false) == true
@@ -309,10 +310,24 @@ function _conservation_write(io::IOStream, t::Real, n::Integer, tot::Vector{Floa
     flush(io)
 end
 
-function time_loop!(inputs, params, u, args...)
+# Use one RMS error for the entire solve. Shared nodes count once per rank.
+function _ode_step_options(adaptive, comm)
+    if !adaptive || MPI.Comm_size(comm) == 1
+        return (; adaptive)
+    end
+    function mpi_internalnorm(u, t)
+        u isa Number && return abs(u)
+        sums = MPI.Allreduce([Float64(sum(abs2, u)), Float64(length(u))], +, comm)
+        return sqrt(sums[1] / sums[2])
+    end
+    return (; adaptive, internalnorm = mpi_internalnorm)
+end
+
+function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_amr])
 
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
+    step_options = _ode_step_options(inputs[:ode_adaptive_solver], comm)
     partitioned_model = args[1]
     # Optional coupled-mode positional args: args[2] = is_coupled::Bool,
     # args[3] = coupling::CouplingData. Both default to "off" when callers
@@ -378,7 +393,7 @@ function time_loop!(inputs, params, u, args...)
     rad_time           = inputs[:radiation_time_step]
     lnew_mesh    = true   
     lwrite_time  = (inputs[:outformat] == VTK()) && (rank == 0)
-    lwrite_init  = !(inputs[:lrestart] || inputs[:lrestart_vtk] || inputs[:lrestart_amr])
+    lwrite_init  = !(inputs[:lrestart] || inputs[:lrestart_vtk] || amr_restart)
 
     if (lwrite_time == true)
         pvd_path = joinpath(inputs[:output_dir], "simulation.pvd")
@@ -581,14 +596,8 @@ function time_loop!(inputs, params, u, args...)
             if (lwrite_time == true)
                 append_pvd_entry(pvd_path, integrator.t, "iter_$(idx).pvtu")
             end
-            # Save p4est forest checkpoint alongside VTK for AMR restart support.
-            # p8est_save is MPI-collective: all ranks call together.
-            # Julia closures capture `partitioned_model` by binding — it always
-            # reflects the current forest after each AMR iteration.
+            # Save the AMR forest checkpoint alongside the output.
             if get(inputs, :lamr, false)
-                # PERF: GridapP4est is lazy-loaded; ensure it's in
-                # scope before the p8est_save underlying this call.
-                _ensure_amr_loaded!()
                 write_p4est_checkpoint(inputs[:output_dir], idx, partitioned_model)
             end
         end
@@ -967,7 +976,7 @@ function time_loop!(inputs, params, u, args...)
             saved_outdir = inputs isa Dict ? inputs[:output_dir] : nothing
             inputs isa Dict && (inputs[:output_dir] = warm_outdir)
             t0_w = params.tspan[1]
-            Δt_w = Float32(inputs[:Δt])
+            Δt_w = Float64(dt)
             # PERF: build the warmup problem with `remake(prob, …)` so it
             # has the IDENTICAL Julia type as `prob` — same `tspan`
             # container type (Vector vs Tuple was the previous mismatch),
@@ -995,11 +1004,11 @@ function time_loop!(inputs, params, u, args...)
             with_logger(NullLogger()) do
                 try
                     solve(warmup_prob,
-                          ode_alg, dt = dt,
+                          ode_alg; dt = dt,
                           callback = callbacks_main,
                           tstops = [t0_w + Δt_w],
                           save_everystep = false,
-                          adaptive = inputs[:ode_adaptive_solver],
+                          step_options...,
                           unstable_check = mpi_unstable_check,   # same type as the real solve: no recompile
                           saveat = warm_saveat)
                 catch e
@@ -1041,7 +1050,7 @@ function time_loop!(inputs, params, u, args...)
                 # State the heartbeat as it IS: the old fixed text ":lstep_heartbeat => true"
                 # was read as "the heartbeat is on" by decks that had it off.
                 # (:cfl_dt: the step that the warm-up's first update chose, which the run starts from)
-                _dt_msg = _DT_NOW[] > 0.0 ? _DT_NOW[] : Float64(inputs[:Δt])
+                _dt_msg = _DT_NOW[] > 0.0 ? _DT_NOW[] : Float64(dt)
                 @printf(" # Time loop running: next output at t = %.6g s (%.2f %s) (%d steps of Δt = %g%s). %s\n",
                         _next_out_t, time_unit(_next_out_t)..., max(1, ceil(Int, (_next_out_t - params.tspan[1])/_dt_msg)), _dt_msg,
                         _DT_NOW[] > 0.0 ? @sprintf(", following the CFL number %g", cfl_target) : "",
@@ -1102,11 +1111,11 @@ function time_loop!(inputs, params, u, args...)
 
         solution = with_logger(solve_logger) do
             solve(prob,
-                  ode_alg, dt=dt,
+                  ode_alg; dt=dt,
                   #callback = CallbackSet(cb,cb_rad), tstops = dosetimes,
                   callback = callbacks_main, tstops = tstops_all,
                   save_everystep = false,
-                  adaptive=inputs[:ode_adaptive_solver],
+                  step_options...,
                   unstable_check = mpi_unstable_check,
                   saveat = range(inputs[:tinit],
                                  inputs[:tend],
@@ -1171,11 +1180,11 @@ function time_loop!(inputs, params, u, args...)
             cb_min_h !== nothing && push!(_amr_cbs, cb_min_h)
             cb_mass !== nothing && push!(_amr_cbs, cb_mass)
             @mpi_time solution = solve(prob,
-                                ode_alg, dt=Float32(dt),
+                                ode_alg; dt=Float32(dt),
                                 callback = CallbackSet(_amr_cbs...),
                                 tstops = dosetimes,
                                 save_everystep = false,
-                                adaptive=inputs[:ode_adaptive_solver],
+                                step_options...,
                                 saveat = []);
             MPI.Barrier(comm)
             report_all_timers(prob.p.timers)

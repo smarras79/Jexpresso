@@ -1,0 +1,30 @@
+name: Set up JeGeom
+description: Resolve Jexpresso with its pinned JeGeom checkout
+inputs:
+  project:
+    description: Julia project to instantiate
+    default: '.'
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: Jexpresso/JeGeom.jl
+        ref: b14b21ada528f74f3a83a305b314070cd01689ba
+        path: .ci/JeGeom.jl
+        persist-credentials: false
+    - name: Resolve local packages
+      shell: bash
+      env:
+        JULIA_PROJECT: ${{ inputs.project }}
+        JULIA_PKG_PRECOMPILE_AUTO: '0'
+      run: |
+        julia --startup-file=no -e '
+          using Pkg
+          packages = [PackageSpec(path=abspath(".ci/JeGeom.jl"))]
+          if ENV["JULIA_PROJECT"] == "docs"
+              push!(packages, PackageSpec(path=pwd()))
+          end
+          Pkg.develop(packages)
+          Pkg.instantiate()
+        '

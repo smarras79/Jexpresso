@@ -4,7 +4,7 @@
  Every case listed in test/ci_cases.jl is run with CI_MODE=true and its HDF5
  output is compared against the reference solution committed in
  test/CI-ref/. Adding a test to this suite means adding one line to
- test/ci_cases.jl — this file never changes.
+ test/ci_cases.jl. The full suite also runs AMR and MPI tests.
 
  Run the whole suite locally with
 
@@ -42,7 +42,8 @@ const CASES = select_cases(SELECTION)
 # about the selection — so it belongs to a full-suite run, which is what CI
 # does. A developer narrowing to one case is not asking to be stopped by an
 # unrelated one.
-problems = validate(cases = CASES, orphans = length(CASES) == length(CI_CASES))
+const FULL_SUITE = length(CASES) == length(CI_CASES)
+problems = validate(cases = CASES, orphans = FULL_SUITE)
 isempty(problems) || error("test/ci_cases.jl is inconsistent with the " *
                            "repository:\n  " * join(problems, "\n  "))
 
@@ -56,6 +57,7 @@ isempty(problems) || error("test/ci_cases.jl is inconsistent with the " *
 # were not running. The per-case rows also carry per-case times, so a case
 # that has quietly grown to dominate the suite is visible.
 @testset verbose = true "Jexpresso CI suite" begin
+    FULL_SUITE && include("ci_amr.jl")
     if isempty(CASES)
         @warn "no CI cases selected — nothing to test"
     end

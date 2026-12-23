@@ -10,19 +10,8 @@
 #   - mesh.IPc_list_pg: child-side local interface node IPs for each parent-ghost NCF.
 #   - mesh.IPp_list_cg: parent-side local interface node IPs for each child-ghost NCF.
 #
-# For purely spatial AMR, the Lagrange interpolation weights needed to express
-# hanging child nodes in terms of parent nodes can be built entirely from:
-#   1. Local child interface nodes (always available).
-#   2. Ghost parent interface nodes (global IPs in mesh.pgip_ghost, convertible
-#      to local IPs via mesh.gip2ip).
-#
-# After building these constraints, the GMRES AllReduce correctly combines
-# contributions from all ranks for both the LHS (R*A*P) and RHS (R*b) because:
-#   - Ghost parent DOFs appear in ip2gip_spa with valid global IDs.
-#   - The GMRES global solution x covers all global DOFs, so P_spatial*solution
-#     correctly fills hanging node values from parent values (including ghost parents).
-#
-# No additional MPI communication is required beyond what the mesh setup provides.
+# A shared periodic DOF can have several physical coordinates on one face.
+# Transfer the geometry in face order and use global IDs for the weights.
 
 """
     exchange_spatial_ghosts(
@@ -70,93 +59,37 @@ end
 # ============================================================================
 
 """
-    fetch_parent_face_coordinates(mesh, rank, comm) -> Dict{Int, NTuple{3,Float64}}
+    fetch_parent_face_coordinates(mesh, rank, comm; by_face=false)
 
-Two-round point-to-point coordinate exchange for cross-rank NCF parent nodes.
-
-Round 1: each rank sends the global IPs it needs (from mesh.pgip_ghost) to the
-         owning ranks (from mesh.pgip_owner).
-Round 2: each owner looks up its local coordinates and sends (gip, x, y, z) back.
-
-Returns a Dict mapping parent_global_ip → (x, y, z).
-Local nodes that ARE already in the local mesh are also added to the cache.
+Return parent coordinates by global node ID. With `by_face=true`, return
+one coordinate tuple per entry of `mesh.pgip_ghost`, preserving both ends
+of a periodic line even when they share the same global node ID.
 """
-function fetch_parent_face_coordinates(
-    mesh::St_mesh, rank::Int, comm::MPI.Comm
-)
-    coord_cache = Dict{Int, NTuple{3,Float64}}()
-
-    # ── Add locally available parent nodes (gip2ip gives a valid index) ──────
-    for gip in mesh.pgip_ghost
-        gip <= 0 && continue
-        gip > length(mesh.gip2ip) && continue
-        lip = Int(mesh.gip2ip[gip])
-        lip >= 1 && lip <= mesh.npoin || continue
-        coord_cache[gip] = (mesh.coords[1,lip], mesh.coords[2,lip], mesh.coords[3,lip])
+function fetch_parent_face_coordinates(mesh::St_mesh, rank::Int, comm::MPI.Comm; by_face=false)
+    # Face order can differ on the two ranks. Match the complete ordered
+    # list of global IDs, retaining repeated IDs within each face.
+    n = mesh.nsd == 2 ? mesh.ngl : mesh.ngl^2
+    nodes = Tuple{Int,NTuple{3,Float64}}[]
+    for ip in mesh.IPp_list_cg
+        xyz = (mesh.coords[1, ip], mesh.coords[2, ip], mesh.coords[3, ip])
+        push!(nodes, (mesh.ip2gip[ip], xyz))
+    end
+    received, _ = send_and_receive(nodes, mesh.cgip_owner, comm)
+    starts = Dict{Vector{Int},Int}()
+    for k in 1:n:length(received)
+        starts[[received[i][1] for i in k:k+n-1]] = k
     end
 
-    nprocs = MPI.Comm_size(comm)
-    if nprocs == 1
-        return coord_cache
-    end
-
-    # ── Filter: GIPs not already resolved locally ────────────────────────────
-    needed_gips   = Int[]
-    needed_owners = Int[]
-    for k = 1:length(mesh.pgip_ghost)
-        gip   = Int(mesh.pgip_ghost[k])
-        owner = Int(mesh.pgip_owner[k])
-        gip   <= 0 && continue
-        owner == rank && continue           # we own it (already in cache above)
-        haskey(coord_cache, gip) && continue
-        push!(needed_gips,   gip)
-        push!(needed_owners, owner)
-    end
-
-    # NOTE: do NOT return early here even if needed_gips is empty.
-    # Ranks with no child NCFs may still own parent nodes that other ranks are
-    # requesting. All ranks must participate in every send_and_receive call
-    # (each uses MPI.Alltoall internally) to avoid deadlock.
-
-    # ── Round 1: send GIP requests to owners ─────────────────────────────────
-    recv_gip_requests, request_senders =
-        send_and_receive(needed_gips, needed_owners, comm)
-
-    # ── Build coordinate responses for received requests ─────────────────────
-    n_recv = length(recv_gip_requests)
-    resp_gips = Vector{Int}(undef, n_recv)
-    resp_x    = Vector{Float64}(undef, n_recv)
-    resp_y    = Vector{Float64}(undef, n_recv)
-    resp_z    = Vector{Float64}(undef, n_recv)
-
-    for k = 1:n_recv
-        gip = Int(recv_gip_requests[k])
-        resp_gips[k] = gip
-        lip = (gip >= 1 && gip <= length(mesh.gip2ip)) ? Int(mesh.gip2ip[gip]) : 0
-        if lip >= 1 && lip <= mesh.npoin
-            resp_x[k] = mesh.coords[1,lip]
-            resp_y[k] = mesh.coords[2,lip]
-            resp_z[k] = mesh.coords[3,lip]
-        else
-            # GIP requested from us but not in our local mesh — should not happen
-            # if pgip_owner is correct. Respond with zeros as fallback.
-            resp_x[k] = 0.0; resp_y[k] = 0.0; resp_z[k] = 0.0
+    gids = mesh.pgip_ghost
+    coords = Vector{NTuple{3,Float64}}(undef, length(gids))
+    for k in 1:n:length(gids)
+        start = get(starts, gids[k:k+n-1], 0)
+        start > 0 || error("Rank $rank could not match the remote parent face at offset $k")
+        for i in 0:n-1
+            coords[k+i] = received[start+i][2]
         end
     end
-
-    # ── Round 2: send coordinates back to requesters ─────────────────────────
-    recv_gips_back, _ = send_and_receive(resp_gips, request_senders, comm)
-    recv_x,         _ = send_and_receive(resp_x,    request_senders, comm)
-    recv_y,         _ = send_and_receive(resp_y,    request_senders, comm)
-    recv_z,         _ = send_and_receive(resp_z,    request_senders, comm)
-
-    for k = 1:length(recv_gips_back)
-        gip = Int(recv_gips_back[k])
-        gip > 0 || continue
-        coord_cache[gip] = (recv_x[k], recv_y[k], recv_z[k])
-    end
-
-    return coord_cache
+    return by_face ? coords : Dict{Int,NTuple{3,Float64}}(zip(gids, coords))
 end
 
 # ============================================================================
@@ -173,7 +106,7 @@ end
 Build Lagrange interpolation constraints for cross-rank parent-ghost NCFs.
 
 For each NCF where the child element is LOCAL and the parent is on ANOTHER rank:
-  - Fetches parent face node coordinates via MPI (two-round exchange).
+  - Fetches parent face node coordinates in a single MPI exchange.
   - Builds Lagrange interpolation weights from child/parent face coordinates.
   - Stores constraints in spatial_amr_cache.cross_rank_parent_weights using
     GLOBAL spatial IPs for the parent (no valid local IP exists on this rank).
@@ -192,7 +125,7 @@ function build_spatial_constraints_parent_ghost(
     num_skipped = 0
 
     # ── Pre-fetch all parent face node coordinates via MPI ────────────────────
-    coord_cache = fetch_parent_face_coordinates(mesh, rank, comm)
+    parent_coords = fetch_parent_face_coordinates(mesh, rank, comm; by_face=true)
 
     for pg_idx = 1:num_ncf_pg
         local_facet_id = Int(mesh.lfid_pg[pg_idx])
@@ -221,16 +154,10 @@ function build_spatial_constraints_parent_ghost(
             continue
         end
 
-        # Check that all parent coordinates are available in the cache
-        if !all(gip -> haskey(coord_cache, gip), parent_global_ips)
-            num_skipped += 1
-            continue
-        end
-
-        # ── Build Lagrange interpolation matrices using coordinate cache ───────
         try
+            coords = view(parent_coords, offset_start:offset_end)
             L1, L2 = build_spatial_interpolation_matrices_with_coord_cache(
-                local_facet_id, IPc_nodes, parent_global_ips, mesh, coord_cache, ngl
+                local_facet_id, IPc_nodes, parent_global_ips, mesh, coords, ngl
             )
 
             # ── Store cross-rank constraints (global parent IPs) ──────────────

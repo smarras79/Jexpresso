@@ -1,12 +1,21 @@
 # MPI Parallel Scaling Audit
 
-Static reading of the MPI parallelization on branch
-`claude/sharp-thompson-OmWOs` after the wholesale infra swap from
-`origin/hw/giga_les`. **This is a code review, not a benchmark.** It
-identifies anti-patterns and synchronization points that would prevent
-good strong/weak scaling; it does *not* prove scaling. Real scaling
-claims require a measured strong/weak sweep (1, 2, 4, … ranks at fixed
-problem size, wall-time per timestep, plot efficiency).
+This historical audit records hypotheses about MPI costs. The line
+numbers and scaling estimates below describe the audited version.
+Use the following entry points to measure the current implementation.
+
+- JeGeom reads the coarse Gmsh data on rank zero and broadcasts it.
+  `src/kernel/mesh/jegeom_model.jl` builds the static local model. With
+  `:lxy_partition => true`, the default partition uses columns. The
+  optional `:lxy_partition_balanced` balances cell counts within that path.
+  With `:lxy_partition => false`, cell centroids are ordered along a
+  Morton curve and split into contiguous blocks.
+- `src/kernel/mesh/jegeom_forest.jl` uses distributed p4est forests for
+  adaptive runs. Compare balance after each partition and track shared
+  nodes as well as elements. Equal cell counts can hide expensive halos.
+- The [North Atlantic measurements](src/features/performance.md) distinguish
+  fixed-grid scaling from the additional communication for adaptive
+  constraints.
 
 ## Punch list
 
@@ -128,10 +137,8 @@ collective-free.
 
 ### 5. Initialization
 
-- Gmsh read: `mesh.jl:65, 70` — `@outputrootonly` reads on rank 0 then
-  partitions (`DiscreteModel(parts, smodel, cell_to_part)` line 68).
-  Rank 0 holds the full mesh in memory → **BROKEN for meshes > ~10 M
-  cells regardless of rank count.**
+- Measure the peak memory of the coarse mesh on each rank during
+  `JeGeom.read_gmsh` and construction of local connectivity.
 - `find_gip_owner` and `restructure_for_periodicity` are O(global mesh)
   on rank 0. Expect minutes at > 1024 ranks for > 10 M-DOF meshes.
 - `Axb_rad_mpi.jl:29, 32, 214, 234, 263` and
@@ -205,9 +212,8 @@ answered. Filing the plan here so it does not get lost.
    - `ParMETIS_jll` — Yggdrasil ships the C library, but I am not aware
      of a high-level Julia wrapper. May need to write the ccalls
      directly, which is real work.
-   - Native partitioning hooks in `GridapDistributed` /
-     `PartitionedArrays` (already deps in `Project.toml`). Worth a
-     careful read before reinventing.
+   - JeGeom uses p4est to repartition adaptive meshes. Evaluate that
+     partition against the same load-balance and communication metrics.
    - **Decision needed**: do we accept the serial-METIS limitation
      (partition on rank 0, broadcast assignment), or commit to
      ParMETIS_jll and the wrapper work?
@@ -225,19 +231,14 @@ answered. Filing the plan here so it does not get lost.
      :partitioner => :parmetis | :metis | :xy | :gmsh   # default :xy
      ```
 
-3. **Adjacency-graph source.** ParMETIS needs a CSR-format cell graph
-   (each cell + neighbours via shared face). Gridap should expose this
-   via `get_cell_faces` / `get_face_cells`, but the exact wiring needs
-   verification. For 3-D high-order spectral elements, neighbour
-   relationship is via faces (not vertices), so use the **3-D-face**
-   topology, not vertex topology.
+3. **Adjacency graph.** Build a cell graph from the incident cells of
+   each shared facet using `JeGeom.face_cells`. Count a shared edge in
+   2D or a shared face in 3D. Handle periodic pairs explicitly.
 
-4. **Interaction with p4est / AMR.** When `inputs[:lamr] == true` the
-   mesh is an `OctreeDistributedDiscreteModel` and p4est handles
-   partitioning internally on refine/coarsen. A METIS partition would
-   only apply to the initial coarse mesh; p4est takes over afterwards.
-   Confirm this does not double-partition or invalidate p4est's
-   internal connectivity.
+4. **Interaction with AMR.** The adaptive path uses `JeGeom.P4estForest`.
+   Native p4est repartitioning changes ownership after mesh updates.
+   A graph partition of the original cells alone cannot predict the
+   distribution of the adapted mesh.
 
 5. **Interaction with periodic restructuring.**
    `restructure_for_periodicity.jl` already does heavy rank-0 work
@@ -249,8 +250,8 @@ answered. Filing the plan here so it does not get lost.
 
 1. **Spike** (~half day): in a scratch script, partition a 10k-cell
    3-D theta mesh with `Metis.jl` on rank 0, broadcast the assignment,
-   construct `DiscreteModel(parts, smodel, cell_to_part)` exactly as
-   `_compute_xy_partition` does today. Compare min/avg/max/imbalance
+   build local models using the cell assignment in `jegeom_model.jl`.
+   Compare min/avg/max/imbalance
    against the xy-bin partition. If imbalance is comparable or worse,
    stop — the win is too small to justify the dependency.
 
@@ -284,8 +285,8 @@ answered. Filing the plan here so it does not get lost.
 ### Risks / unknowns
 
 - `ParMETIS_jll` build status on macOS arm64 not verified.
-- Gridap's cell-adjacency exposure may not be CSR-shaped; conversion
-  cost is O(nelem) but adds complexity.
+- Measure the cost of packing the facet incidence data into CSR and
+  suppressing duplicate neighbours.
 - p4est-managed AMR paths may render the partition irrelevant for
   AMR runs (METIS only helps the initial coarse mesh).
 - `restructure_for_periodicity` rank-0 invariants need verification

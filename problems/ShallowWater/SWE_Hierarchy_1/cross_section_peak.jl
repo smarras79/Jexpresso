@@ -5,7 +5,7 @@
 # y = 20 km section
 # at every integer second, writes one-second VTK output, and saves a CSV/plot.
 
-using Jexpresso, MPI, PartitionedArrays, Plots
+using Jexpresso, MPI, Plots
 
 const CASE_DIR = @__DIR__
 include(joinpath(CASE_DIR, "wave_speed_analysis.jl"))
@@ -30,11 +30,11 @@ for file in ("user_inputs.jl", "user_flux.jl", "user_source.jl", "user_bc.jl",
     Base.include(Jexpresso, joinpath(CASE_DIR, file))
 end
 
-MPI.Init()
+MPI.Initialized() || MPI.Init()
 const COMM = MPI.COMM_WORLD
 const RANK = MPI.Comm_rank(COMM)
 
-with_mpi() do distribute
+let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
     RANK == 0 && mkpath(OUTPUT_DIR)
     MPI.Barrier(COMM)
 

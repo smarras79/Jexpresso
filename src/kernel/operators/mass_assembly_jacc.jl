@@ -39,10 +39,10 @@ function sparse_mass_assembly_3Dby2D_jacc(
     # Set JACC backend
     if backend == :CUDA
         JACC.set_backend("cuda")
-        JACC.@init_backend
+        @eval JACC.@init_backend
     elseif backend == :AMDGPU
         JACC.set_backend("amdgpu")
-        JACC.@init_backend
+        @eval JACC.@init_backend
     end
 
     # Pre-compute maximum entries per element

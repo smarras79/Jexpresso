@@ -1160,73 +1160,16 @@ function DSS_global_RHS!(RHS, g_dss_cache, neqs)
     
 end
 
-function DSS_global_RHS_pvector!(RHS, g_dss_cache, neqs)
-    for i = 1:neqs
-       DSS_global_RHS_v0!(@view(RHS[:,i]), g_dss_cache)
-    end
-end
-
-function DSS_global_RHS_v0!(M, pM)
-    # # @info ip2gip
-
-    # pM = pvector(values->@view(M[:]), row_partition)
-    sizeM = length(M)
-    # pM = map(parts, local_values(pM)) do part, localpM
-    #     @info part, length(localpM), sizeM
-    #     localpM = copy(M)
-    # end
-
-    map( partition(pM)) do values
-        for i = 1:sizeM
-            values[i] = M[i]
-        end
-    end
-
-
-    assemble!(pM) |> wait
-    consistent!(pM) |> wait
-    map(local_values(pM)) do values
-        for i = 1:sizeM
-            M[i] = values[i]
-        end
-    end
-end
-
-
 function DSS_global_mass!(SD, M, ip2gip, gip2owner, parts, npoin, gnpoin)
 
     if SD == NSD_1D()
         return nothing
     end
-    
-    #check_memory(" in sem_setup before setup_assembler.")
+
     g_dss_cache = setup_assembler(SD, M, ip2gip, gip2owner)
-    #check_memory(" in sem_setup after setup_assembler.")
-    
-    assemble_mpi!(M,g_dss_cache)
-
-    return g_dss_cache
-    
-end
-
-function DSS_global_mass_pvector!(SD, M, ip2gip, gip2owner, parts, npoin, gnpoin)
-    # @info ip2gip
-    row_partition = map(parts) do part
-        row_partition = LocalIndices(gnpoin,part,ip2gip,gip2owner)
-        # gM = M
-        row_partition
-    end
-    g_dss_cache = pvector(values->@view(M[:]), row_partition)
-
-    assemble!(g_dss_cache) |> wait
-    consistent!(g_dss_cache) |> wait
-    M = map(local_values(g_dss_cache)) do values
-        M = values
-        M
-    end
+    assemble_mpi!(M, g_dss_cache)
     return g_dss_cache
 end
-
 
 
 function matrix_wrapper(::ContGal, SD, QT, basis::St_Lagrange, ω, mesh, metrics, N, Q, TFloat;
@@ -1301,7 +1244,11 @@ function matrix_wrapper(::ContGal, SD, QT, basis::St_Lagrange, ω, mesh, metrics
     
     if (inputs[:ladapt] == true)
         DSS_nc_scatter_mass!(M, SD, QT, Me, mesh.connijk, mesh.poin_in_edge, mesh.non_conforming_facets,
-                                   mesh.non_conforming_facets_children_ghost, mesh.ip2gip, mesh.gip2ip, mesh.cgip_ghost, mesh.cgip_owner, N, interp)
+                                   mesh.non_conforming_facets_children_ghost, mesh.ip2gip, mesh.gip2ip, mesh.cgip_ghost, mesh.cgip_owner, N, interp,
+                                   mesh.ip_dup_next)
+       end
+    if (inputs[:ladapt] == true)
+        _nc_sync_ncf!(M, mesh)
     end
     if (inputs[:bdy_fluxes])
         if SD == NSD_3D()

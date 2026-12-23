@@ -203,7 +203,7 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     #          a forest: every rank owns floor(N/P) or ceil(N/P) cells on
     #          any grid, flat, 3D or a curved shell.
     #
-    # `false` used to call GridapGmsh's distributed constructor
+    # `false` uses the Morton-curve partition (p4est convention).
     # `GmshDiscreteModel(parts, file)` instead. Besides parsing the file
     # on every rank (and SIGBUSing on Apple Silicon + Open MPI), it gave
     # each rank a layer of GHOST cells on top of the ones it owns, and
@@ -1010,7 +1010,7 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     end
     # NOTE :lmerge_coincident_nodes / :node_merge_tol are gone with the bespoke
     # shell reader. A watertight gmsh grid carries one node per seam location
-    # already, and Gridap's topology is built from the node ids in the file, so
+    # already, and the topology is built from the node ids in the file, so
     # there is nothing to merge. A grid that really does duplicate its seam
     # nodes is a broken grid: fix it in gmsh (share the curves between panels)
     # rather than stitching it back together at read time.
@@ -2124,16 +2124,28 @@ function mod_inputs_check(inputs, key, value, error_or_warning::String)
 
 end
 
-function build_tspan(inputs, TFloat)
-    if get(inputs, :lamr, false) == true
-        amr_freq = inputs[:amr_freq]
-        Δt_amr   = amr_freq * inputs[:Δt]
-        [TFloat(inputs[:tinit]), TFloat(inputs[:tinit] + inputs[:amr_start_time] + Δt_amr)]
-    else
-        [TFloat(inputs[:tinit]), TFloat(inputs[:tend])]
+function _initial_time_window(inputs, T, run_start)
+    t, tend = T(inputs[:tinit]), T(inputs[:tend])
+    get(inputs, :lamr, false) || return (tspan = [t, tend], adapt_now = false)
+
+    interval = inputs[:amr_freq] * inputs[:Δt]
+    interval > 0 || throw(ArgumentError("AMR requires a positive :amr_freq * :Δt"))
+    restarting = get(inputs, :lrestart_amr, false) && inputs[:tinit] > run_start
+    origin = restarting ? run_start : inputs[:tinit]
+    next_adapt = T(origin + inputs[:amr_start_time] + interval)
+    adapt_now = false
+    if restarting
+        # Diagnostic checkpoints precede the AMR pass at the same time.
+        k = max(0, round(Int, (t - next_adapt) / interval))
+        nearest = T(next_adapt + k * interval)
+        tol = min(interval / 4, 8 * eps(max(abs(t), abs(nearest))))
+        adapt_now = t < tend && abs(t - nearest) <= tol
+        next_adapt = (adapt_now || nearest <= t) ? T(nearest + interval) : nearest
     end
+    return (tspan = [t, min(tend, next_adapt)], adapt_now = adapt_now)
 end
 
+build_tspan(inputs, TFloat) = _initial_time_window(inputs, TFloat, inputs[:tinit]).tspan
 
 function mod_inputs_print_welcome(rank = 0)
     if rank == 0

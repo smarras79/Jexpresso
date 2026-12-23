@@ -31,6 +31,7 @@ if ccall(:jl_generating_output, Cint, ()) == 0
     MPI.Init()
 end
 using KernelAbstractions
+import JACC
 # PERF: the following five `using`s eagerly load big package binaries
 # on every MPI rank (Revise ~150 MB, BenchmarkTools, SnoopCompile,
 # UnicodePlots, Geodesy) and were not referenced anywhere in the source
@@ -101,23 +102,8 @@ using Serialization
 # using UnicodePlots
 using Printf
 
-using Gridap
-using Gridap.Arrays
-using Gridap.Arrays: Table
-using Gridap.Geometry
-using Gridap.Fields
-using Gridap.ReferenceFEs
-using Gridap.CellData
-using Gridap.Adaptivity
-# PERF: `using Gridap.Geometry: GridMock` was unused (only re-imported
-# in src/kernel/mesh/Geom.jl, never referenced). Removed.
-using GridapDistributed
-using PartitionedArrays
-using GridapGmsh
-
 import Jansson_jll
-using GridapP4est
-using P4est_wrapper
+import JeGeom
 
 using PrecompileTools
 import Preferences   # the coupled precompile workload's case (bottom of this file)
@@ -126,6 +112,11 @@ import Preferences   # the coupled precompile workload's case (bottom of this fi
 TInt   = Int64
 TFloat = Float64
 cpu    = true
+
+# AMR refinement flag values (Cint, matching p4est user_data convention).
+const nothing_flag = Cint(0)
+const refine_flag  = Cint(1)
+const coarsen_flag = Cint(2)
 
 using DocStringExtensions
 
@@ -199,6 +190,11 @@ include(joinpath( "kernel", "physics", "radiative_heating.jl"))
 include(joinpath( "kernel", "physics", "optical_depth_integral.jl"))
 
 include(joinpath( "kernel", "mesh", "Geom.jl"))
+
+include(joinpath( "kernel", "mesh", "jegeom_io.jl"))
+
+include(joinpath( "kernel", "mesh", "jegeom_model.jl"))
+include(joinpath( "kernel", "mesh", "jegeom_forest.jl"))
 
 include(joinpath( "kernel", "mesh", "mesh.jl"))
 
@@ -283,6 +279,9 @@ include(joinpath( "kernel", "rom", "pod.jl"))
 # applied at every stage.
 include(joinpath( "kernel", "solvers", "sphere_walls.jl"))
 include(joinpath( "kernel", "solvers", "sphere_time_loop.jl"))
+include(joinpath( "kernel", "solvers", "sphere_amr.jl"))
+include(joinpath("kernel", "operators", "sphere_rhs_jacc.jl"))
+include(joinpath("kernel", "solvers", "sphere_jacc.jl"))
 
 include(joinpath("kernel", "operators", "Axb_rad_mpi.jl"))
 
@@ -581,24 +580,6 @@ function _ensure_hdf5_loaded!()
     _HDF5_LOADED[] && return nothing
     @eval Jexpresso import HDF5: h5open, h5read, h5write
     _HDF5_LOADED[] = true
-    return nothing
-end
-
-# ─── AMR / p4est forest ──────────────────────────────────────────────
-# GridapP4est + P4est_wrapper are touched only by the AMR-style paths:
-#   * mesh.jl  :: UniformlyRefinedForestOfOctreesDiscreteModel,
-#                 OctreeDistributedDiscreteModel, GridapP4est.pXest_copy
-#   * mesh.jl  :: load_p4est_checkpoint_model (uses P4est_wrapper.p8est_*)
-#   * sem_setup.jl :: AMR restart branch
-#   * TimeIntegrators.jl :: write_p4est_checkpoint
-# All gated by `inputs[:ladapt]`, `inputs[:linitial_refine]`,
-# `inputs[:lamr]`, or `inputs[:lrestart_amr]`.
-const _AMR_LOADED = Ref(true)
-# GridapP4est and P4est_wrapper are loaded eagerly at module load time
-# (top of Jexpresso.jl) to avoid Julia world-age errors: the @eval lazy-
-# load approach bumped the world counter after mesh.jl was compiled,
-# making OctreeDistributedDiscreteModel inaccessible from compiled code.
-function _ensure_amr_loaded!()
     return nothing
 end
 

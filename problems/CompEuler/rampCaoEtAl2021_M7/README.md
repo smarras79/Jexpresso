@@ -500,4 +500,4 @@ the DSGS kernel or the positivity repair on this case. The coarse mesh was
 validated structurally (all nodes used, all quads positively oriented, extents,
 the five physical names including `"domain"`, boundary counts scaling exactly) and
 comes from the same generator as the two shipped meshes with only the resolution
-constants changed — but it has not been read by GridapGmsh here.
+constants changed. The structural check did not exercise the solver mesh reader.

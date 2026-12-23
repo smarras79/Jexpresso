@@ -25,7 +25,7 @@ Requires a variable named `rank` (integer MPI rank) to be in scope at the call s
 
 # Example
 ```julia
-model = @outputrootonly GmshDiscreteModel(parts, filename, renumber=true)
+model = @outputrootonly f(args...)
 ```
 """
 macro outputrootonly(expr)

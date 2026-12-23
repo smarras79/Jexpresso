@@ -90,9 +90,9 @@ Base.@kwdef mutable struct St_gr{TFloat, backend} <:AbstractIntegrationPointAndW
 end
 
 
-Base.@kwdef mutable struct St_Lagrange{TFloat, backend} <:AbstractInterpolationBasis
-    ψ  = KernelAbstractions.zeros(backend, TFloat, 0, 0)#mesh.ngl, mesh.ngl)
-    dψ = KernelAbstractions.zeros(backend, TFloat, 0, 0)#mesh.ngl, mesh.ngl)    
+Base.@kwdef mutable struct St_Lagrange{TFloat, backend, Arr} <:AbstractInterpolationBasis
+    ψ::Arr  = KernelAbstractions.zeros(backend, TFloat, 0, 0) # mesh.ngl, mesh.ngl
+    dψ::Arr = KernelAbstractions.zeros(backend, TFloat, 0, 0) # mesh.ngl, mesh.ngl
 end
 
 mutable struct St_ScaledLaguerre{TFloat} <:AbstractInterpolationBasis
@@ -192,7 +192,8 @@ function build_Interpolation_basis!(TP::LagrangeBasis, ξ, ξq, T, backend)
     N  = (Nξ + 1)
     Q  = (Qξ + 1)
     
-    basis = St_Lagrange{T, backend}(KernelAbstractions.zeros(backend, TFloat, N,Q), KernelAbstractions.zeros(backend, TFloat, N,Q))
+    Arr = typeof(KernelAbstractions.zeros(backend, TFloat, N, Q))
+    basis = St_Lagrange{T, backend, Arr}(KernelAbstractions.zeros(backend, TFloat, N,Q), KernelAbstractions.zeros(backend, TFloat, N,Q))
     (basis.ψ, basis.dψ) = LagrangeInterpolatingPolynomials_classic(ξ, ξq, T, backend)
     
     return basis
@@ -209,7 +210,8 @@ function build_Interpolation_basis!(TP::ScaledLaguerreBasis, ξ, ξq, beta, T, b
 
     N  = (Nξ + 1)
     Q  = (Qξ + 1)
-    basis = St_Lagrange{T, backend}(KernelAbstractions.zeros(backend, TFloat, N,Q), KernelAbstractions.zeros(backend, TFloat, N,Q))
+    Arr = typeof(KernelAbstractions.zeros(backend, TFloat, N, Q))
+    basis = St_Lagrange{T, backend, Arr}(KernelAbstractions.zeros(backend, TFloat, N,Q), KernelAbstractions.zeros(backend, TFloat, N,Q))
     (basis.ψ, basis.dψ) = LagrangeLaguerreBasis(ξ, ξq, beta,T, backend)
     if rank == 0 println(" # built laguerre basis ..... DONE") end
     return basis

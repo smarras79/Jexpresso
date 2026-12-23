@@ -2,7 +2,7 @@
 # Run from the repository root with:
 #   julia --project=. test/test_build_gradient_2d.jl
 
-using Test, Jexpresso, MPI, PartitionedArrays
+using Test, Jexpresso, MPI
 
 const CASE_DIR = joinpath(@__DIR__, "..", "problems", "ShallowWater", "SWE_Hierarchy_1")
 const DOMAIN_LENGTH = 40000.0
@@ -22,7 +22,7 @@ for file in ("user_inputs.jl", "user_flux.jl", "user_source.jl", "user_bc.jl",
     Base.include(Jexpresso, joinpath(CASE_DIR, file))
 end
 
-MPI.Init()
+MPI.Initialized() || MPI.Init()
 const COMM = MPI.COMM_WORLD
 const RANK = MPI.Comm_rank(COMM)
 const OUTPUT_ROOT = MPI.bcast(RANK == 0 ? mktempdir(; prefix="build_gradient_2d_") : "", 0, COMM)
@@ -43,7 +43,7 @@ function analytic_quantities(x, y)
 end
 
 @testset "2D build_gradient against analytic polynomials" begin
-    with_mpi() do distribute
+    let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
         inputs = Jexpresso.user_inputs()
         merge!(inputs, Dict(
             :output_dir => OUTPUT_ROOT,

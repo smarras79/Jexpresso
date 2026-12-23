@@ -4,7 +4,7 @@ function params_setup(sem,
                       OUTPUT_DIR::String,
                       T,
                       tspan = [T(inputs[:tinit]), T(inputs[:tend])];
-                      coupling = nothing)
+                      coupling = nothing, restored_amr_state = false)
     
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
@@ -273,16 +273,19 @@ function params_setup(sem,
             println(" # start conformity4ncf_q!")
         end
         g_dss_cache_qp = setup_assembler(sem.mesh.SD, qp.qn, sem.mesh.ip2gip, sem.mesh.gip2owner)
-        conformity4ncf_q!(qp.qn, rhs_el_tmp, @view(utmp[:,:]), vaux, 
-                          g_dss_cache_qp,
-                          sem.mesh.SD, 
-                          sem.QT, sem.mesh.connijk,
-                          sem.mesh, sem.matrix.Minv, 
-                          sem.metrics.Je, sem.ω, sem.AD, 
-                          q_el, q_el_pro,
-                          cache_ghost_p, q_ghost_p,
-                          cache_ghost_c, q_ghost_c,
-                          sem.interp; ladapt=inputs[:ladapt], neqs=qp.neqs)
+        # A checkpoint already contains the evolved solution on this mesh.
+        if !restored_amr_state
+            conformity4ncf_q!(qp.qn, rhs_el_tmp, @view(utmp[:,:]), vaux,
+                              g_dss_cache_qp,
+                              sem.mesh.SD,
+                              sem.QT, sem.mesh.connijk,
+                              sem.mesh, sem.matrix.Minv,
+                              sem.metrics.Je, sem.ω, sem.AD,
+                              q_el, q_el_pro,
+                              cache_ghost_p, q_ghost_p,
+                              cache_ghost_c, q_ghost_c,
+                              sem.interp; ladapt=inputs[:ladapt], neqs=qp.neqs)
+        end
         conformity4ncf_q!(qp.qe, rhs_el_tmp, @view(utmp[:,:]), vaux, 
                           g_dss_cache_qp,
                           sem.mesh.SD, 
