@@ -17,7 +17,10 @@ const bytes = zeros(Int, 2)
 const root = dirname(dirname(pathof(Jexpresso)))
 const basin = "NorthAtlanticReducedGravity20S75N"
 const source = joinpath(root, "problems", "ShallowWater", basin)
-const adaptive = "--amr" in ARGS
+const level2 = "--amr-l2" in ARGS
+const adaptive = level2 || "--amr" in ARGS
+const initial_level = level2 ? 1 : 0
+const max_level = initial_level + 1
 const steps = adaptive ? 8 : parse(Int, get(ENV, "SPHERE_STEPS", "100"))
 const sizes = Int[]
 const constrained = Ref(0)
@@ -72,8 +75,10 @@ if rank == 0
             trial[:lamr] = true
             trial[:amr_freq] = 2
             trial[:amr_depth_range] = 0.001
-            trial[:amr_max_level] = 1
-            trial[:Δt] = 100.0
+            trial[:linitial_refine] = $(initial_level > 0)
+            trial[:init_refine_lvl] = $initial_level
+            trial[:amr_max_level] = $max_level
+            trial[:Δt] = $(level2 ? 50.0 : 100.0)
         end
         trial[:tend] = trial[:Δt]*$steps
         trial[:ndiagnostics_outputs] = $(adaptive ? steps : 4)
@@ -103,8 +108,8 @@ if gpu
     @test all(iszero, allocs) && all(iszero, bytes)
 end
 if adaptive
-    @test mesh.gnelem > 26968
-    @test maximum(mesh.ad_lvl) == 1
+    @test mesh.gnelem > 26968 * 4^initial_level
+    @test MPI.Allreduce(maximum(mesh.ad_lvl), MPI.MAX, comm) == max_level
 end
 @test all(isfinite, q.qn)
 @test minimum(q.qn[:,1]) > 0

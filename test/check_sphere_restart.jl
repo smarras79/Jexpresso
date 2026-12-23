@@ -1,13 +1,15 @@
 # julia --project=. test/check_sphere_restart.jl [--amr] continuous4 restart1 restart4 restart8
 # julia --project=. test/check_sphere_restart.jl --jacc cpu1 gpu1 gpu2
 # julia --project=. test/check_sphere_restart.jl --jacc-amr cpu1 gpu1 gpu2
+# julia --project=. test/check_sphere_restart.jl --jacc-amr-l2 cpu1 gpu1 gpu2
 using Test, Printf
 using Jexpresso: _sphere_pieces, read_vtu_point_data, read_vtu_cell_data, _vtu_connectivity
 
 const state_names = ["phi", "phiu", "phiv", "phiw"]
 const fields = [state_names; "h"; "u"; "v"; "w";
                 ["dsgs_$(lag)_$v" for lag in ("qnm1", "qnm2") for v in state_names]]
-const adaptive = !isempty(ARGS) && first(ARGS) in ("--amr", "--jacc-amr")
+const level2 = !isempty(ARGS) && first(ARGS) == "--jacc-amr-l2"
+const adaptive = level2 || (!isempty(ARGS) && first(ARGS) in ("--amr", "--jacc-amr"))
 forest(dir, i) = joinpath(dir, i == 0 ? "sphere_grid_ho.p4est" : @sprintf("sphere_%04d.p4est", i))
 
 # Compare by global element and VTK corner, independent of the reader's node map.
@@ -93,7 +95,7 @@ end
 
 function compare_jacc(dirs)
     length(dirs) == 3 || error("Expected cpu1 gpu1 gpu2 output directories")
-    dt, stride, frames = adaptive ? (100.0, 1, 8) : (500.0, 25, 4)
+    dt, stride, frames = adaptive ? (level2 ? 50.0 : 100.0, 1, 8) : (500.0, 25, 4)
     sizes = Int[]
     for i in 0:frames
         ref = frame(dirs[1], i, 1, stride*i; dt, viscosity=i > 0)
@@ -121,12 +123,12 @@ function compare_jacc(dirs)
         end
     end
     if adaptive
-        @test sizes[1:3] == fill(26968,3)
+        @test sizes[1:3] == fill(level2 ? 107872 : 26968, 3)
         @test all(i -> sizes[i+1] > sizes[i], (3,5,7))
     end
 end
 
-if !isempty(ARGS) && first(ARGS) in ("--jacc", "--jacc-amr")
+if !isempty(ARGS) && first(ARGS) in ("--jacc", "--jacc-amr", "--jacc-amr-l2")
     @testset "North Atlantic JACC" begin
         compare_jacc(ARGS[2:end])
     end
