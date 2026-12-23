@@ -10,7 +10,7 @@ runs:
     - uses: actions/checkout@v4
       with:
         repository: Jexpresso/JeGeom.jl
-        ref: be4ec9b590a17c62a03c4350b3ee62e413d10d96
+        ref: b14b21ada528f74f3a83a305b314070cd01689ba
         path: .ci/JeGeom.jl
         persist-credentials: false
     - name: Resolve local packages
