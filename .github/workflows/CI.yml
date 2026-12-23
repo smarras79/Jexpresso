@@ -19,6 +19,7 @@ on:
   push:
     branches:
       - master
+      - hw/jegeom-mesh
     tags:
       - '*'
   pull_request:
