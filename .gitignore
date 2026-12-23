@@ -9,7 +9,7 @@ LocalPreferences.toml
 *.code-workspace
 jexpresso_mpi_stack.txt
 
-# meshes/ is the link to the smarras79/JexpressoMeshes repository — local to
+# meshes/ is the link to the Jexpresso/JexpressoMeshes repository — local to
 # each developer, never part of this repository. It therefore does not exist
 # on a CI runner: a case that CI runs must keep its mesh inside this repo,
 # next to its deck (problems/<EQS>/<CASE>/<mesh>.msh), and point

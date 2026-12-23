@@ -21,14 +21,14 @@ The path would look like
 
 Some examples available in this branch:
 
-Example 1: to solve the 2D Euler equations with buyoancy and two passive tracers defined in [`problems/equations/CompEuler/thetaTracers`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/CompEuler/thetaTracers)  you would do the following:
+Example 1: to solve the 2D Euler equations with buyoancy and two passive tracers defined in [`problems/equations/CompEuler/thetaTracers`](https://github.com/Jexpresso/Jexpresso/tree/master/problems/equations/CompEuler/thetaTracers)  you would do the following:
 ```bash
 using Jexpresso
 Jexpresso.run_case("CompEuler", "thetaTracers")
 ```
 
 
-Example 2: to solve the 3D Euler equations with buyoancy defined in [`problems/equations/CompEuler/3d`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/CompEuler/thetaTracers) you would do the following:
+Example 2: to solve the 3D Euler equations with buyoancy defined in [`problems/equations/CompEuler/3d`](https://github.com/Jexpresso/Jexpresso/tree/master/problems/equations/CompEuler/thetaTracers) you would do the following:
 ```bash
 using Jexpresso
 Jexpresso.run_case("CompEuler", "3d")

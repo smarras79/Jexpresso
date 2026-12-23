@@ -1,5 +1,5 @@
 # Adding a New Test (Equation Set + Case)
-Instructions to add a new problem are given below. To run an existing test already packaged with Jexpresso, see [below](https://github.com/smarras79/Jexpresso/blob/sm/newmaster/ADD_A_NEW_TEST.md#some-examples-of-existing-tests).
+Instructions to add a new problem are given below. To run an existing test already packaged with Jexpresso, see [below](https://github.com/Jexpresso/Jexpresso/blob/sm/newmaster/ADD_A_NEW_TEST.md#some-examples-of-existing-tests).
 
 Jexpresso discovers equation sets and cases purely by **directory structure** —
 there is no registration file or config to update. To add a new test you only
@@ -279,7 +279,7 @@ it in the copied deck if the case takes too long, and re-run the script.
 :gmsh_filename => "./problems/YourEquationSet/your_case/your_mesh.msh",
 ```
 
-`meshes/` is your local link to `smarras79/JexpressoMeshes`; a CI runner
+`meshes/` is your local link to `Jexpresso/JexpressoMeshes`; a CI runner
 clones Jexpresso alone, so a case pointing in there cannot find its mesh.
 
 The full description is in [`test/CIdescription.md`](test/CIdescription.md).

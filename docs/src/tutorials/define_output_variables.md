@@ -57,6 +57,6 @@ end
 
 IMPORATANT NOTICE: the dimension of `uout` is that of `outvars` defined in `initialize.jl`. `uout` in `user_uout!` cannot be bigger than `qoutvars`!
 
-Link to an example of [user_primitives.jl](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/user_primitives.jl).
+Link to an example of [user_primitives.jl](https://github.com/Jexpresso/Jexpresso/blob/master/problems/equations/CompEuler/theta/user_primitives.jl).
 
 
