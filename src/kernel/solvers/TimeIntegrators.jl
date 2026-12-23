@@ -1044,6 +1044,7 @@ function time_loop!(inputs, params, u, args...)
         else
             get(inputs, :lstep_heartbeat, false) == true
         end
+        # Not saved, so it does not grow the solution.
         cb_heartbeat = _heartbeat_on ?
             DiscreteCallback(step_heartbeat_condition, step_heartbeat_affect!; save_positions=(false,false)) :
             nothing
