@@ -25,8 +25,8 @@ serial and then in parallel with MPI.
 ## 1. Download the repositories
 
 ```bash
-git clone git@github.com:smarras79/Jexpresso.git
-git clone git@github.com:smarras79/JexpressoMeshes.git
+git clone git@github.com:Jexpresso/Jexpresso.git
+git clone git@github.com:Jexpresso/JexpressoMeshes.git
 ```
 
 `JexpressoMeshes` holds the sample meshes used by the bundled test cases.
@@ -656,8 +656,8 @@ julia --project=. -e 'using Pkg; Pkg.develop(path=expanduser("~/GridapP4est.jl")
 julia --version                              # 1.11.9
 
 # 1. Clone side by side
-git clone git@github.com:smarras79/Jexpresso.git
-git clone git@github.com:smarras79/JexpressoMeshes.git
+git clone git@github.com:Jexpresso/Jexpresso.git
+git clone git@github.com:Jexpresso/JexpressoMeshes.git
 cd Jexpresso
 git checkout sm/newmaster
 

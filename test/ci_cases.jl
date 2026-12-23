@@ -405,7 +405,7 @@ function validate(; cases::AbstractVector{CICase} = CI_CASES,
         end
 
         # The mesh has to be IN THIS REPOSITORY. meshes/ is the developer's
-        # link to smarras79/JexpressoMeshes and does not exist on a runner, so
+        # link to Jexpresso/JexpressoMeshes and does not exist on a runner, so
         # a case pointing there dies a quarter of an hour into the job with
         # "Msh file not found". A CI case keeps its mesh next to its deck.
         mesh = deck_mesh(dir)
@@ -413,7 +413,7 @@ function validate(; cases::AbstractVector{CICase} = CI_CASES,
             deck = relpath(joinpath(dir, "user_inputs.jl"), root)
             hint = occursin(r"(^|/)meshes/", mesh) ?
                 "That path is inside meshes/, the link to the " *
-                "smarras79/JexpressoMeshes repository, which a CI runner does " *
+                "Jexpresso/JexpressoMeshes repository, which a CI runner does " *
                 "not have. Commit the mesh into this repository next to the " *
                 "case deck — problems/$(c.eqs)/$(c.case)/ — and point " *
                 ":gmsh_filename at it, e.g. " *

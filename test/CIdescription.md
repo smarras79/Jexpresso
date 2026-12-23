@@ -201,7 +201,7 @@ JEXPRESSO_CI_OUTFORMAT=vtk julia --project=. \
 ### If the case reads a GMSH mesh
 
 `meshes/` is each developer's link to
-[`smarras79/JexpressoMeshes`](https://github.com/smarras79/JexpressoMeshes).
+[`Jexpresso/JexpressoMeshes`](https://github.com/Jexpresso/JexpressoMeshes).
 A CI runner clones Jexpresso and nothing else, so that directory does not
 exist there and a case pointing into it fails with `Msh file not found`
 about fifteen minutes into the job.

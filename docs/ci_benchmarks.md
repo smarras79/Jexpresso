@@ -235,7 +235,7 @@ script again.
 ### Meshes
 
 `meshes/` is the developer's link to
-[`smarras79/JexpressoMeshes`](https://github.com/smarras79/JexpressoMeshes)
+[`Jexpresso/JexpressoMeshes`](https://github.com/Jexpresso/JexpressoMeshes)
 and does not exist on a CI runner. A case that CI runs must keep its mesh
 committed **in this repository, next to its deck**:
 

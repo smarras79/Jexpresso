@@ -10,12 +10,12 @@ Before starting, ensure you have the following:
 * **Jexpresso Repository:** The `Jexpresso.jl` framework needs to be accessible. This tutorial assumes you have the repository cloned locally. If not, you can clone it using Git:
 
     ```bash
-    git clone https://github.com/smarras79/Jexpresso.git
+    git clone https://github.com/Jexpresso/Jexpresso.git
     
     ```
 
 ```bash
-    git clone https://github.com/smarras79/JexpressoMeshes.git
+    git clone https://github.com/Jexpresso/JexpressoMeshes.git
     ```
     
     ```bash
@@ -55,7 +55,7 @@ Open the initialize.jl file in a text editor. In this file, you will need to def
 
 ### Example of initialization for the 2D Euler equations density (rho), momentum (rho u), and potential temperature
 
-Open `initialize.jl`: (ex.[Jepresso/problems/equations/CompEuler/theta/initialize.jl](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/initialize.jl))
+Open `initialize.jl`: (ex.[Jepresso/problems/equations/CompEuler/theta/initialize.jl](https://github.com/Jexpresso/Jexpresso/blob/master/problems/equations/CompEuler/theta/initialize.jl))
 
 ```
 function initialize(SD::NSD_2D, 
@@ -91,7 +91,7 @@ Allocate space for the solution array:
 
 #### Now initialize:
 
-For example, a minimal version of [Jepresso/problems/equations/CompEuler/theta/initialize.jl](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/initialize.jl): may looks like this:
+For example, a minimal version of [Jepresso/problems/equations/CompEuler/theta/initialize.jl](https://github.com/Jexpresso/Jexpresso/blob/master/problems/equations/CompEuler/theta/initialize.jl): may looks like this:
 
 ```
     if (inputs[:backend] == CPU())    
@@ -123,7 +123,7 @@ For example, a minimal version of [Jepresso/problems/equations/CompEuler/theta/i
 end
 ```
 
-WARNING: refer to a proper working [code](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/initialize.jl) rather than the simplified version above. The one above was given as an example of what an initialization file may look like.
+WARNING: refer to a proper working [code](https://github.com/Jexpresso/Jexpresso/blob/master/problems/equations/CompEuler/theta/initialize.jl) rather than the simplified version above. The one above was given as an example of what an initialization file may look like.
 
 ### Add the fluxes for the equations that you are solving:
 
@@ -156,7 +156,7 @@ v_{xx} + v_{zz}\\
 \theta_{xx} + \theta_{zz}
 \end{bmatrix},$$
 
-then the function [user_flux.jl](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/user_flux.jl) is imply:
+then the function [user_flux.jl](https://github.com/Jexpresso/Jexpresso/blob/master/problems/equations/CompEuler/theta/user_flux.jl) is imply:
 
 ```
 function user_flux!(F, 
@@ -193,7 +193,7 @@ end
 Notice how there are no loops and the `F` and `G` are exactly defined as you'd write them on paper.
 
 ### Add the sources:
-Similarly, you handle the source through [user_source.jl](https://github.com/smarras79/Jexpresso/blob/master/problems/equations/CompEuler/theta/user_source.jl).
+Similarly, you handle the source through [user_source.jl](https://github.com/Jexpresso/Jexpresso/blob/master/problems/equations/CompEuler/theta/user_source.jl).
 
 ### Outouts:
 By default, the output is written for the solution variables. 

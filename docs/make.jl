@@ -30,5 +30,5 @@ makedocs(
     )
       
     deploydocs(
-        repo = "github.com/smarras79/Jexpresso.jl.git",
+        repo = "github.com/Jexpresso/Jexpresso.git",
     )

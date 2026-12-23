@@ -2,9 +2,9 @@
 
 | **Documentation** |
 |:------------ |
- [![](https://img.shields.io/badge/docs-stable-blue.svg)](https://smarras79.github.io/Jexpresso/dev/) [![](https://img.shields.io/badge/docs-dev-blue.svg)](https://smarras79.github.io/Jexpresso/dev/) |
+ [![](https://img.shields.io/badge/docs-stable-blue.svg)](https://jexpresso.github.io/Jexpresso/dev/) [![](https://img.shields.io/badge/docs-dev-blue.svg)](https://jexpresso.github.io/Jexpresso/dev/) |
 |**Build Status** |
-| [![CI](https://github.com/smarras79/Jexpresso/actions/workflows/CI.yml/badge.svg?branch=master&event=push)](https://github.com/smarras79/Jexpresso/actions/workflows/CI.yml?query=branch%3Amaster) [![Documentation](https://github.com/smarras79/Jexpresso/actions/workflows/Documentation.yml/badge.svg?branch=master&event=push)](https://github.com/smarras79/Jexpresso/actions/workflows/Documentation.yml?query=branch%3Amaster)
+| [![CI](https://github.com/Jexpresso/Jexpresso/actions/workflows/CI.yml/badge.svg?branch=master&event=push)](https://github.com/Jexpresso/Jexpresso/actions/workflows/CI.yml?query=branch%3Amaster) [![Documentation](https://github.com/Jexpresso/Jexpresso/actions/workflows/Documentation.yml/badge.svg?branch=master&event=push)](https://github.com/Jexpresso/Jexpresso/actions/workflows/Documentation.yml?query=branch%3Amaster)
 | **Contacts**  |
 | [![Simone Marras](https://img.shields.io/badge/Simone%20Marras-smarras%40njit.edu-8e7cc3)](mailto:smarras@njit.edu) |
 | [![Yassine Tissaoui](https://img.shields.io/badge/Yassine%20Tissaoui-tissaoui%40wisc.edu-8e7cc3)](mailto:tissaoui@wisc.edu) |
@@ -338,7 +338,7 @@ https://github.com/user-attachments/assets/78872c85-e8b5-494f-b95a-4a94aeb5f07f
 
 ## Magneto-Hydrodynamics (MHD), magnetized Kelvin-Helmholtz instability:
 
-The problem is defined in [`problems/equations/MHD/kelvinHelmholtzChan2022`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/MHD/kelvinHelmholtzChan2022).
+The problem is defined in [`problems/equations/MHD/kelvinHelmholtzChan2022`](https://github.com/Jexpresso/Jexpresso/tree/master/problems/equations/MHD/kelvinHelmholtzChan2022).
 
 ```julia
 using Jexpresso
@@ -354,7 +354,7 @@ Jexpresso.run_case("MHD", "kelvinHelmholtzChan2022")
 The classical 2D MHD benchmark, with the setup of Bormanis, Leon & Scheinker,
 *Phys. Plasmas* **31**, 012101 (2024): doubly periodic unit square, γ = 5/3,
 128×128 points, t ∈ [0, 1]. The problem is defined in
-[`problems/equations/MHD/orszagTangBormanis2024`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/MHD/orszagTangBormanis2024)
+[`problems/equations/MHD/orszagTangBormanis2024`](https://github.com/Jexpresso/Jexpresso/tree/master/problems/equations/MHD/orszagTangBormanis2024)
 (see its `README.md` and `EQUATIONS.md`).
 
 ```julia
@@ -498,7 +498,7 @@ This section contains instructions to run all of the test cases presented in
 
 ### Test 1: 1D wave equation with Laguerre semi-infinite element absorbing layers
 
-The problem is defined in [`problems/CompEuler/wave1d_lag`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/CompEuler/wave1d_lag) and by default output will be written to `output/CompEuler/wave1d_lag`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/CompEuler/wave1d_lag`](https://github.com/Jexpresso/Jexpresso/tree/master/problems/equations/CompEuler/wave1d_lag) and by default output will be written to `output/CompEuler/wave1d_lag`. To solve this problem run the following commands from the Julia command line:
 
 ```julia
 using Jexpresso
@@ -511,7 +511,7 @@ Jexpresso.run_case("CompEuler", "wave1d_lag")
 
 ### Test 2: 1D wave train for linearized shallow water equations
 
-The problem is defined in [`problems/equations/AdvDiff/Wave_Train`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/AdvDiff/Wave_Train) and by default output will be written to `output/AdvDiff/Wave_Train`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/equations/AdvDiff/Wave_Train`](https://github.com/Jexpresso/Jexpresso/tree/master/problems/equations/AdvDiff/Wave_Train) and by default output will be written to `output/AdvDiff/Wave_Train`. To solve this problem run the following commands from the Julia command line:
 
 ```julia
 using Jexpresso
@@ -525,7 +525,7 @@ Jexpresso.run_case("AdvDiff", "Wave_Train")
 
 ### Test 3: 2D advection-diffusion equation
 
-The problem is defined in [`problems/equations/AdvDiff/2D_laguerre`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/AdvDiff/2d_Laguerre) and by default output will be written to `output/AdvDiff/2D_laguerre`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/equations/AdvDiff/2D_laguerre`](https://github.com/Jexpresso/Jexpresso/tree/master/problems/equations/AdvDiff/2d_Laguerre) and by default output will be written to `output/AdvDiff/2D_laguerre`. To solve this problem run the following commands from the Julia command line:
 
 ```julia
 using Jexpresso
@@ -538,7 +538,7 @@ Jexpresso.run_case("AdvDiff", "2D_laguerre")
 
 ### Test 4: 2D Helmholtz equation
 
-The problem is defined in [`problems/equations/Helmholtz/case1_laguerre`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/Helmholtz/case1_laguerre) and by default output will be written to `output/Helmholtz/case1_laguerre`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/equations/Helmholtz/case1_laguerre`](https://github.com/Jexpresso/Jexpresso/tree/master/problems/equations/Helmholtz/case1_laguerre) and by default output will be written to `output/Helmholtz/case1_laguerre`. To solve this problem run the following commands from the Julia command line:
 
 ```julia
 using Jexpresso
@@ -551,7 +551,7 @@ Jexpresso.run_case("Helmholtz", "case1_laguerre")
 
 ## Rising thermal bubble with semi-infinite Laguerre elements for outflows
 
-The problem is defined in [`problems/equations/CompEuler/theta_laguerre`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/CompEuler/theta_laguerre) and by default output will be written to `output/CompEuler/theta_laguerre`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/equations/CompEuler/theta_laguerre`](https://github.com/Jexpresso/Jexpresso/tree/master/problems/equations/CompEuler/theta_laguerre) and by default output will be written to `output/CompEuler/theta_laguerre`. To solve this problem run the following commands from the Julia command line:
 
 ```julia
 using Jexpresso
@@ -565,7 +565,7 @@ Jexpresso.run_case("CompEuler", "theta_laguerre")
 
 ## Hydrostatic linear mountain waves with semi-infinite Laguerre elements for outflows
 
-The problem is defined in [`problems/equations/CompEuler/HSmount_Lag`](https://github.com/smarras79/Jexpresso/tree/master/problems/equations/CompEuler/HSmount_Lag) and by default output will be written to `output/CompEuler/HSmount_Lag`. To solve this problem run the following commands from the Julia command line:
+The problem is defined in [`problems/equations/CompEuler/HSmount_Lag`](https://github.com/Jexpresso/Jexpresso/tree/master/problems/equations/CompEuler/HSmount_Lag) and by default output will be written to `output/CompEuler/HSmount_Lag`. To solve this problem run the following commands from the Julia command line:
 
 ```bash      
 using Jexpresso
