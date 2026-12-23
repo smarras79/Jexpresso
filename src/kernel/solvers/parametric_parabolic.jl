@@ -13,6 +13,9 @@
 #   full        spectral elements, all free nodes             (el_solver_* solvers)
 #   condensed   spectral elements, element interiors removed  (el_solver_* solvers)
 #   fft         sine series on a uniform grid
+#   fft_imex    the same sine series with a semi-implicit step: constant part
+#               implicit, the rest explicit and pseudo-spectral, no iteration.
+#               It is not backward Euler: its time error is larger.
 #   chebyshev   Chebyshev tau on a Chebyshev-Gauss-Lobatto grid
 #
 # The matrix is fixed for a given (μ, Δt). Each method is therefore split into a
@@ -137,12 +140,14 @@ end
 # and differentiated in coefficient space again. ux is a cosine series in x and a
 # sine series in y, uy the reverse. The plans and work arrays belong to the setup.
 #
-function pp_fft_setup(α::Matrix{Float64}, uniform::Bool, Ls, Δt)
+function pp_fft_setup(α::Matrix{Float64}, uniform::Bool, Ls, Δt; imex::Bool = false)
     n    = size(α, 1) - 1
     s    = isinf(Δt) ? 0.0 : 1/Δt
     kx   = [j*π/Ls[1] for j = 1:n-1]
     ky   = [l*π/Ls[2] for l = 1:n-1]
-    ᾱ    = exp(sum(log, α)/length(α))
+    # constant reference conductivity: the geometric mean for the CG preconditioner,
+    # (max + min)/2 for the semi-implicit step (stable for every Δt when ᾱ ≥ max(α)/2)
+    ᾱ    = imex ? (maximum(α) + minimum(α))/2 : exp(sum(log, α)/length(α))
     den  = [s + ᾱ*(kx[j]^2 + ky[l]^2) for j = 1:n-1, l = 1:n-1]
     plan = fft_real_plan((n-1, n-1), (FFTW.RODFT00, FFTW.RODFT00))
     grad = nothing
@@ -152,7 +157,7 @@ function pp_fft_setup(α::Matrix{Float64}, uniform::Bool, Ls, Δt)
                   αx = α[:, 2:n], αy = α[2:n, :],
                   Wx = zeros(n+1, n-1), Wy = zeros(n-1, n+1))
     end
-    return (; n, s, kx, ky, den, plan, grad, uniform, ndof = (n-1)^2)
+    return (; n, s, kx, ky, den, plan, grad, uniform, ᾱ, ndof = (n-1)^2)
 end
 
 function pp_sine_coefficients(F::Matrix{Float64}, S)       # F: values at the interior points
@@ -214,6 +219,34 @@ function pp_fft_step!(U::Matrix{Float64}, S, F, rtol, maxit)
     end
     U .= pp_sine_values(c, S)
     return iters, ok
+end
+
+#
+# Semi-implicit (IMEX Euler) pseudo-spectral step, with no iteration:
+#
+#   (1/Δt - ᾱ∇²) u^{n+1} = u^n/Δt + q^{n+1} + ∇·((α - ᾱ)∇u^n).
+#
+# The constant-coefficient part is implicit and diagonal in coefficient space.
+# The remainder is explicit: ∇u^n is formed in coefficient space, transformed to
+# the grid, multiplied by α there and transformed back (pp_sine_operator!), so
+# that no convolution is needed. First order in time, like backward Euler, with
+# an additional splitting error proportional to Δt (α - ᾱ). Stable for every Δt
+# when ᾱ ≥ max(α)/2. U holds u^n on entry and u^{n+1} on exit; F = u^n/Δt + q.
+#
+function pp_fft_imex_step!(U::Matrix{Float64}, S, F, rtol, maxit)
+    c = pp_sine_coefficients(F, S)
+    if !S.uniform
+        n, kx, ky = S.n, S.kx, S.ky
+        cn = pp_sine_coefficients(U, S)
+        r  = similar(cn)
+        pp_sine_operator!(r, cn, S)                  # r = (1/Δt - ∇·α∇) u^n
+        @inbounds for l = 1:n-1, j = 1:n-1
+            c[j, l] += (S.s + S.ᾱ*(kx[j]^2 + ky[l]^2))*cn[j, l] - r[j, l]
+        end
+    end
+    c ./= S.den
+    U .= pp_sine_values(c, S)
+    return 0, true
 end
 
 #
@@ -366,6 +399,10 @@ function pp_methods(sem, inputs, case, μ, solvers, xe, ye)
                      x = [a for a in xi, b in yi], y = [b for a in xi, b in yi], mass = 1.0,
                      eval = u -> Ex*u*Ey,
                      setup = Δt -> pp_fft_setup(αu, uniform, Ls, Δt), step! = pp_fft_step!))
+        push!(list, (; method = "fft_imex", solver = "imex",
+                     x = [a for a in xi, b in yi], y = [b for a in xi, b in yi], mass = 1.0,
+                     eval = u -> Ex*u*Ey,
+                     setup = Δt -> pp_fft_setup(αu, uniform, Ls, Δt; imex = true), step! = pp_fft_imex_step!))
 
         ξc = cheb_cgl_nodes(N)
         xc = [lo[1] + Ls[1]*(ξ + 1)/2 for ξ in ξc]; yc = [lo[2] + Ls[2]*(ξ + 1)/2 for ξ in ξc]

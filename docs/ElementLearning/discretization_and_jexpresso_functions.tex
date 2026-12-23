@@ -384,6 +384,16 @@ Before today these solvers used Jexpresso's own radix-2 FFT
 switched to FFTW on request. The Jexpresso routines are untouched and
 still used elsewhere.
 
+\subsection{Semi-implicit pseudo-spectral step}
+
+A second sine-series method for varying \(\alpha\), \texttt{pp\_\allowbreak fft\_\allowbreak imex\_\allowbreak step!} (method \texttt{fft\_\allowbreak imex}), added on 23 December 2026 next to the CG solver. With the constant \(\bar\alpha=(\max\alpha+\min\alpha)/2\),
+
+\[\Big(\tfrac{1}{\Delta t}-\bar\alpha\nabla^2\Big)u^{n+1}=\tfrac{1}{\Delta t}u^n+q^{n+1}+\nabla\cdot\big((\alpha-\bar\alpha)\nabla u^n\big).\]
+
+The left side is diagonal in coefficient space. The explicit term is evaluated pseudo-spectrally by the same function as the operator of the CG solver, \texttt{pp\_\allowbreak sine\_\allowbreak operator!}: \(\nabla u^n\) in coefficient space, transform to the grid, product with \(\alpha\), transform back. A step is 7 real transforms and no iteration. It reuses \texttt{pp\_\allowbreak fft\_\allowbreak setup}, \texttt{pp\_\allowbreak sine\_\allowbreak coefficients} and \texttt{pp\_\allowbreak sine\_\allowbreak values}; the only new code is the step function.
+
+The scheme is first order in time with an additional splitting error proportional to \(\Delta t(\alpha-\bar\alpha)\). It is stable for every \(\Delta t\) when \(\bar\alpha\ge\max\alpha/2\), which the choice of \(\bar\alpha\) guarantees. Timings and errors are in the results document.
+
 \section{Chebyshev tau}
 
 Chebyshev-Gauss-Lobatto grid \(x_j=\tfrac12(1+\cos(j\pi/N))\). The
