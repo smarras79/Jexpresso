@@ -55,5 +55,5 @@ output_imex_full/
 # macOS Finder metadata
 .DS_Store
 
-# Case meshes live outside this repository (JexpressoMeshes), not in it.
+# Ignore new local meshes. Existing tracked meshes stay available to CI.
 problems/**/*.msh
