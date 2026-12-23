@@ -2,11 +2,10 @@
  LESICP2 on the 64 x 64 x 60 production grid, with DynSGS instead of
  Smagorinsky -- 10240 x 10240 x 5000 m.
 
- This is LESICP2-64x64x60-imex with ONE physics change: the sub-grid closure.
+ This uses the LESICP2-64x64x60 preset of LESICP-imex with a different sub-grid closure.
  Grid, sounding, surface flux, wall model, filter, integrator and every solver
  setting are the same, deliberately, so the two decks are an A/B on the
- closure and nothing else. Read that deck's header for the grid and the IMEX
- argument; this one only explains what DynSGS is and what it does differently.
+ closure and nothing else.
 
  WHAT DynSGS IS
  --------------
@@ -353,7 +352,7 @@ function user_inputs()
         :bdy_fluxes           => true,
         :lvisc                => true, #false by default
         #---------------------------------------------------------------------------
-        # THE CLOSURE -- the only physics that differs from LESICP2-64x64x60-imex
+        # The closure differs from the LESICP2-64x64x60 preset in LESICP-imex.
         #---------------------------------------------------------------------------
         :visc_model           => DSGS(),
         # The two DynSGS coefficients, eq. (9). These ARE the paper's values;
@@ -435,8 +434,7 @@ function user_inputs()
         # nothing -- they are here to be found and tuned, because a convective
         # boundary layer over a prescribed surface flux visits both singular
         # limits of Businger-Dyer at some node on essentially every step.
-        # Full write-up in LESICP2-64x64x60-imex/user_inputs.jl and
-        # docs/boundary_conditions.md section 2.2.1.
+        # See docs/boundary_conditions.md section 2.2.1.
         #
         #   :most_u_min    gustiness floor [m/s] on the wind entering the DRAG
         #                  COEFFICIENT -- not a floor on the stress, which
@@ -498,12 +496,12 @@ function user_inputs()
         #---------------------------------------------------------------------------
 	#:lwarmup          => true,
         :lread_gmsh       => true, #If false, a 1D problem will be enforce
-	# SHARED WITH LESICP2-64x64x60-imex ON PURPOSE. It is a 28 MB file and
+	# Shared with the 64x64x60 grid in LESICP-imex. It is a 28 MB file and
 	# the two decks are an A/B on the closure: a second copy is 28 MB of
 	# disk whose only possible future is to drift out of step with the one
 	# the other arm reads. LESICP_64x64x60.geo is copied here so the mesh
 	# can be regenerated from this directory if that one ever goes away.
-	:gmsh_filename    => "./problems/CompEuler/LESICP2-64x64x60-imex/LESICP_64x64x60_10240mX10240mX5000m.msh",
+	:gmsh_filename    => "./problems/CompEuler/LESICP-imex/LESICP_64x64x60_10240mX10240mX5000m.msh",
 		
         # Stretching. The .geo is UNIFORM in z (Progression 1.0); the vertical
         # grading is applied here, at read time, by stretching.jl.

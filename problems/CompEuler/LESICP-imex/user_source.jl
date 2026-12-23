@@ -6,7 +6,11 @@
 # 3.5 km, rising; alpha 1/60 made it worse) that the primitive form removes
 # (0.34, flat; jobs 1401354 / 1402636 / 1403092). Read once at include time.
 # DBG_SPONGE_FORM=conserved restores the old form.
-const LESICP_SPONGE_PRIMITIVE = get(ENV, "DBG_SPONGE_FORM", "primitive") == "primitive"
+const LESICP_IMEX_PRIMITIVE = get(ENV, "DBG_SPONGE_FORM", "primitive") == "primitive"
+const LESICP_IMEX_SPONGE_Z = parse(Float64, get(ENV, "DBG_SPONGE_Z", "3000.0"))
+const LESICP_IMEX_SPONGE_ALPHA = parse(Float64, get(ENV, "DBG_SPONGE_ALPHA", string(1.0/300.0)))
+# Geostrophic forcing follows the free-atmosphere wind, even below the crest.
+const LESICP_IMEX_UGEO = parse(Float64, get(ENV, "DBG_UGEO", string(LESICP_CONFIG.wind)))
 
 function user_source!(S,
                       q, 
@@ -43,10 +47,10 @@ function user_source!(S,
     #--------------
     # SPONGE
     #--------------
-        zs = 3000.0
+        zs = LESICP_IMEX_SPONGE_Z
     	xr = 0.0
     	xl = 0.0
-    	α  = 1.0/300.0
+        α  = LESICP_IMEX_SPONGE_ALPHA
 	if (z >= zs)#nsponge_points * dsy) #&& dbl >= 0.0)
             betay_coe = 0.5*α*(1.0-cospi((z - zs)/(zmax - zs)))#1.0 - tanh(dbl/5000.0)#(nsponge_points * dsy))
 	else
@@ -74,7 +78,7 @@ function user_source!(S,
 
         #@info "β x: " ctop,cxr,cxl,cs, zs, y, x, ymin, ymax, dsy, dbl
         #S[1] -= (cs)*(q[1]-qe[1])
-        if LESICP_SPONGE_PRIMITIVE
+        if LESICP_IMEX_PRIMITIVE
             ρe = qe[1]
             S[2] -= cs*ρ*(q[2]/ρ - qe[2]/ρe)
             S[3] -= cs*ρ*(q[3]/ρ - qe[3]/ρe)
@@ -97,10 +101,7 @@ function user_source!(S,
         S[3] -= f * u_vel
 
         if lgeostrophic == true
-            # Protocol section 1.7: u_geo, v_geo are the FREE-ATMOSPHERE wind of
-            # this case (u00_flat): zero, so the geostrophic term vanishes and
-            # only the Coriolis turning of the convective eddies remains.
-            U_geo = 0.0
+            U_geo = LESICP_IMEX_UGEO
             V_geo = 0.0
             S[2] -= q[1] * f * V_geo
             S[3] += q[1] * f * U_geo

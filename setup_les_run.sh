@@ -2,8 +2,8 @@
 # ===========================================================================
 # setup_les_run.sh -- one-shot setup for a Jexpresso LES run.
 #
-# Generates the mesh, orders it so the decomposition is balanced, patches the
-# case's user_inputs.jl, writes a matching SLURM script, and optionally
+# Generates the mesh, orders it so the decomposition is balanced, configures
+# the case, writes a matching SLURM script, and optionally
 # submits. Everything that has cost a queue cycle in practice is derived here
 # rather than left to be edited by hand and kept consistent by memory:
 #
@@ -16,7 +16,8 @@
 # ===========================================================================
 MODULES=(Julia/1.11.9 GCC MPICH)
 
-CASE="LESICP2-64x64x60-imex"        # problems/CompEuler/<CASE>
+CASE="LESICP-imex"                 # problems/CompEuler/<CASE>
+LESICP_PRESET="${LESICP_PRESET:-LESICP2-64x64x60}"
 
 for m in "${MODULES[@]}"; do module load "$m" || exit 1; done
 # ---------------------------------------------------------------------------
@@ -273,9 +274,8 @@ else
 fi
 
 echo
-echo "=== 4/5  patching $CASEDIR/user_inputs.jl ==================="
+echo "=== 4/5  configuring $CASEDIR/user_inputs.jl ================"
 UI="$CASEDIR/user_inputs.jl"
-[ -f "$UI.orig" ] || cp "$UI" "$UI.orig"
 # Replace the value of an ACTIVE (uncommented) key. Commented-out variants are
 # left alone -- these decks carry several dead :gmsh_filename lines and a blind
 # sed would rewrite the wrong one.
@@ -296,10 +296,16 @@ set_key() {
     mv "$file.tmp" "$file"
     printf '    :%-18s => %s\n' "$key" "$val"
 }
-set_key "$UI" gmsh_filename   "\"./$FINAL_MESH\""
-set_key "$UI" linitial_refine "$([ "$REFINE_LVL" -gt 0 ] && echo true || echo false)"
-set_key "$UI" init_refine_lvl "$REFINE_LVL"
-set_key "$UI" lxy_partition   "$([ "$REFINE_LVL" -gt 0 ] && echo false || echo true)"
+if [ "$CASE" = LESICP-imex ]; then
+    # This deck is shared. Write its overrides only to the generated job.
+    echo "    preset $LESICP_PRESET, mesh $FINAL_MESH, refinement $REFINE_LVL"
+else
+    [ -f "$UI.orig" ] || cp "$UI" "$UI.orig"
+    set_key "$UI" gmsh_filename   "\"./$FINAL_MESH\""
+    set_key "$UI" linitial_refine "$([ "$REFINE_LVL" -gt 0 ] && echo true || echo false)"
+    set_key "$UI" init_refine_lvl "$REFINE_LVL"
+    set_key "$UI" lxy_partition   "$([ "$REFINE_LVL" -gt 0 ] && echo false || echo true)"
+fi
 
 julia --project=. --startup-file=no -e "
   f=\"$UI\"; Meta.parseall(read(f,String); filename=f); println(\"    user_inputs.jl parses OK\")"
@@ -307,12 +313,29 @@ julia --project=. --startup-file=no -e "
 echo
 echo "=== 5/5  SLURM script ======================================="
 SB="submit_${CASE}.sh"
+template=submit_Jexpresso_precompile_pass.sh
+[ -f "$template" ] || template=auxiliary/slurm/submit_jexpresso_parallel.sh
 sed -e "s|^#SBATCH --nodes=.*|#SBATCH --nodes=${NODES}|" \
     -e "s|^#SBATCH --ntasks-per-node=.*|#SBATCH --ntasks-per-node=${NTASKS_PER_NODE}|" \
     -e "s|^#SBATCH --job-name=.*|#SBATCH --job-name=${CASE}|" \
-    -e "s|^#SBATCH --mem-per-cpu=.*|#SBATCH --mem-per-cpu=${MEM_PER_CPU}|" \
+    -e "s|^##\{0,1\}SBATCH --mem-per-cpu=.*|#SBATCH --mem-per-cpu=${MEM_PER_CPU}|" \
     -e "s|^CASE=\"\${CASE:-.*|CASE=\"\${CASE:-${CASE}}\"|" \
-    submit_Jexpresso_precompile_pass.sh > "$SB"
+    "$template" | while IFS= read -r line; do
+        # Keep the fallback template on the same Julia and MPI as setup.
+        if [ "$template" = auxiliary/slurm/submit_jexpresso_parallel.sh ]; then
+            case "$line" in
+                "module load Julia "*)
+                    printf 'module load %q\n' "${MODULES[@]}"
+                    continue ;;
+                "module load openmpi "*) continue ;;
+            esac
+        fi
+        printf '%s\n' "$line"
+        if [[ "$CASE" == LESICP-imex && "$line" == CASE=* ]]; then
+            printf 'export LESICP_PRESET=%q DBG_GMSH=%q LESICP_REFINE_LVL=%q\n' \
+                "$LESICP_PRESET" "./$FINAL_MESH" "$REFINE_LVL"
+        fi
+    done > "$SB"
 chmod +x "$SB"
 echo "    wrote $SB   (nodes=${NODES}, ntasks-per-node=${NTASKS_PER_NODE}, ranks=${RANKS}, mem-per-cpu=${MEM_PER_CPU})"
 

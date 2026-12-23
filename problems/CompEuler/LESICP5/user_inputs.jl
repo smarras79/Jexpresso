@@ -28,7 +28,7 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # SURFACE LAYER -- what changed, and where the full story is. The MOST
         # and near-wall fixes apply to this deck; write-up in
-        # LESICP2-64x64x60-imex/user_inputs.jl and docs/boundary_conditions.md
+        # docs/boundary_conditions.md
         # section 2.2.1.
         #   * :user_heatflux sets delta_hf = 1, so MOST's own w'theta' is
         #     discarded -- but it was still setting theta* -> L -> psi_m -> the

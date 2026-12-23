@@ -225,7 +225,7 @@ exactly where it was.
 
 ### The case this was written from
 
-`LESICP2-coarse-imex`, 10 × 1 × 60 elements over 6400 × 1600 × 5000 m, first z
+`LESICP-imex` with `LESICP_PRESET=LESICP2-coarse`, 10 × 1 × 60 elements over 6400 × 1600 × 5000 m, first z
 element 40 m, ARS232 at Δt = 0.2. The guard reported `max|R| = 49.9941` and
 `Δt_max = 0.047 s`. Inverting those two numbers for the rates gives
 

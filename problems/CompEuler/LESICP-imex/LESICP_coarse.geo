@@ -1,6 +1,6 @@
 nelemx = 10;
 nelemy = 1;
-nelemz = 55;
+nelemz = 60;
 
 
 //
