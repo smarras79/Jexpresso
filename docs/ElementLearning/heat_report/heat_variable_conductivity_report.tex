@@ -1,0 +1,374 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.1cm]{geometry}
+\usepackage{fontspec}
+\setmonofont{DejaVu Sans Mono}[Scale=0.82]
+\usepackage{amsmath,amssymb,array,booktabs,longtable,graphicx,caption,enumitem,fancyvrb}
+\newcommand{\code}[4]{\subsection*{\texttt{\detokenize{#1}}, lines #2 to #3}#4\VerbatimInput[fontsize=\scriptsize,firstline=#2,lastline=#3,numbers=left,numbersep=4pt,firstnumber=#2,xleftmargin=6mm]{../../../#1}}
+\setlength{\parindent}{0pt}\setlength{\parskip}{6pt}
+\renewcommand{\arraystretch}{1.15}
+\setlist{itemsep=2pt,topsep=2pt}
+\newcommand{\dt}{\Delta t}
+\sloppy
+\begin{document}
+{\LARGE\bfseries Heat equation with variable conductivity in 2D:\\ algorithms, Jexpresso functions and timings of each method\par}
+\vspace{4pt}
+{\small Jexpresso branch \texttt{claude/project-thread-ovzcn4}, commit \texttt{7ce58d48}. Timings of 23 December 2026 on an Apple M2.\par}
+
+\section{The equation}
+
+A solid block starts at the temperature of its walls and is heated uniformly from inside. Its conductivity $\alpha$ varies in space and is set by the parameters $\boldsymbol\mu$; each $\boldsymbol\mu$ is one material sample.
+\[
+u_t=\nabla\cdot\big(\alpha(\mathbf x;\boldsymbol\mu)\nabla u\big)+q\quad\text{in }\Omega=(0,1)^2,\qquad u=0\ \text{on }\partial\Omega,\qquad u(\mathbf x,0)=0,\qquad q=1,
+\]
+up to the final time $t=0.1$, with $\dt=10^{-2},10^{-3},10^{-4}$ (10, 100 and 1000 steps).
+
+\begin{tabular}{@{}lp{7.2cm}p{4.2cm}l@{}}
+\toprule
+Material & Conductivity $\alpha$ & Parameters $\boldsymbol\mu$ & $\max\alpha/\min\alpha$\\
+\midrule
+Uniform & $1$ everywhere & none & 1\\
+Smooth & $\exp\Big(\sum_{(m,n)}\mu_{mn}\dfrac{\cos(m\pi x)\cos(n\pi y)}{\sqrt{m^2+n^2}}\Big)$, $0\le m,n\le3$, $m+n>0$ & 15 amplitudes, uniform in $[-1,1]$ & 7.5 to 125\\
+Blocks & constant on each of $4\times4$ equal square blocks, with jumps between blocks & 16 values in $[0.1,10]$, uniform in $\log\alpha$ & 29 to 88\\
+\bottomrule
+\end{tabular}
+
+Ten samples of $\boldsymbol\mu$ are drawn for the smooth material and ten for the blocks. The sample number is the seed of a written-out SplitMix64 generator, so a sample is the same material on every machine. The last column is the range over the ten samples.
+
+\textbf{Discretization in space.} $16\times16$ square elements of order $p=4,6,8$ with Legendre--Gauss--Lobatto (LGL) nodes for the spectral elements. The FFT and Chebyshev methods use $N$ intervals per direction, the next power of two at or above $16p$.
+
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+$p$ & Unknowns, full SEM & Unknowns, condensed SEM & $N$ & Unknowns, FFT and Chebyshev\\
+\midrule
+4 & 3969 & 1665 & 64 & 3969\\
+6 & 9025 & 2625 & 128 & 16129\\
+8 & 16129 & 3585 & 128 & 16129\\
+\bottomrule
+\end{tabular}
+
+\section{The algorithm of each method}
+
+All methods except the one of Section~\ref{sec:simo} use backward Euler: at every step
+\begin{equation}\label{eq:be}
+\Big(\tfrac{1}{\dt}-\nabla\cdot\alpha\nabla\Big)u^{n+1}=\tfrac{1}{\dt}u^n+q .
+\end{equation}
+The operator depends on $\boldsymbol\mu$ and $\dt$ but not on the step. Each method is therefore split into a \textbf{setup}, done once per material and $\dt$, and a \textbf{step}, repeated. Both are timed. Iterative solvers stop at a relative residual of $10^{-12}$ and start from zero.
+
+\subsection{Full spectral elements}
+
+Galerkin form of \eqref{eq:be} with tensor-product Lagrange polynomials of order $p$ on the LGL nodes and LGL quadrature on the same nodes (diagonal mass matrix $M$). With the stiffness matrix $K(\boldsymbol\mu)$ and $A=M/\dt+K(\boldsymbol\mu)$, restricted to the nodes that are not on the wall:
+
+\textbf{Setup.}
+\begin{enumerate}
+\item Evaluate $\alpha$ at the quadrature points of every element.
+\item Build the element matrices $A^e=K^e(\alpha)+M^e/\dt$.
+\item Assemble the global sparse matrix $A$ and restrict it to the free nodes.
+\item Factorize $A$ (sparse Cholesky), or build the preconditioner (diagonal for Jacobi-CG, one smoothed-aggregation V-cycle for AMG-CG).
+\end{enumerate}
+\textbf{Step.}
+\begin{enumerate}
+\item Right-hand side $b=M\,(u^n/\dt+q)$.
+\item Solve $A\,u^{n+1}=b$ with the factorization, or with preconditioned CG.
+\end{enumerate}
+
+\subsection{Condensed spectral elements (static condensation)}
+
+The same discretization and the same solution as the full method. In each element the nodes are split into edge nodes $b$ and interior nodes $o$:
+\[
+\begin{pmatrix}A_{bb}&A_{bo}\\A_{ob}&A_{oo}\end{pmatrix}\begin{pmatrix}u_b\\u_o\end{pmatrix}=\begin{pmatrix}f_b\\f_o\end{pmatrix}.
+\]
+\textbf{Setup.}
+\begin{enumerate}
+\item Element matrices $A^e$ as above. The global matrix is never assembled.
+\item For every element: Cholesky factorization of $A_{oo}$; $T^e=A_{oo}^{-1}A_{ob}$; Schur block $S^e=A_{bb}-A_{bo}T^e$; store $A_{oo}^{-1}$.
+\item Assemble the $S^e$ into the skeleton matrix $B$ (edge nodes only) and restrict it to the free edge nodes.
+\item Factorize $B$ or build its preconditioner (the same three solvers).
+\end{enumerate}
+\textbf{Step.}
+\begin{enumerate}
+\item $b=M\,(u^n/\dt+q)$.
+\item Condensed right-hand side: for every element $\hat f_b=f_b-(T^e)^{\mathsf T}f_o$.
+\item Solve $B\,u_b=\hat f$ on the skeleton.
+\item Recover the interiors of every element: $u_o=A_{oo}^{-1}f_o-T^e u_b$.
+\end{enumerate}
+
+\subsection{FFT with CG}\label{sec:fftcg}
+
+Uniform grid $x_j=j/N$. The unknowns are the coefficients $c_{jl}$ of the sine series
+\[
+u=\sum_{j,l=1}^{N-1}c_{jl}\sin(j\pi x)\sin(l\pi y),
+\]
+which satisfies $u=0$ on the walls. Equation \eqref{eq:be} is collocated at the interior grid points.
+
+\textbf{Operator.} $\nabla\cdot(\alpha\nabla u)$ is evaluated pseudo-spectrally, without convolution:
+\begin{enumerate}
+\item From $c$, form the coefficients of $u_x$ ($j\pi c_{jl}$, a cosine series in $x$ and a sine series in $y$) and of $u_y$ (the reverse).
+\item Transform $u_x$ and $u_y$ to the grid (2 real transforms).
+\item Multiply by $\alpha$ at the grid points.
+\item Transform $\alpha u_x$ and $\alpha u_y$ back (2 real transforms) and differentiate in coefficient space: multiply by $j\pi$ and $l\pi$ and add.
+\end{enumerate}
+\textbf{Setup.} Wavenumbers, FFTW plans, $\alpha$ on the grid, and the diagonal $d_{jl}=1/\dt+\bar\alpha_g\pi^2(j^2+l^2)$ with $\bar\alpha_g$ the geometric mean of $\alpha$.
+
+\textbf{Step.}
+\begin{enumerate}
+\item Sine transform of $u^n/\dt+q$ (1 transform).
+\item Uniform material: divide by $d_{jl}$. This is the exact solve.
+\item Varying material: CG in coefficient space on \eqref{eq:be}, with the operator above (4 transforms per iteration) and division by $d_{jl}$ as preconditioner.
+\item Transform $c$ to the grid (1 transform).
+\end{enumerate}
+
+\subsection{FFT with the pseudo-spectral algorithm proposed by Simo (new)}\label{sec:simo}
+
+The same sine series, grid and transforms as in Section~\ref{sec:fftcg}, but with no linear solve inside a step. The algorithm follows the five steps proposed:
+\begin{enumerate}
+\item[(i)] Start with the coefficients $\hat u(k)$ of the solution and with the parameter $\alpha$.
+\item[(ii)] From $\hat u$, form $\partial u/\partial x$ and $\partial u/\partial y$ in Fourier space and transform them to the grid, where $\alpha(\mathbf x)$ is known.
+\item[(iii)] Compute the products $\alpha\,\partial u/\partial x$ and $\alpha\,\partial u/\partial y$ on the grid.
+\item[(iv)] Transform the products back to Fourier space, where their derivatives are multiplications by the wavenumber.
+\item[(v)] Update $\hat u(k)$ to the new time, and repeat.
+\end{enumerate}
+\textbf{Time update of step (v).} A fully explicit update would need $\dt\lesssim 2/(\max\alpha\cdot2\pi^2N^2)\approx10^{-6}$ on this grid. The update is therefore semi-implicit. With the constant $\bar\alpha=(\max\alpha+\min\alpha)/2$, the constant-coefficient part is implicit and the remainder, computed by steps (ii)--(iv), is explicit:
+\begin{equation}\label{eq:imex}
+\Big(\tfrac{1}{\dt}-\bar\alpha\nabla^2\Big)u^{n+1}=\tfrac{1}{\dt}u^n+q+\nabla\cdot\big((\alpha-\bar\alpha)\nabla u^n\big).
+\end{equation}
+In coefficient space the left side is diagonal, so the update of every mode is one division:
+\[
+\hat u^{n+1}_{jl}=\frac{\hat u^n_{jl}/\dt+\hat q_{jl}+\big[\nabla\cdot(\alpha\nabla u^n)\big]^{\wedge}_{jl}+\bar\alpha\pi^2(j^2+l^2)\,\hat u^n_{jl}}{1/\dt+\bar\alpha\pi^2(j^2+l^2)} .
+\]
+\textbf{Setup.} As in Section~\ref{sec:fftcg}, with $\bar\alpha$ in the diagonal.
+
+\textbf{Step.} 7 real transforms and no iteration: 2 forward (of $u^n/\dt+q$ and of $u^n$), 4 for the flux (steps (ii) and (iv)), 1 back to the grid.
+
+\textbf{Properties.} Stable for every $\dt$ because $\bar\alpha\ge\max\alpha/2$ (tested up to $\dt=1$; it reaches the same steady state as the implicit solve). First order in time like backward Euler, but with an additional error proportional to $\dt\,(\alpha-\bar\alpha)$, quantified in Section~\ref{sec:acc}. For the uniform material the explicit term vanishes and the method is the direct solve of Section~\ref{sec:fftcg}.
+
+\subsection{Chebyshev tau with GMRES}
+
+Chebyshev--Gauss--Lobatto grid $x_j=\tfrac12(1+\cos(j\pi/N))$. The unknowns are the Chebyshev coefficients $a_{km}$ of $u=\sum a_{km}T_k(2x-1)T_m(2y-1)$. The tau method enforces \eqref{eq:be} for the modes $0,\dots,N-2$ in each direction and uses the two highest modes to satisfy $u=0$ on the walls.
+
+\textbf{Setup.} One-dimensional second-derivative tau matrix on the reduced modes and its eigen-decomposition $T=P\Lambda P^{-1}$. In the eigenbasis the constant-coefficient problem is diagonal: $\big(1/\dt-4\bar\alpha_g(\lambda_i+\lambda_j)\big)\tilde a_{ij}=\tilde r_{ij}$. For a varying material also the matrices that map coefficients to values and derivatives at the nodes and back.
+
+\textbf{Step.}
+\begin{enumerate}
+\item Values of $u^n/\dt+q$ at the nodes to Chebyshev coefficients (fast cosine transform).
+\item Uniform material: solve in the eigenbasis (direct).
+\item Varying material: GMRES on \eqref{eq:be}, where $\alpha\nabla u$ is formed at the nodes and differentiated in coefficient space, preconditioned from the left with the direct constant-coefficient solve.
+\item Coefficients to values at the nodes (fast cosine transform).
+\end{enumerate}
+
+\section{Jexpresso functions used}
+
+All and only the functions that take part in the calculation. Paths are relative to the repository root; line numbers refer to commit \texttt{7ce58d48}.
+
+{\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{5.0cm}>{\raggedright\arraybackslash}p{5.2cm}@{}}
+\toprule
+Function & File & Role\\
+\midrule
+\endhead
+\multicolumn{3}{@{}p{15.6cm}}{\textbf{Mesh, basis, metrics, matrices (existing Jexpresso infrastructure, run once by \texttt{sem\_setup} before the benchmark)}}\\
+\midrule
+\texttt{sem\_\allowbreak setup} & \texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak sem\_\allowbreak setup.jl:132} & builds everything in this block; also the node sets\\
+\texttt{mod\_\allowbreak mesh\_\allowbreak mesh\_\allowbreak driver} & \texttt{src/\allowbreak kernel/\allowbreak mesh/\allowbreak mesh.jl:6379} & reads the GMSH mesh; connectivity \texttt{connijk}, coordinates, boundary edges\\
+\texttt{basis\_\allowbreak structs\_\allowbreak ξ\_\allowbreak ω!} & \texttt{src/\allowbreak kernel/\allowbreak bases/\allowbreak basis\_\allowbreak structs.jl:103} & LGL nodes and weights, through the next function\\
+\texttt{Legendre\allowbreak Gauss\allowbreak Lobatto\allowbreak Nodes\allowbreak And\allowbreak Weights!} & \texttt{src/\allowbreak kernel/\allowbreak bases/\allowbreak basis\_\allowbreak structs.jl:387} & LGL nodes $\xi$ and weights $\omega$\\
+\texttt{build\_\allowbreak Interpolation\_\allowbreak basis!} & \texttt{src/\allowbreak kernel/\allowbreak bases/\allowbreak basis\_\allowbreak structs.jl:187} & Lagrange basis $\psi$ and $d\psi$ at the quadrature points\\
+\texttt{Lagrange\allowbreak Interpolating\allowbreak Polynomials\_\allowbreak classic} & \texttt{src/\allowbreak kernel/\allowbreak bases/\allowbreak basis\_\allowbreak structs.jl:596} & called by the previous function\\
+\texttt{build\_\allowbreak metric\_\allowbreak terms!} & \texttt{src/\allowbreak kernel/\allowbreak mesh/\allowbreak metric\_\allowbreak terms.jl:200} & metric terms and Jacobian\\
+\texttt{build\_\allowbreak mass\_\allowbreak matrix!} & \texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak element\_\allowbreak matrices.jl:128} & element mass matrices \texttt{sem.matrix.Me}\\
+\texttt{DSS\_\allowbreak mass!} & \texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak element\_\allowbreak matrices.jl:551} & global diagonal mass matrix \texttt{sem.matrix.M}\\
+\addlinespace[4pt]
+\multicolumn{3}{@{}p{15.6cm}}{\textbf{Spectral elements, full and condensed}}\\
+\midrule
+\texttt{build\_\allowbreak laplace\_\allowbreak matrix} & \texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak element\_\allowbreak matrices.jl:379} & element stiffness matrices $K^e(\alpha)$ (optional keyword \texttt{α} added for this work)\\
+\texttt{DSS\_\allowbreak laplace\_\allowbreak sparse} & \texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak element\_\allowbreak matrices.jl:798} & assembly of the global sparse matrix (full method)\\
+\texttt{el\_\allowbreak solver\_\allowbreak setup} & \texttt{src/\allowbreak kernel/\allowbreak element\allowbreak Learning\allowbreak Structs.jl:362} & Cholesky factorization, Jacobi or AMG preconditioner\\
+\texttt{el\_\allowbreak solver\_\allowbreak apply} & \texttt{src/\allowbreak kernel/\allowbreak element\allowbreak Learning\allowbreak Structs.jl:395} & solve with the factorization, or CG\\
+\texttt{el\_\allowbreak condensation\_\allowbreak maps} & \texttt{src/\allowbreak kernel/\allowbreak element\allowbreak Learning\allowbreak Structs.jl:471} & element numbering, edge nodes first (with \texttt{el\_local\_maps}, line 411)\\
+\texttt{el\_\allowbreak blocks\_\allowbreak from\_\allowbreak element\_\allowbreak matrices!} & \texttt{src/\allowbreak kernel/\allowbreak element\allowbreak Learning\allowbreak Structs.jl:484} & blocks $A_{oo},A_{ob},A_{bb}$ of one element\\
+\texttt{el\_\allowbreak condensation\_\allowbreak setup} & \texttt{src/\allowbreak kernel/\allowbreak element\allowbreak Learning\allowbreak Structs.jl:550} & elimination of the interiors, skeleton matrix, its factorization\\
+\texttt{el\_\allowbreak assemble\_\allowbreak skeleton} & \texttt{src/\allowbreak kernel/\allowbreak element\allowbreak Learning\allowbreak Structs.jl:510} & assembly of the element Schur blocks\\
+\texttt{el\_\allowbreak condensation\_\allowbreak solve!} & \texttt{src/\allowbreak kernel/\allowbreak element\allowbreak Learning\allowbreak Structs.jl:646} & condensed right-hand side, skeleton solve, interior recovery\\
+\addlinespace[4pt]
+\multicolumn{3}{@{}p{15.6cm}}{\textbf{Transforms (FFT and Chebyshev)}}\\
+\midrule
+\texttt{fft\_\allowbreak real\_\allowbreak plan} & \texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak fft\_\allowbreak laplace.jl:220} & FFTW plan of a real sine or cosine transform\\
+\texttt{cheb\_\allowbreak cgl\_\allowbreak nodes} & \texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak cheb\_\allowbreak laplace.jl:44} & Chebyshev nodes, from the next function\\
+\texttt{Chebyshev\allowbreak Gauss\allowbreak Lobatto\allowbreak Nodes\allowbreak And\allowbreak Weights!} & \texttt{src/\allowbreak kernel/\allowbreak bases/\allowbreak basis\_\allowbreak structs.jl:320} & Chebyshev-Gauss-Lobatto nodes\\
+\texttt{cheb\_\allowbreak fast\_\allowbreak setup} & \texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak cheb\_\allowbreak laplace.jl:170} & tau operator, its eigen-decomposition, FFTW plan (with \texttt{cheb\_plan}, line 143)\\
+\texttt{cheb\_\allowbreak tau\_\allowbreak operator} & \texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak cheb\_\allowbreak laplace.jl:110} & second-derivative tau matrix\\
+\texttt{cheb\_\allowbreak nodes\_\allowbreak to\_\allowbreak modes!} & \texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak cheb\_\allowbreak laplace.jl:157} & values to Chebyshev coefficients (with \texttt{cheb\_scale!}, line 146)\\
+\texttt{cheb\_\allowbreak modes\_\allowbreak to\_\allowbreak nodes!} & \texttt{src/\allowbreak kernel/\allowbreak solvers/\allowbreak cheb\_\allowbreak laplace.jl:163} & Chebyshev coefficients to values\\
+\addlinespace[4pt]
+\multicolumn{3}{@{}p{15.6cm}}{\textbf{Evaluation and output (not timed)}}\\
+\midrule
+\texttt{Barycentric\allowbreak Weights} & \texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak Kopriva\_\allowbreak functions.jl:580} & interpolation of the SEM and Chebyshev solutions to common points\\
+\texttt{Polynomial\allowbreak Interpolation\allowbreak Matrix} & \texttt{src/\allowbreak kernel/\allowbreak infrastructure/\allowbreak Kopriva\_\allowbreak functions.jl:675} & same\\
+\texttt{write\_\allowbreak output} & \texttt{src/\allowbreak io/\allowbreak write\_\allowbreak output.jl:81} & fields for the snapshot figure\\
+\addlinespace[4pt]
+\multicolumn{3}{@{}p{15.6cm}}{\textbf{Benchmark functions, all in \texttt{src/kernel/solvers/parametric\_parabolic.jl}}}\\
+\midrule
+\texttt{parametric\_\allowbreak parabolic\_\allowbreak solve!} & line 450 & driver, called from \texttt{problems/drivers.jl:329}\\
+\texttt{pp\_\allowbreak diffusivity} & line 62 & $\alpha$ at the quadrature points of every element\\
+\texttt{pp\_\allowbreak element\_\allowbreak matrices}, \texttt{\_\allowbreak pp\_\allowbreak add\_\allowbreak mass!} & lines 80, 90 & $K^e(\alpha)+M^e/\Delta t$\\
+\texttt{pp\_\allowbreak full\_\allowbreak setup}, \texttt{pp\_\allowbreak full\_\allowbreak step!} & lines 102, 111 & full spectral elements\\
+\texttt{pp\_\allowbreak condensed\_\allowbreak setup}, \texttt{pp\_\allowbreak condensed\_\allowbreak step!} & lines 122, 130 & condensed spectral elements\\
+\texttt{pp\_\allowbreak fft\_\allowbreak setup} & line 143 & wavenumbers, diagonal, FFTW plans, $\alpha$ on the grid\\
+\texttt{pp\_\allowbreak sine\_\allowbreak coefficients}, \texttt{pp\_\allowbreak sine\_\allowbreak values} & lines 163, 171 & sine transform and its inverse\\
+\texttt{pp\_\allowbreak sine\_\allowbreak operator!} & line 178 & pseudo-spectral $\nabla\cdot(\alpha\nabla u)$\\
+\texttt{pp\_\allowbreak fft\_\allowbreak step!} & line 196 & FFT with CG\\
+\texttt{pp\_\allowbreak fft\_\allowbreak imex\_\allowbreak step!} & line 236 & FFT, Simo's pseudo-spectral algorithm\\
+\texttt{pp\_\allowbreak cheb\_\allowbreak setup}, \texttt{pp\_\allowbreak cheb\_\allowbreak operator}, \texttt{pp\_\allowbreak cheb\_\allowbreak step!} & lines 259, 286, 306 & Chebyshev tau with GMRES\\
+\texttt{pp\_\allowbreak methods}, \texttt{pp\_\allowbreak march} & lines 366, 425 & list of methods; time loop and timing\\
+\texttt{user\_\allowbreak pp\_\allowbreak parameters}, \texttt{user\_\allowbreak pp\_\allowbreak diffusivity}, \texttt{user\_\allowbreak pp\_\allowbreak source} & \texttt{problems/\allowbreak Parabolic/\allowbreak heat\allowbreak Parametric2d/\allowbreak user\_\allowbreak source.jl} & material samples, $\alpha$, source\\
+\addlinespace[4pt]
+\multicolumn{3}{@{}p{15.6cm}}{\textbf{External libraries}}\\
+\midrule
+\texttt{FFTW.plan\_\allowbreak r2r!} & \texttt{FFTW.jl} & real sine (RODFT00) and cosine (REDFT00) transforms\\
+\texttt{cholesky} & \texttt{Sparse\allowbreak Arrays /\allowbreak  CHOLMOD} & sparse Cholesky; dense Cholesky of the element interiors\\
+\texttt{Krylov.cg}, \texttt{Krylov.gmres} & \texttt{Krylov.jl} & CG for the spectral elements, GMRES for Chebyshev\\
+\texttt{Algebraic\allowbreak Multigrid.smoothed\_\allowbreak aggregation} & \texttt{Algebraic\allowbreak Multigrid.jl} & AMG preconditioner\\
+\addlinespace[4pt]
+
+\bottomrule
+\end{longtable}
+}
+
+\section{Timings}
+
+Apple M2, 8 GB, macOS, Julia 1.11, one thread. Medians over 10 material samples. Up to 20 steps are timed per run; total $=$ setup $+$ number of steps $\times$ step, up to $t=0.1$. Every iterative solve converged. The machine was on battery with other applications open; at $p=8$ the step times of repeated runs agree within 2\% in the median.
+
+\begin{figure}[h!]
+\centering
+\includegraphics[width=\textwidth]{timings_all.pdf}
+\caption{Total time of every method for the three orders, the three materials and the three time steps (logarithmic scale). The pseudo-spectral FFT of Section~\ref{sec:simo} is outlined in black.}
+\end{figure}
+
+\textbf{Time per step at $\dt=10^{-3}$, in ms.}
+
+{\small
+\begin{tabular}{@{}l rr rr rr@{}}
+\toprule
+ & \multicolumn{2}{c}{$p=4$} & \multicolumn{2}{c}{$p=6$} & \multicolumn{2}{c}{$p=8$}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Method & smooth & blocks & smooth & blocks & smooth & blocks\\
+\midrule
+Full SEM, Cholesky & 0.182 & 0.191 & 0.478 & 0.488 & 0.971 & 0.964\\
+Condensed SEM, Cholesky & 0.169 & 0.166 & 0.317 & 0.317 & 0.641 & 0.620\\
+Full SEM, Jacobi-CG & 10.2 & 14.2 & 62.8 & 87.7 & 244 & 346\\
+Condensed SEM, Jacobi-CG & 1.56 & 2.19 & 3.99 & 5.65 & 8.03 & 11.6\\
+Full SEM, AMG-CG & 13.7 & 16.0 & 81.0 & 94.5 & 315 & 367\\
+Condensed SEM, AMG-CG & 3.18 & 3.82 & 7.65 & 9.79 & 15.2 & 19.7\\
+FFT with CG & 3.76 & 7.54 & 15.3 & 30.0 & 17.3 & 29.8\\
+\textbf{FFT, pseudo-spectral (Simo)} & \textbf{0.157} & \textbf{0.158} & \textbf{0.593} & \textbf{0.594} & \textbf{0.594} & \textbf{0.593}\\
+Chebyshev, GMRES & 19.4 & 30.2 & 75.4 & 162 & 77.5 & 161\\
+\bottomrule
+\end{tabular}
+}
+
+\textbf{Setup time at $\dt=10^{-3}$, $p=8$, in ms} (uniform / smooth / blocks): full SEM Cholesky 158 / 147 / 147; condensed SEM Cholesky 39.9 / 44.8 / 44.5; full SEM Jacobi-CG 112 / 60.2 / 60.5; condensed SEM Jacobi-CG 31.8 / 32.6 / 32.9; full SEM AMG-CG 135 / 93.7 / 91.1; condensed SEM AMG-CG 35.4 / 36.8 / 35.9; FFT with CG 0.17 / 0.61 / 0.59; FFT pseudo-spectral 0.14 / 0.31 / 0.31; Chebyshev 3.44 / 4.35 / 4.33.
+
+\textbf{Total time to $t=0.1$, in s, $p=8$.}
+
+{\footnotesize \begin{tabular}{l rrr rrr rrr}
+\toprule
+ & \multicolumn{3}{c}{uniform} & \multicolumn{3}{c}{smooth} & \multicolumn{3}{c}{blocks}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Method, $\Delta t=$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$\\
+\midrule
+Full SEM, Cholesky & 0.110 & 0.272 & 0.975 & 0.140 & 0.243 & 1.11 & 0.130 & 0.243 & 1.06\\
+Condensed SEM, Cholesky & 0.046 & 0.117 & 0.607 & 0.051 & 0.107 & 0.667 & 0.053 & 0.107 & 0.679\\
+Full SEM, Jacobi-CG & 3.07 & 17.49 & 62.19 & 4.99 & 24.42 & 97.18 & 5.89 & 34.69 & 152\\
+Condensed SEM, Jacobi-CG & 0.125 & 0.587 & 2.71 & 0.180 & 0.835 & 4.40 & 0.219 & 1.19 & 6.09\\
+Full SEM, AMG-CG & 4.32 & 27.71 & 132 & 4.31 & 31.54 & 172 & 4.54 & 36.78 & 234\\
+Condensed SEM, AMG-CG & 0.240 & 1.40 & 7.39 & 0.245 & 1.56 & 10.20 & 0.289 & 2.01 & 12.95\\
+FFT with CG & 0.0023 & 0.017 & 0.174 & 0.159 & 1.73 & 12.98 & 0.321 & 2.98 & 25.11\\
+\textbf{FFT, pseudo-spectral (Simo)} & \textbf{0.0018} & \textbf{0.017} & \textbf{0.168} & \textbf{0.0063} & \textbf{0.060} & \textbf{0.596} & \textbf{0.0063} & \textbf{0.060} & \textbf{0.596}\\
+Chebyshev, GMRES & 0.013 & 0.090 & 0.852 & 0.744 & 7.76 & 66.50 & 1.41 & 16.08 & 131\\
+\bottomrule
+\end{tabular}
+}
+
+\textbf{Total time to $t=0.1$, in s, $p=6$.}
+
+{\footnotesize \begin{tabular}{l rrr rrr rrr}
+\toprule
+ & \multicolumn{3}{c}{uniform} & \multicolumn{3}{c}{smooth} & \multicolumn{3}{c}{blocks}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Method, $\Delta t=$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$\\
+\midrule
+Full SEM, Cholesky & 0.043 & 0.128 & 0.586 & 0.059 & 0.105 & 0.615 & 0.053 & 0.100 & 0.548\\
+Condensed SEM, Cholesky & 0.019 & 0.046 & 0.312 & 0.021 & 0.048 & 0.336 & 0.018 & 0.048 & 0.336\\
+Full SEM, Jacobi-CG & 0.803 & 4.76 & 16.01 & 1.29 & 6.30 & 24.48 & 1.49 & 8.79 & 37.87\\
+Condensed SEM, Jacobi-CG & 0.059 & 0.316 & 1.31 & 0.089 & 0.410 & 2.11 & 0.100 & 0.575 & 2.92\\
+Full SEM, AMG-CG & 1.16 & 7.23 & 34.46 & 1.18 & 8.13 & 44.97 & 1.22 & 9.48 & 60.86\\
+Condensed SEM, AMG-CG & 0.114 & 0.685 & 3.69 & 0.119 & 0.777 & 4.93 & 0.141 & 0.990 & 6.17\\
+FFT with CG & 0.0019 & 0.023 & 0.175 & 0.162 & 1.53 & 12.88 & 0.328 & 3.00 & 25.59\\
+\textbf{FFT, pseudo-spectral (Simo)} & \textbf{0.0021} & \textbf{0.017} & \textbf{0.179} & \textbf{0.0063} & \textbf{0.060} & \textbf{0.594} & \textbf{0.0063} & \textbf{0.060} & \textbf{0.597}\\
+Chebyshev, GMRES & 0.015 & 0.135 & 0.857 & 0.734 & 7.54 & 65.04 & 1.44 & 16.16 & 150\\
+\bottomrule
+\end{tabular}
+}
+
+\textbf{Total time to $t=0.1$, in s, $p=4$.}
+
+{\footnotesize \begin{tabular}{l rrr rrr rrr}
+\toprule
+ & \multicolumn{3}{c}{uniform} & \multicolumn{3}{c}{smooth} & \multicolumn{3}{c}{blocks}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Method, $\Delta t=$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$\\
+\midrule
+Full SEM, Cholesky & 0.013 & 0.025 & 0.165 & 0.015 & 0.029 & 0.242 & 0.019 & 0.033 & 0.237\\
+Condensed SEM, Cholesky & 0.0056 & 0.019 & 0.163 & 0.0078 & 0.025 & 0.178 & 0.0065 & 0.023 & 0.176\\
+Full SEM, Jacobi-CG & 0.123 & 0.704 & 2.53 & 0.203 & 1.02 & 4.11 & 0.239 & 1.44 & 6.17\\
+Condensed SEM, Jacobi-CG & 0.020 & 0.113 & 0.534 & 0.034 & 0.159 & 0.840 & 0.038 & 0.223 & 1.08\\
+Full SEM, AMG-CG & 0.190 & 1.17 & 5.37 & 0.189 & 1.38 & 7.35 & 0.204 & 1.61 & 10.28\\
+Condensed SEM, AMG-CG & 0.045 & 0.262 & 1.38 & 0.049 & 0.322 & 1.94 & 0.055 & 0.389 & 2.35\\
+FFT with CG & 0.0005 & 0.0045 & 0.045 & 0.045 & 0.379 & 2.92 & 0.087 & 0.756 & 5.41\\
+\textbf{FFT, pseudo-spectral (Simo)} & \textbf{0.0005} & \textbf{0.0048} & \textbf{0.043} & \textbf{0.0017} & \textbf{0.016} & \textbf{0.154} & \textbf{0.0017} & \textbf{0.016} & \textbf{0.155}\\
+Chebyshev, GMRES & 0.0029 & 0.022 & 0.201 & 0.148 & 1.94 & 17.59 & 0.323 & 3.02 & 23.41\\
+\bottomrule
+\end{tabular}
+}
+
+\textbf{Reading of the results.}
+\begin{itemize}
+\item \textbf{The pseudo-spectral FFT removes the slowdown of the FFT for variable coefficients.} At $p=8$, $\dt=10^{-3}$ its step takes 0.59 ms against 17.3 ms (smooth) and 29.8 ms (blocks) for the FFT with CG: 29 and 50 times less. The step time no longer depends on the material.
+\item Its step costs about the same as a condensed spectral-element step with Cholesky (0.62 to 0.64 ms at $p=8$), and its setup is 0.3 ms against 45 ms.
+\item Among the backward Euler methods, the condensed SEM with Cholesky is the fastest for variable conductivity. Condensation gains a factor 2.3 over the full SEM with Cholesky at $p=8$, 29 with Jacobi-CG and 20 with AMG-CG (smooth, $\dt=10^{-3}$).
+\item For the uniform material both FFT methods are the same direct solve.
+\end{itemize}
+
+\subsection{Accuracy of the pseudo-spectral FFT against backward Euler}\label{sec:acc}
+
+The times above are at equal $\dt$, not at equal accuracy: the update \eqref{eq:imex} is not backward Euler. Relative time error at $t=0.1$ for material sample 1 on the grid with $N=128$, against a time-converged solution on the same grid (BE: backward Euler; measured on a cloud machine, not on the M2):
+
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+$\dt$ & smooth, BE & smooth, pseudo-sp. & blocks, BE & blocks, pseudo-sp.\\
+\midrule
+$10^{-2}$ & $3.5\times10^{-2}$ & $9.3\times10^{-2}$ & $2.9\times10^{-2}$ & $3.9\times10^{-1}$\\
+$10^{-3}$ & $3.6\times10^{-3}$ & $9.6\times10^{-3}$ & $2.9\times10^{-3}$ & $5.6\times10^{-2}$\\
+$10^{-4}$ & $3.6\times10^{-4}$ & $9.6\times10^{-4}$ & $2.9\times10^{-4}$ & $4.2\times10^{-3}$\\
+$10^{-5}$ & not run & $9.6\times10^{-5}$ & not run & $4.0\times10^{-4}$\\
+\bottomrule
+\end{tabular}
+
+The error is 2.7 times larger for the smooth material and about 14 times larger for the blocks. At equal time error the pseudo-spectral FFT is still about 11 times (smooth) and 3.6 times (blocks) faster than the FFT with CG; these two factors are computed from the measured step times and errors, not from separate runs. Against the condensed SEM with Cholesky it is faster when the setup dominates (few steps, or a material that changes at every step) and slower otherwise.
+
+\clearpage
+\appendix
+\section{Source code of the solver functions}
+
+The code of the functions of Section 3 that carry out the solves, printed from the repository at commit \texttt{7ce58d48}. The functions of the first block of Section 3 (mesh, basis, metric terms, mass matrix, element stiffness matrices and their assembly) are the unchanged Jexpresso infrastructure and are not reprinted here.
+
+\code{src/kernel/solvers/parametric_parabolic.jl}{58}{446}{Setup and step of every method, and the time loop.}
+
+\code{src/kernel/elementLearningStructs.jl}{326}{703}{Static condensation and the linear solvers of the spectral-element methods.}
+
+\code{src/kernel/solvers/cheb_laplace.jl}{40}{47}{Chebyshev nodes.}
+
+\code{src/kernel/solvers/cheb_laplace.jl}{107}{178}{Chebyshev tau operator, transforms and setup.}
+
+\code{src/kernel/solvers/fft_laplace.jl}{215}{220}{FFTW plan of the real transforms.}
+
+\end{document}
