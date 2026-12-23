@@ -26,17 +26,8 @@ Base.@kwdef mutable struct SGS_SMAG{T <: AbstractFloat, backend, VT} <: Abstract
     # run-time configuration flags (set from inputs after allocation)
     lrichardson::Bool = false   # enable Richardson stability correction
     ltheta_eqn::Bool  = true   # true = dry θ equation; false = moist energy equation
-    # Near-wall limit ℓ = min(C_sΔ, κz) on the mixing length. Off by default
-    # because it needs the distance to the wall, and on a terrain-following
-    # (warped) mesh the height above terrain is not available where μ_turb is
-    # built — see sgs_mixing_length2 in SGS.jl. Safe for a flat lower boundary.
+    # Setup computes height above ground once when damping is enabled.
     lwall_damping::Bool = false
-
-    # Distance to the wall at every node, filled once at setup when
-    # lwall_damping is on (left at zero otherwise, which disables the limit
-    # node by node). Precomputed rather than derived inside compute_sgs_cache!
-    # so that the "which coordinate is the wall normal" question is answered
-    # once, at setup, where the mesh and its zmin are in scope.
     zwall::VT  = KernelAbstractions.zeros(backend, T, dims1)
 
     # BASE-STATE POTENTIAL TEMPERATURE, and the flag that says whether it is
@@ -117,9 +108,7 @@ Base.@kwdef mutable struct SGS_VREM{T <: AbstractFloat, backend, VT} <: Abstract
     # default: sgs_mixing_length2 returns C_vrem*Δ² untouched.
     lwall_damping::Bool = false
 
-    # Distance to the wall at every node, filled once at setup when
-    # lwall_damping is on (left at zero otherwise, which disables the limit
-    # node by node). Same contract as SGS_SMAG.zwall.
+    # Same wall distance as SGS_SMAG.
     zwall::VT  = KernelAbstractions.zeros(backend, T, dims1)
 
     # BASE-STATE POTENTIAL TEMPERATURE, and the flag that says whether it is

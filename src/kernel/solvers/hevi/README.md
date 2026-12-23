@@ -225,7 +225,8 @@ exactly where it was.
 
 ### The case this was written from
 
-`LESICP-imex` with `LESICP_PRESET=LESICP2-coarse`, 10 × 1 × 60 elements over 6400 × 1600 × 5000 m, first z
+The original LESICP2 coarse HEVI experiment used the mesh now in
+`test/CI-runs/CompEuler/LESICP-imex-coarse`, 10 × 1 × 60 elements over 6400 × 1600 × 5000 m, first z
 element 40 m, ARS232 at Δt = 0.2. The guard reported `max|R| = 49.9941` and
 `Δt_max = 0.047 s`. Inverting those two numbers for the rates gives
 

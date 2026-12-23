@@ -6,11 +6,11 @@
 # 3.5 km, rising; alpha 1/60 made it worse) that the primitive form removes
 # (0.34, flat; jobs 1401354 / 1402636 / 1403092). Read once at include time.
 # DBG_SPONGE_FORM=conserved restores the old form.
-const LESICP_IMEX_PRIMITIVE = get(ENV, "DBG_SPONGE_FORM", "primitive") == "primitive"
-const LESICP_IMEX_SPONGE_Z = parse(Float64, get(ENV, "DBG_SPONGE_Z", "3000.0"))
-const LESICP_IMEX_SPONGE_ALPHA = parse(Float64, get(ENV, "DBG_SPONGE_ALPHA", string(1.0/300.0)))
+const LESICP_IMEX_PRIMITIVE = get(LESICP_CONFIG.env, "DBG_SPONGE_FORM", "primitive") == "primitive"
+const LESICP_IMEX_SPONGE_Z = parse(Float64, get(LESICP_CONFIG.env, "DBG_SPONGE_Z", "3000.0"))
+const LESICP_IMEX_SPONGE_ALPHA = parse(Float64, get(LESICP_CONFIG.env, "DBG_SPONGE_ALPHA", string(1.0/300.0)))
 # Geostrophic forcing follows the free-atmosphere wind, even below the crest.
-const LESICP_IMEX_UGEO = parse(Float64, get(ENV, "DBG_UGEO", string(LESICP_CONFIG.wind)))
+const LESICP_IMEX_UGEO = parse(Float64, get(LESICP_CONFIG.env, "DBG_UGEO", string(LESICP_CONFIG.wind)))
 
 function user_source!(S,
                       q, 

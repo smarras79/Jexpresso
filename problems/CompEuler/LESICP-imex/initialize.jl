@@ -1,3 +1,5 @@
+import Random
+
 function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs::Dict, OUTPUT_DIR::String, TFloat)
     
     comm = MPI.COMM_WORLD
@@ -294,19 +296,16 @@ function initialize(SD::NSD_3D, PT, mesh::St_mesh, inputs::Dict, OUTPUT_DIR::Str
             #Interpolate
             data_interpolate = interpolate_sounding(inputs[:backend], mesh.npoin, mesh.z, data_with_p)
 
-            # LESICP5/6 originally perturbed up to 1200 m absolute height.
-            # Their 60-layer grids use the lowest 800 m above the local ridge.
-            c = LESICP_CONFIG
-            above_ground = c.high_ridge && c.production && get(inputs, :lwarp, false)
-            cutoff = c.high_ridge && !c.production ? 1200.0 : 800.0
+            above_ground = LESICP_CONFIG.high_ridge && get(inputs, :lwarp, false)
+            rng = haskey(inputs, :lesicp_seed) ? Random.Xoshiro(inputs[:lesicp_seed]) : Random.default_rng()
             hmt = Float64(get(inputs, :h_mount, 0.0))
             Lxr = Float64(mesh.xmax - mesh.xmin)
-            amp = parse(Float64, get(ENV, "DBG_PERT_AMP", "0.25"))
+            amp = parse(Float64, get(LESICP_CONFIG.env, "DBG_PERT_AMP", "0.25"))
             for ip = 1:mesh.npoin
                 randnoise = 0.0
                 zsurf = above_ground ? 0.5*hmt*(1.0 - cospi(2.0*(mesh.x[ip] - mesh.xmin)/Lxr)) : 0.0
-                if mesh.z[ip] - zsurf < cutoff
-                    randnoise = amp*(2*rand() - 1.0)
+                if mesh.z[ip] - zsurf < 800.0
+                    randnoise = amp*(2*rand(rng) - 1.0)
                 end
                 θ     = data_interpolate[ip,1] + randnoise  # theta from column 2
                 qv    = data_interpolate[ip,2] / 1000.0     # qv from column 3, convert g/kg to kg/kg

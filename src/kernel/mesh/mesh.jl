@@ -6607,9 +6607,7 @@ function compute_element_size_driver(mesh::St_mesh, SD, T, backend; inputs = not
     #               the COARSEST direction of its cell. On a 160 x 160 x 40 m
     #               element the volume-equivalent 100.8 m claims a horizontal
     #               resolution the grid does not have.
-    #   :geometric  DELETED 2026-11-03 -- it is 3.8x SAM's mixing length on the
-    #               GIGALES grid and ~15x too strong in nu_t (3 h without cloud).
-    #               Asking for it is a hard error below, not a silent fallback.
+    #   :geometric  volume-equivalent width for LESICP. Keep GIGALES on :min.
     #   :min        min(dx,dy,dz). Least dissipative; here for completeness.
     #
     # Doing it in ONE place matters more than it looks: the SGS closure in
@@ -6634,13 +6632,13 @@ function compute_element_size_driver(mesh::St_mesh, SD, T, backend; inputs = not
         end
     end
     fw = inputs === nothing ? :max : Symbol(get(inputs, :les_filter_width, :max))
-    fw === :geometric && error(" # ERROR mesh.jl: :les_filter_width => :geometric was DELETED ",
-        "(2026-11-03). It gives (dx*dy*dz)^(1/3) = 191.6 m on the GIGALES grid, i.e. 3.8x SAM's ",
-        "mixing length Cs*dz and ~15x too strong in nu_t -- the 2026-10-26 test ran 3 h without ",
-        "cloud. SAM uses the VERTICAL layer thickness, which is :min here. Use :min (SAM) or :max.")
-    fw in (:max, :min) ||
-        error(" # ERROR mesh.jl: :les_filter_width must be :max (the default) or :min; got $fw.")
-    if fw === :min
+    fw in (:max, :min, :geometric) ||
+        error("Expected :les_filter_width = :max, :min or :geometric, got $fw.")
+    if fw === :geometric
+        get(inputs, :allow_geometric_filter, false) ||
+            error("Geometric LES width requires explicit opt-in. Use :min for GIGALES.")
+        copyto!(mesh.Δelem_filter, mesh.Δelem_geo)
+    elseif fw === :min
         copyto!(mesh.Δelem_filter, mesh.Δelem)
     end
     # COLLECTIVE, so above the rank-0 print: these arrays are rank-local, and a

@@ -142,6 +142,7 @@ const CI_CASES = CICase[
     # ~1e-5 in ρ and ρθ, each tolerance ~5x that. One value per variable: ρ, ρu, ρv, ρw, ρθ.
     CICase(eqs = "CompEuler",    case = "3d",             timeout = 40,
            rtol = [1e-4, 5e-2, 5e-2, 5e-2, 5e-5]),
+    CICase(eqs = "CompEuler",    case = "LESICP-imex-coarse", timeout = 40),
     CICase(eqs = "CompEuler",    case = "wave1d",         timeout = 20),
     CICase(eqs = "CompEuler",    case = "wave1d_lag",     timeout = 20),
     # CICase(eqs = "Burgers",      case = "case1",          timeout = 20),

@@ -1,3 +1,31 @@
+# Measure height above each terrain column when it belongs to a single rank.
+function sgs_wall_distance(mesh, inputs, comm)
+    coords = Array(mesh.coords)
+    dim = mesh.SD isa NSD_3D ? 3 : 2
+    z = @view coords[dim, :]
+    if get(inputs, :lwarp, false) && (get(inputs, :lxy_partition, false) || MPI.Comm_size(comm) == 1)
+        column(i) = ntuple(k -> round(coords[k, i]; digits=3), dim - 1)
+        surface = Dict{NTuple{dim-1,eltype(coords)},eltype(coords)}()
+        for i in eachindex(z)
+            key = column(i)
+            surface[key] = min(get(surface, key, z[i]), z[i])
+        end
+        distance = [z[i] - surface[column(i)] for i in eachindex(z)]
+    else
+        if get(inputs, :lwarp, false) && MPI.Comm_rank(comm) == 0
+            @warn "Split terrain columns use height above the domain floor for SGS wall damping."
+        end
+        floor_z = MPI.Allreduce(minimum(z; init=Inf), MPI.MIN, comm)
+        distance = z .- floor_z
+    end
+
+    # A nonzero wall-node height keeps the MOST surface coupled to the interior.
+    z1 = MPI.Allreduce(minimum((h for h in distance if h > 0); init=Inf), MPI.MIN, comm)
+    fraction = Float64(get(inputs, :wall_zfloor_frac, 0.5))
+    isfinite(z1) && (distance .= max.(distance, fraction * z1))
+    return distance
+end
+
 function params_setup(sem,
                       qp::St_SolutionVars,
                       inputs::Dict,
@@ -295,6 +323,11 @@ function params_setup(sem,
         # scalar eddy diffusivity = μ_turb/(ρ Pr_t) or μ_turb/(ρ Sc_t). Default PhysConst values (0.7).
         haskey(inputs, :Pr_t) && (sgs.Pr_t = TFloat(inputs[:Pr_t]))
         haskey(inputs, :Sc_t) && (sgs.Sc_t = TFloat(inputs[:Sc_t]))
+        sgs.lwall_damping = get(inputs, :lwall_damping, false)
+        if sgs.lwall_damping
+            distance = sgs_wall_distance(sem.mesh, inputs, comm)
+            KernelAbstractions.copyto!(backend, sgs.zwall, TFloat.(distance))
+        end
     end
     sgs_stress = zeros(TFloat, Int64(sem.mesh.npoin), 12)
     

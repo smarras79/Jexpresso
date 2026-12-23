@@ -103,6 +103,18 @@ cases there. Uncomment the `pull_request:` trigger in
 
 ---
 
+## LESICP IMEX regression
+
+`CompEuler/LESICP-imex-coarse` reuses the flat LESICP2 case with a bundled
+10 × 1 × 60 MOST mesh and seed 1234. It takes five ARS343 steps at 0.2 s
+and compares the final time and five conserved fields. No restart or external
+mesh is needed.
+
+```bash
+julia --project=. test/runtests.jl CompEuler/LESICP-imex-coarse
+julia --project=. test/sgs/test_lesicp.jl
+```
+
 ## Add a new test to CI
 
 One command. Assuming `problems/<EQS>/<CASE>/` exists and runs:

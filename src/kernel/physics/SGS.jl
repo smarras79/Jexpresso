@@ -53,35 +53,9 @@ end
 # i.e. no buoyancy correction rather than an arbitrary one.
 const SGS_THETA_FLOOR = 1.0
 
-#
-# SGS mixing length with the standard near-wall limit
-#
-#     1/ℓ² = 1/(C_s Δ)² + 1/(κ z)²      (Mason & Thomson 1992 with n = 2)
-#
-# Away from the wall ℓ → C_s Δ; approaching it ℓ → κ z, which is what the
-# surface layer actually supports. Without this limit the first few nodes of
-# a wall-modelled LES carry an eddy viscosity set by the grid rather than by
-# the distance to the wall, over-mixing the surface layer.
-#
-# Returns ℓ², so callers use μ_turb = ρ ℓ² |S| f_Ri in place of
-# ρ C_s² Δ² |S| f_Ri.
-#
-# NOTE: `z` must be the distance to the WALL. For a flat lower boundary that
-# is the height above it, which is what the callers pass. On a terrain-
-# following mesh the height above terrain is not currently available at this
-# point, so :lwall_damping must stay false for warped grids.
-#
-# THE z = 0 CASE IS THE WALL, NOT A MISSING WALL DISTANCE. The guard here used
-# to read `(lwall_damping && z > 0.0) || return CsΔ2`, which returned the
-# UNDAMPED (C_sΔ)² on every boundary node -- params_setup.jl builds zwall as
-# max(z - zmin, 0), so every node on the lower boundary carries exactly 0.0 and
-# took that branch. The limiter therefore ran backwards at the one place it
-# exists for: on the LESICP2 64x64x60 mesh ℓ² was 40.96 m² ON the wall against
-# 6.43 m² at the first node above it, a 6.4x spike sitting on the node with the
-# smallest h_z (6.91 m) and the one the surface flux is injected into. That
-# single node carried ~30% of the explicit vertical viscous budget at Δt = 0.5
-# while it should carry ~0. κz → 0 as z → 0 is the whole point of Mason &
-# Thomson: the wall model supplies the flux there, the eddy viscosity must not.
+# Mason & Thomson (1992) mixing length squared, with an optional wall limit.
+# Setup supplies the wall distance, including any requested near-wall floor.
+# A zero distance gives zero mixing length when damping is enabled.
 @inline function sgs_mixing_length2(C_s2, Δ2, z, karman, lwall_damping)
     CsΔ2 = C_s2 * Δ2
     lwall_damping || return CsΔ2
