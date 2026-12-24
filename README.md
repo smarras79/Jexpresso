@@ -47,6 +47,7 @@ The Jexpresso core team uses Claude whereas some external developers have been s
   - [Shallow water on a spherical shell](#shallow-water-on-a-spherical-shell)
   - [2D Euler equations with buoyancy and two passive tracers](#2d-euler-equations-with-buoyancy-and-two-passive-tracers)
   - [3D Euler equations with buoyancy](#3d-euler-equations-with-buoyancy)
+  - [LESICP with 3D IMEX](#lesicp-with-3d-imex)
   - [Laguerre semi-infinite element test suite](#laguerre-semi-infinite-element-test-suite)
     - [Test 1: 1D wave equation with Laguerre absorbing layers](#test-1-1d-wave-equation-with-laguerre-semi-infinite-element-absorbing-layers)
     - [Test 2: 1D wave train for linearized shallow water equations](#test-2-1d-wave-train-for-linearized-shallow-water-equations)
@@ -481,6 +482,15 @@ Jexpresso.run_case("CompEuler", "3d")
 <img src="assets/rtb3d.png"
      alt="Markdown icon"
      style="float: left; margin-right: 5px;" />
+
+## LESICP with 3D IMEX
+The [LESICP run guide](problems/CompEuler/LESICP-imex/README.md) covers the six
+flat-terrain and ridge cases, mesh generation and MPI runs. To try LESICP2 on
+the included coarse mesh, run
+
+```bash
+julia --project=. test/runtests.jl CompEuler/LESICP-imex-coarse
+```
 
 ## Laguerre semi-infinite element test suite
 This section contains instructions to run all of the test cases presented in
