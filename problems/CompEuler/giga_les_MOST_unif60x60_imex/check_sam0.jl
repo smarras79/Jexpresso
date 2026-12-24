@@ -1,5 +1,5 @@
 using Test, Statistics
-case = "/home/hang/gigales_imex_gpu_sampert_20261029/problems/CompEuler/giga_les_MOST_unif60x60_imex"
+case = @__DIR__
 include(joinpath(case,"sam0_noise.jl"))
 seed=UInt64(42)
 @testset "SAM0 statistics and SEM consistency" begin

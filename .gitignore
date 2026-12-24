@@ -54,6 +54,11 @@ output_imex_full/
 
 # macOS Finder metadata
 .DS_Store
+._*
+
+# Python bytecode
+__pycache__/
+*.pyc
 
 # Ignore new local meshes. Existing tracked meshes stay available to CI.
 problems/**/*.msh
