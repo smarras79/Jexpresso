@@ -122,10 +122,36 @@ time step.
 | 0 | `true` | 26,968 | 0–1 | 250 s |
 | 1 | `true` | 107,872 | 1–2 | 125 s |
 
-With AMR on, [initialize.jl](initialize.jl) checks the difference between
-the largest and smallest nodal depth in each element every 100 steps.
-It marks elements for refinement above 1 m and for coarsening below
-0.25 m, within the level bounds above.
+### Change the adaptation criteria
+
+Set `adaptive = true` in [user_inputs.jl](user_inputs.jl). The solver checks
+each element's nodal depth range `Δh = max(h) - min(h)` every `:amr_freq`
+steps. The default interval is 100 steps. At `lvl = 0` with AMR enabled,
+each step is 250 s, so checks are 25,000 s apart. The two-step interval
+in the eight-step tests is only for exercising the AMR code.
+
+The default rule requests refinement above 1 m and coarsening below
+0.25 m. To check half as often and refine at a smaller depth range,
+change these two entries in the input dictionary.
+
+```julia
+:amr_freq        => 200,
+:amr_depth_range => 0.5,
+```
+
+This requests refinement for `Δh > 0.5 m` and coarsening for `Δh < 0.125 m`.
+For `0.125 m ≤ Δh ≤ 0.5 m`, the rule requests no change. Mesh balancing
+can still refine an unmarked neighbor. The first check occurs after
+`:amr_start_time` seconds plus one check interval. The default delay is zero.
+
+To change the ratio or the indicator itself, edit `user_sphere_adapt_flags!`
+in [initialize.jl](initialize.jl). For example, replace `threshold/4` with
+`threshold/2` to coarsen below 0.25 m while keeping the 0.5 m refinement
+threshold. Keep the level checks and the factor `ATLANTIC_GPRIME` when
+comparing a depth range with the stored geopotential. Coarsening requires
+all four siblings to qualify.
+
+### Short run settings
 
 To reproduce a short run manually, set `adaptive = true` and use the
 settings below. Keep `:lcfl_dt => false` and `:lwrite_initial => true`.
