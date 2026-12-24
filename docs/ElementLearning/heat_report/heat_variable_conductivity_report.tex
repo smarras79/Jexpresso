@@ -39,15 +39,15 @@ Blocks & constant on each of $4\times4$ equal square blocks, with jumps between 
 
 Ten samples of $\boldsymbol\mu$ are drawn for the smooth material and ten for the blocks. The sample number is the seed of a written-out SplitMix64 generator, so a sample is the same material on every machine. The last column is the range over the ten samples.
 
-\textbf{Discretization in space.} $16\times16$ square elements of order $p=4,6,8$ with Legendre--Gauss--Lobatto (LGL) nodes for the spectral elements. The FFT and Chebyshev methods use $N$ intervals per direction, the next power of two at or above $16p$.
+\textbf{Discretization in space.} $16\times16$ square elements of order $p=4,6,8$ with Legendre--Gauss--Lobatto (LGL) nodes for the spectral elements. The FFT and Chebyshev methods use a uniform (FFT) or Chebyshev grid with $N$ intervals per direction. The spectral-element grid has 16 elements of order $p$, that is, $16p$ intervals per direction, and $N$ is that number rounded up to a power of two, a size at which the fast transforms are efficient: $16p=64,96,128$ gives $N=64,128,128$. The grids therefore have the same size for $p=4$ and $p=8$, with $(N-1)^2$ interior unknowns. For $p=6$ the FFT and Chebyshev methods solve a larger problem, $127^2=16129$ unknowns against $95^2=9025$ for the full SEM, so their $p=6$ times are higher than they would be at equal size.
 
 \begin{tabular}{@{}rrrrr@{}}
 \toprule
-$p$ & Unknowns, full SEM & Unknowns, condensed SEM & $N$ & Unknowns, FFT and Chebyshev\\
+$p$ & Unknowns, full SEM & Unknowns, condensed SEM & Unknowns, FFT and Chebyshev & $N$\\
 \midrule
-4 & 3969 & 1665 & 64 & 3969\\
-6 & 9025 & 2625 & 128 & 16129\\
-8 & 16129 & 3585 & 128 & 16129\\
+4 & 3969 & 1665 & 3969 & 64\\
+6 & 9025 & 2625 & 16129 & 128\\
+8 & 16129 & 3585 & 16129 & 128\\
 \bottomrule
 \end{tabular}
 

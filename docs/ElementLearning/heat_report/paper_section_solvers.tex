@@ -15,7 +15,7 @@ integrated to $t=0.1$ with $\Delta t=10^{-2},10^{-3},10^{-4}$ (10, 100, and 1000
     \item \emph{Smooth}: $\alpha=\exp\big(\sum_{m,n}\mu_{mn}\cos(m\pi x)\cos(n\pi y)/\sqrt{m^2+n^2}\big)$, $0\le m,n\le3$, $m+n>0$, with 15 amplitudes $\mu_{mn}$ uniform in $[-1,1]$; $\max\alpha/\min\alpha$ ranges from 7.5 to 125 over the samples.
     \item \emph{Blocks}: $\alpha$ constant on each of $4\times4$ equal square blocks, with 16 values in $[0.1,10]$, uniform in $\log\alpha$; $\max\alpha/\min\alpha$ ranges from 29 to 88.
 \end{itemize}
-Ten samples of $\bs\mu$ are drawn for the smooth and for the block family. The spectral-element grid has $16\times16$ elements of order $p=4,6,8$. The FFT and Chebyshev methods use $N$ intervals per direction, with $N$ the next power of two at or above $16p$ (Table~\ref{tab:heat_unknowns}).
+Ten samples of $\bs\mu$ are drawn for the smooth and for the block family. The spectral-element grid has $16\times16$ elements of order $p=4,6,8$. The FFT and Chebyshev methods use a uniform (FFT) or Chebyshev grid with $N$ intervals per direction. The spectral-element grid has 16 elements of order $p$, that is, $16p$ intervals per direction, and $N$ is that number rounded up to a power of two, a size at which the fast transforms are efficient: $16p=64,96,128$ gives $N=64,128,128$. The grids therefore have the same size for $p=4$ and $p=8$, with $(N-1)^2$ interior unknowns. For $p=6$ the FFT and Chebyshev methods solve a larger problem, $127^2=16129$ unknowns against $95^2=9025$ for the full SEM, so their $p=6$ times are higher than they would be at equal size (Table~\ref{tab:heat_unknowns}).
 
 \begin{table}[htbp]
 \centering
@@ -23,11 +23,11 @@ Ten samples of $\bs\mu$ are drawn for the smooth and for the block family. The s
 \label{tab:heat_unknowns}
 \begin{tabular}{rrrrr}
 \toprule
-$p$ & Full SEM & Condensed SEM (skeleton) & $N$ & FFT and Chebyshev\\
+$p$ & Full SEM & Condensed SEM (skeleton) & FFT and Chebyshev & $N$\\
 \midrule
-4 & 3969 & 1665 & 64 & 3969\\
-6 & 9025 & 2625 & 128 & 16129\\
-8 & 16129 & 3585 & 128 & 16129\\
+4 & 3969 & 1665 & 3969 & 64\\
+6 & 9025 & 2625 & 16129 & 128\\
+8 & 16129 & 3585 & 16129 & 128\\
 \bottomrule
 \end{tabular}
 \end{table}
