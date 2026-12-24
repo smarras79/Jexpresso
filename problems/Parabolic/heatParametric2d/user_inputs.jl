@@ -15,6 +15,11 @@
 #   PP_ERRORS       also measure the errors               (default true)
 #   PP_REFERENCE    only compute the reference solutions  (default false)
 #   PP_REF_DIR      folder of the reference solutions
+#   PP_ORDER        1 (backward Euler) or 2 (BDF2) for the reference solutions (default 1)
+#   PP_EQUAL_ERROR  only run the comparison at equal error (default false), with
+#   PP_ORDERS       orders in time                        (default 1,2)
+#   PP_METHODS      condensed,full,fft,fft_imex,chebyshev (default condensed,fft,fft_imex)
+#   PP_REF_DT       time step of the reference solution   (default 2e-5)
 #   PP_SNAPSHOTS    times at which the temperature is written for plots; if set,
 #                   only these runs are made             (default none)
 #
@@ -46,6 +51,11 @@ function user_inputs()
         :pp_lerrors           => parse(Bool, get(ENV, "PP_ERRORS", "true")),
         :pp_lreference        => parse(Bool, get(ENV, "PP_REFERENCE", "false")),
         :pp_ref_dir           => get(ENV, "PP_REF_DIR", "./output/Parabolic/heatParametric2d/reference"),
+        :pp_order             => parse(Int, get(ENV, "PP_ORDER", "1")),
+        :pp_lequal_error      => parse(Bool, get(ENV, "PP_EQUAL_ERROR", "false")),
+        :pp_orders            => parse.(Int, list("PP_ORDERS", "1,2")),
+        :pp_methods           => list("PP_METHODS", "condensed,fft,fft_imex"),
+        :pp_ref_dt            => parse(Float64, get(ENV, "PP_REF_DT", "2e-5")),
         :pp_snapshots         => haskey(ENV, "PP_SNAPSHOTS") ? parse.(Float64, list("PP_SNAPSHOTS", "")) : Float64[],
         #---------------------------------------------------------------------------
         # Mesh paramters and files:
