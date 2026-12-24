@@ -53,7 +53,7 @@ $p$ & Unknowns, full SEM & Unknowns, condensed SEM & Unknowns, FFT and Chebyshev
 
 \section{The algorithm of each method}
 
-All methods except the one of Section~\ref{sec:simo} use backward Euler: at every step
+With first-order time stepping, which is used in all timings except those of Section~\ref{sec:equal_error}, all methods except the one of Section~\ref{sec:simo} use backward Euler: at every step
 \begin{equation}\label{eq:be}
 \Big(\tfrac{1}{\dt}-\nabla\cdot\alpha\nabla\Big)u^{n+1}=\tfrac{1}{\dt}u^n+q .
 \end{equation}
@@ -212,18 +212,19 @@ Function & File & Role\\
 \addlinespace[4pt]
 \multicolumn{3}{@{}p{15.6cm}}{\textbf{Benchmark functions, all in \texttt{src/kernel/solvers/parametric\_parabolic.jl}}}\\
 \midrule
-\texttt{parametric\_\allowbreak parabolic\_\allowbreak solve!} & line 450 & driver, called from \texttt{problems/drivers.jl:329}\\
-\texttt{pp\_\allowbreak diffusivity} & line 62 & $\alpha$ at the quadrature points of every element\\
-\texttt{pp\_\allowbreak element\_\allowbreak matrices}, \texttt{\_\allowbreak pp\_\allowbreak add\_\allowbreak mass!} & lines 80, 90 & $K^e(\alpha)+M^e/\Delta t$\\
-\texttt{pp\_\allowbreak full\_\allowbreak setup}, \texttt{pp\_\allowbreak full\_\allowbreak step!} & lines 102, 111 & full spectral elements\\
-\texttt{pp\_\allowbreak condensed\_\allowbreak setup}, \texttt{pp\_\allowbreak condensed\_\allowbreak step!} & lines 122, 130 & condensed spectral elements\\
-\texttt{pp\_\allowbreak fft\_\allowbreak setup} & line 143 & wavenumbers, diagonal, FFTW plans, $\alpha$ on the grid\\
-\texttt{pp\_\allowbreak sine\_\allowbreak coefficients}, \texttt{pp\_\allowbreak sine\_\allowbreak values} & lines 163, 171 & sine transform and its inverse\\
-\texttt{pp\_\allowbreak sine\_\allowbreak operator!} & line 178 & pseudo-spectral $\nabla\cdot(\alpha\nabla u)$\\
-\texttt{pp\_\allowbreak fft\_\allowbreak step!} & line 196 & FFT with CG\\
-\texttt{pp\_\allowbreak fft\_\allowbreak imex\_\allowbreak step!} & line 236 & FFT, Simo's pseudo-spectral algorithm\\
-\texttt{pp\_\allowbreak cheb\_\allowbreak setup}, \texttt{pp\_\allowbreak cheb\_\allowbreak operator}, \texttt{pp\_\allowbreak cheb\_\allowbreak step!} & lines 259, 286, 306 & Chebyshev tau with GMRES\\
-\texttt{pp\_\allowbreak methods}, \texttt{pp\_\allowbreak march} & lines 366, 425 & list of methods; time loop and timing\\
+\texttt{parametric\_\allowbreak parabolic\_\allowbreak solve!} & line 505 & driver, called from \texttt{problems/drivers.jl:329}\\
+\texttt{pp\_\allowbreak diffusivity} & line 65 & $\alpha$ at the quadrature points of every element\\
+\texttt{pp\_\allowbreak element\_\allowbreak matrices}, \texttt{\_\allowbreak pp\_\allowbreak add\_\allowbreak mass!} & lines 83, 93 & $K^e(\alpha)+M^e/\Delta t$\\
+\texttt{pp\_\allowbreak full\_\allowbreak setup}, \texttt{pp\_\allowbreak full\_\allowbreak step!} & lines 105, 114 & full spectral elements\\
+\texttt{pp\_\allowbreak condensed\_\allowbreak setup}, \texttt{pp\_\allowbreak condensed\_\allowbreak step!} & lines 125, 133 & condensed spectral elements\\
+\texttt{pp\_\allowbreak fft\_\allowbreak setup} & line 148 & wavenumbers, diagonal, FFTW plans, $\alpha$ on the grid\\
+\texttt{pp\_\allowbreak sine\_\allowbreak coefficients}, \texttt{pp\_\allowbreak sine\_\allowbreak values} & lines 170, 178 & sine transform and its inverse\\
+\texttt{pp\_\allowbreak sine\_\allowbreak operator!} & line 185 & pseudo-spectral $\nabla\cdot(\alpha\nabla u)$\\
+\texttt{pp\_\allowbreak fft\_\allowbreak step!} & line 203 & FFT with CG\\
+\texttt{pp\_\allowbreak fft\_\allowbreak imex\_\allowbreak step!} & line 243 & FFT, Simo's pseudo-spectral algorithm\\
+\texttt{pp\_\allowbreak cheb\_\allowbreak setup}, \texttt{pp\_\allowbreak cheb\_\allowbreak operator}, \texttt{pp\_\allowbreak cheb\_\allowbreak step!} & lines 266, 293, 313 & Chebyshev tau with GMRES\\
+\texttt{pp\_\allowbreak methods}, \texttt{pp\_\allowbreak march} & lines 373, 459 & list of methods; time loop and timing, first and second order\\
+\texttt{pp\_\allowbreak equal\_\allowbreak error\_\allowbreak runs} & line 686 & comparison at equal error (Section~\ref{sec:equal_error})\\
 \texttt{user\_\allowbreak pp\_\allowbreak parameters}, \texttt{user\_\allowbreak pp\_\allowbreak diffusivity}, \texttt{user\_\allowbreak pp\_\allowbreak source} & \texttt{problems/\allowbreak Parabolic/\allowbreak heat\allowbreak Parametric2d/\allowbreak user\_\allowbreak source.jl} & material samples, $\alpha$, source\\
 \addlinespace[4pt]
 \multicolumn{3}{@{}p{15.6cm}}{\textbf{External libraries}}\\
@@ -347,7 +348,7 @@ Chebyshev, GMRES & 0.0029 & 0.022 & 0.201 & 0.148 & 1.94 & 17.59 & 0.323 & 3.02 
 
 \subsection{Accuracy of the pseudo-spectral FFT against backward Euler}\label{sec:acc}
 
-The times above are at equal $\dt$, not at equal accuracy: the update \eqref{eq:imex} is not backward Euler. Relative time error at $t=0.1$ for material sample 1 on the grid with $N=128$, against a time-converged solution on the same grid (BE: backward Euler; measured on a cloud machine, not on the M2):
+The times above are at equal $\dt$, not at equal accuracy (Section~\ref{sec:equal_error} compares at equal total error): the update \eqref{eq:imex} is not backward Euler. Relative time error at $t=0.1$ for material sample 1 on the grid with $N=128$, against a time-converged solution on the same grid (BE: backward Euler; measured on a cloud machine, not on the M2):
 
 \begin{tabular}{@{}lcccc@{}}
 \toprule
@@ -362,13 +363,95 @@ $10^{-5}$ & not run & $9.6\times10^{-5}$ & not run & $4.0\times10^{-4}$\\
 
 The error is 2.7 times larger for the smooth material and 13 to 19 times larger for the blocks, depending on the time step. At equal time error the pseudo-spectral FFT is still about 11 times (smooth) and 2.6 to 3.7 times (blocks) faster than the FFT with CG; these two factors are computed from the measured step times and errors, not from separate runs. Against the condensed SEM with Cholesky it is faster when the setup dominates (few steps, or a material that changes at every step) and slower otherwise.
 
+\subsection{Comparison at equal error with second-order time stepping}
+\label{sec:equal_error}
+
+The timings above compare the methods at the same time step with first-order time stepping. Here they are compared at the same error, with first- and second-order time stepping, for the condensed SEM with Cholesky, the FFT with CG, and the pseudo-spectral FFT.
+
+\paragraph{Second-order schemes.}
+The implicit methods use BDF2,
+\begin{equation}
+\Big(\frac{3}{2\Delta t}-\nabla\cdot\alpha\nabla\Big)u^{n+1}=\frac{4u^n-u^{n-1}}{2\Delta t}+q .
+\label{eq:bdf2}
+\end{equation}
+With $\Delta t'=2\Delta t/3$ and $w=(4u^n-u^{n-1})/3$ this is a backward Euler step of size $\Delta t'$ from $w$, so the setup and the step of each method are reused unchanged. The pseudo-spectral FFT uses the semi-implicit BDF2 scheme,
+\begin{equation}
+\Big(\frac{3}{2\Delta t}-\bar\alpha\nabla^2\Big)u^{n+1}=\frac{4u^n-u^{n-1}}{2\Delta t}+q+\nabla\cdot\big((\alpha-\bar\alpha)\nabla(2u^n-u^{n-1})\big),
+\label{eq:sbdf2}
+\end{equation}
+where the explicit term is evaluated pseudo-spectrally at the extrapolated state. A frozen-coefficient analysis of \eqref{eq:sbdf2} gives stability for every $\Delta t$ when $\bar\alpha\ge\tfrac34\max\alpha$; in our tests the scheme diverges for $\bar\alpha=0.5\max\alpha$ and $0.7\max\alpha$ and is stable for $\bar\alpha\ge0.75\max\alpha$ up to $\Delta t=100$. We use $\bar\alpha=0.85\max\alpha$. (The first-order step uses $\bar\alpha=(\max\alpha+\min\alpha)/2$.) The first step of every second-order run is a first-order step of size $\Delta t$. For the spectral elements it is obtained with 12 fixed-point iterations on the factorization of \eqref{eq:bdf2}, which contract by a factor of at most $1/3$, so that a run needs one factorization; the transform methods use a second setup, which costs less than 1~ms.
+
+\paragraph{Error and cost.}
+The error is the relative $L^2$ error at $t=0.1$ on $97\times97$ points common to all methods, against one reference solution per material sample: spectral elements of order 12 on $32\times32$ elements with BDF2 and $\Delta t=2\times10^{-5}$. It therefore contains the space and the time discretization error of each method. Each method is run for 5 samples of each material with $\Delta t=10^{-2},5\times10^{-3},2\times10^{-3},10^{-3},5\times10^{-4},2\times10^{-4},10^{-4}$. Every step is timed, and the cost is the setup time plus the time of all steps. The cost of a given error is interpolated between consecutive time steps, and medians over the samples are reported. The machine is the Apple M2 of the previous timings, on AC power, one thread; every iterative solve converged.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{equal_error.pdf}
+\caption{Relative error against time to solution for $p=4,6,8$ (rows) and the two materials (columns), median over 5 samples. Dashed lines: first order; solid lines: second order. Each marker is one time step, from $10^{-2}$ (left) to $10^{-4}$ (right). The FFT grid has $N=64$ for $p=4$ and $N=128$ for $p=6$ and $p=8$, so the FFT curves of the $p=6$ row are those of $p=8$.}
+\label{fig:heat_equal_error}
+\end{figure}
+
+\begin{center}
+\textbf{Time in s to reach a given relative error, smooth material (Apple M2, median of 5 samples). A dash means that the error stops decreasing above that level; the last column is the median error at the smallest $\Delta t$. $^{*}$Reached for 2 of the 5 samples.}\\[4pt]
+{\small
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Method & $p$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-5}$ & Lowest error\\
+\midrule
+\textbf{FFT, pseudo-spectral, order 2} & 8 & \textbf{0.0070} & \textbf{0.016} & -- & -- & $1.1\times10^{-4}$\\
+Condensed SEM, Cholesky, order 2 & 8 & 0.056 & 0.056 & 0.071 & 0.121 & $1.1\times10^{-7}$\\
+FFT with CG, order 2 & 8 & 0.145 & 0.166 & -- & -- & $1.3\times10^{-4}$\\
+Condensed SEM, Cholesky, order 1 & 8 & 0.060 & 0.249 & -- & -- & $3.2\times10^{-4}$\\
+FFT, pseudo-spectral, order 1 & 8 & 0.070 & 0.53$^{*}$ & -- & -- & $1.2\times10^{-3}$\\
+FFT with CG, order 1 & 8 & 0.433 & 4.14 & -- & -- & $4.2\times10^{-4}$\\
+\addlinespace
+Condensed SEM, Cholesky, order 2 & 6 & 0.020 & 0.020 & 0.027 & 0.048 & $1.7\times10^{-7}$\\
+\addlinespace
+\textbf{FFT, pseudo-spectral, order 2} & 4 & \textbf{0.0019} & \textbf{0.0049} & -- & -- & $4.5\times10^{-4}$\\
+Condensed SEM, Cholesky, order 2 & 4 & 0.0073 & 0.0076 & 0.011 & 0.022 & $2.1\times10^{-6}$\\
+FFT with CG, order 2 & 4 & 0.038 & 0.055 & -- & -- & $5.2\times10^{-4}$\\
+\bottomrule
+\end{tabular}
+}
+\end{center}
+
+\begin{center}
+\textbf{Time in s to reach a given relative error, blocks. $^{*}$Reached for 2 of the 5 samples; $^{\dagger}$for 3 of the 5.}\\[4pt]
+{\small
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Method & $p$ & $10^{-2}$ & $10^{-3}$ & Lowest error\\
+\midrule
+Condensed SEM, Cholesky, order 2 & 8 & 0.054 & 0.054 & $6.1\times10^{-4}$\\
+Condensed SEM, Cholesky, order 1 & 8 & 0.057 & 0.190$^{\dagger}$ & $7.5\times10^{-4}$\\
+FFT, pseudo-spectral, order 2 & 8 & 0.027$^{*}$ & -- & $1.1\times10^{-2}$\\
+FFT with CG, order 2 & 8 & 0.264$^{*}$ & -- & $1.1\times10^{-2}$\\
+Condensed SEM, Cholesky, order 2 & 6 & 0.019 & 0.020$^{*}$ & $1.0\times10^{-3}$\\
+Condensed SEM, Cholesky, order 2 & 4 & 0.0074 & 0.0077$^{*}$ & $1.9\times10^{-3}$\\
+FFT, both methods, both orders & 4 & -- & -- & $2.2\times10^{-2}$\\
+\bottomrule
+\end{tabular}
+}
+\end{center}
+
+Figure~\ref{fig:heat_equal_error} shows the error against the cost, and the first table below and the second table give the cost of a given error.
+\begin{itemize}
+    \item \textbf{Smooth material, second order.} The pseudo-spectral FFT is the cheapest method down to its lowest error. At $p=8$ it is 8 times cheaper than the condensed SEM at an error of $10^{-2}$ and 3.5 times at $10^{-3}$. The cost of the condensed SEM is mostly its setup (39~ms at $p=8$), because both methods need only 10 to 50 steps at these errors.
+    \item \textbf{The FFT has an error floor set by the space discretization:} about $10^{-4}$ for $N=128$ and $5\times10^{-4}$ for $N=64$. The sine series converges only algebraically for this problem. The spectral elements reach $10^{-7}$ at $p=8$, and they are the only method below the floor of the FFT.
+    \item \textbf{First order.} The ranking is reversed at an error of $10^{-3}$: 0.25~s for the condensed SEM against 0.53~s for the pseudo-spectral FFT, which reaches this error for 2 of the 5 samples only. The larger time error of the semi-implicit Euler step outweighs its low cost per step.
+    \item \textbf{Blocks.} The error of the FFT stops at about $10^{-2}$ for $N=128$, and it reaches $10^{-2}$ for 2 of the 5 samples only. The spectral elements, whose element boundaries coincide with the jumps of $\alpha$, reach about $10^{-3}$ at $p=8$, in 0.054~s.
+    \item For the blocks the reference solution is estimated to be accurate to about $10^{-4}$, so errors below about $3\times10^{-4}$ are not certified for that material.
+\end{itemize}
+
 \clearpage
 \appendix
 \section{Source code of the solver functions}
 
 The code of the functions of Section 3 that carry out the solves, printed from the repository at commit \texttt{7ce58d48}. The functions of the first block of Section 3 (mesh, basis, metric terms, mass matrix, element stiffness matrices and their assembly) are the unchanged Jexpresso infrastructure and are not reprinted here.
 
-\code{src/kernel/solvers/parametric_parabolic.jl}{58}{446}{Setup and step of every method, and the time loop.}{parametric_parabolic_58_446.jl}
+\code{src/kernel/solvers/parametric_parabolic.jl}{61}{498}{Setup and step of every method, and the time loop (first and second order).}{parametric_parabolic_61_498.jl}
+
+\code{src/kernel/solvers/parametric_parabolic.jl}{674}{725}{Comparison at equal error.}{parametric_parabolic_674_725.jl}
 
 \code{src/kernel/elementLearningStructs.jl}{326}{703}{Static condensation and the linear solvers of the spectral-element methods.}{elementLearningStructs_326_703.jl}
 

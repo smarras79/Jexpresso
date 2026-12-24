@@ -83,14 +83,18 @@ end
 # and differentiated in coefficient space again. ux is a cosine series in x and a
 # sine series in y, uy the reverse. The plans and work arrays belong to the setup.
 #
-function pp_fft_setup(α::Matrix{Float64}, uniform::Bool, Ls, Δt; imex::Bool = false)
+const PP_IMEX2_FACTOR = Ref(0.85)
+
+function pp_fft_setup(α::Matrix{Float64}, uniform::Bool, Ls, Δt; imex::Bool = false, order::Int = 1)
     n    = size(α, 1) - 1
     s    = isinf(Δt) ? 0.0 : 1/Δt
     kx   = [j*π/Ls[1] for j = 1:n-1]
     ky   = [l*π/Ls[2] for l = 1:n-1]
     # constant reference conductivity: the geometric mean for the CG preconditioner,
-    # (max + min)/2 for the semi-implicit step (stable for every Δt when ᾱ ≥ max(α)/2)
-    ᾱ    = imex ? (maximum(α) + minimum(α))/2 : exp(sum(log, α)/length(α))
+    # (max + min)/2 for the first-order semi-implicit step (stable for every Δt when
+    # ᾱ ≥ max(α)/2), PP_IMEX2_FACTOR*max for the second-order one (stable for every
+    # Δt when ᾱ ≥ 3 max(α)/4, see pp_march)
+    ᾱ    = !imex ? exp(sum(log, α)/length(α)) : order == 2 ? PP_IMEX2_FACTOR[]*maximum(α) : (maximum(α) + minimum(α))/2
     den  = [s + ᾱ*(kx[j]^2 + ky[l]^2) for j = 1:n-1, l = 1:n-1]
     plan = fft_real_plan((n-1, n-1), (FFTW.RODFT00, FFTW.RODFT00))
     grad = nothing
@@ -319,9 +323,9 @@ function pp_methods(sem, inputs, case, μ, solvers, xe, ye)
     list  = NamedTuple[]
     for solver in solvers
         push!(list, (; method = "full", solver, x = xs, y = ys, mass = M, eval = ev,
-                     setup = Δt -> pp_full_setup(sem, α, Δt, solver), step! = pp_full_step!))
+                     setup = (Δt, order = 1) -> pp_full_setup(sem, α, Δt, solver), step! = pp_full_step!))
         push!(list, (; method = "condensed", solver, x = xs, y = ys, mass = M, eval = ev,
-                     setup = Δt -> pp_condensed_setup(sem, α, Δt, solver, maps), step! = pp_condensed_step!))
+                     setup = (Δt, order = 1) -> pp_condensed_setup(sem, α, Δt, solver, maps), step! = pp_condensed_step!))
     end
     if get(inputs, :pp_transforms, true)
         lo = Float64.((mesh.xmin, mesh.ymin)); hi = Float64.((mesh.xmax, mesh.ymax)); Ls = hi .- lo
@@ -341,11 +345,11 @@ function pp_methods(sem, inputs, case, μ, solvers, xe, ye)
         push!(list, (; method = "fft", solver = uniform ? "direct" : "pcg",
                      x = [a for a in xi, b in yi], y = [b for a in xi, b in yi], mass = 1.0,
                      eval = u -> Ex*u*Ey,
-                     setup = Δt -> pp_fft_setup(αu, uniform, Ls, Δt), step! = pp_fft_step!))
+                     setup = (Δt, order = 1) -> pp_fft_setup(αu, uniform, Ls, Δt), step! = pp_fft_step!))
         push!(list, (; method = "fft_imex", solver = "imex",
                      x = [a for a in xi, b in yi], y = [b for a in xi, b in yi], mass = 1.0,
                      eval = u -> Ex*u*Ey,
-                     setup = Δt -> pp_fft_setup(αu, uniform, Ls, Δt; imex = true), step! = pp_fft_imex_step!))
+                     setup = (Δt, order = 1) -> pp_fft_setup(αu, uniform, Ls, Δt; imex = true, order), step! = pp_fft_imex_step!))
 
         ξc = cheb_cgl_nodes(N)
         xc = [lo[1] + Ls[1]*(ξ + 1)/2 for ξ in ξc]; yc = [lo[2] + Ls[2]*(ξ + 1)/2 for ξ in ξc]
@@ -355,7 +359,7 @@ function pp_methods(sem, inputs, case, μ, solvers, xe, ye)
         push!(list, (; method = "chebyshev", solver = uniform ? "direct" : "gmres",
                      x = [a for a in xc, b in yc], y = [b for a in xc, b in yc], mass = 1.0,
                      eval = u -> Cx*u*Cy,
-                     setup = Δt -> pp_cheb_setup(αc, uniform, Ls, Δt), step! = pp_cheb_step!))
+                     setup = (Δt, order = 1) -> pp_cheb_setup(αc, uniform, Ls, Δt), step! = pp_cheb_step!))
     end
     return list
 end
@@ -365,25 +369,70 @@ end
 # count of every step. Evaluating q is not timed. onstep(n, u) is called after every
 # step, also outside the timing.
 #
-function pp_march(m, S, problem, case, μ, Δt, nsteps, rtol, maxit; onstep = (n, u) -> nothing)
+# order = 1: backward Euler (the semi-implicit Euler step for fft_imex) with the
+# setup S = m.setup(Δt).
+#
+# order = 2: BDF2,
+#
+#   (3/(2Δt) - ∇·α∇) u^{n+1} = (4u^n - u^{n-1})/(2Δt) + q^{n+1}.
+#
+# With Δt' = 2Δt/3 and w = (4u^n - u^{n-1})/3 this is (1/Δt' - ∇·α∇) u^{n+1} = w/Δt' + q,
+# a backward Euler step of size Δt' from w: the setup and the step of every method
+# are reused unchanged, with S = m.setup(2Δt/3, 2). For fft_imex the explicit part
+# is evaluated at the extrapolated state 2u^n - u^{n-1}, which the step receives in
+# place of u^n (semi-implicit BDF2, SBDF2). Its frozen-coefficient amplification
+# stays bounded for every Δt when ᾱ ≥ 3 max(α)/4.
+#
+# The first step of order 2 is a first-order step of size Δt. Its operator,
+# 1/Δt - ∇·α∇, is not the one of the setup. Two starts avoid recoding anything:
+#   S1 given     a second setup S1 = m.setup(Δt, 2), used once. Right when the
+#                setup is cheap (the transform methods).
+#   S1 nothing   the fixed-point iteration u ← (3/(2Δt) - ∇·α∇)⁻¹ (u^0/Δt + q + u/(2Δt)),
+#                which converges to the backward Euler step with a factor of at
+#                most 1/3 per iteration: PP_START_ITERATIONS steps with the setup
+#                S instead of a second factorization. Right when the setup is
+#                expensive and the step is a linear solve (the spectral elements).
+# The time of either start is part of the step times.
+#
+const PP_START_ITERATIONS = 12
+
+function pp_march(m, S, problem, case, μ, Δt, nsteps, rtol, maxit; onstep = (n, u) -> nothing, order = 1, S1 = nothing)
     src(t) = Float64[user_pp_source(problem, case, μ, a, b, t, Δt) for (a, b) in zip(m.x, m.y)]
     s     = isinf(Δt) ? 0.0 : 1/Δt
     u     = isinf(Δt) ? zeros(size(m.x)) : Float64[something(user_pp_solution(problem, a, b, 0.0), 0.0) for (a, b) in zip(m.x, m.y)]
     times = zeros(nsteps); iters = zeros(Int, nsteps); ok = true
     steady = problem == "heated"
+    order == 1 || steady || error(" parametric parabolic: order 2 is implemented for the heated problem only")
     q     = src(Δt)
     b     = similar(u)
+    uold  = order == 2 ? copy(u) : u
+    e     = order == 2 ? similar(u) : u
     for n = 1:nsteps
         steady || n == 1 || (q = src(n*Δt))
         t0 = time_ns()
-        b .= m.mass .* (s .* u .+ q)
-        iters[n], okn = m.step!(u, S, b, rtol, maxit)
+        if order == 1
+            b .= m.mass .* (s .* u .+ q)
+            iters[n], okn = m.step!(u, S, b, rtol, maxit)
+        elseif n == 1 && S1 !== nothing
+            b .= m.mass .* (s .* u .+ q)
+            iters[n], okn = m.step!(u, S1, b, rtol, maxit)
+        elseif n == 1
+            okn = true
+            for _ = 1:PP_START_ITERATIONS
+                b .= m.mass .* (s .* uold .+ q .+ (0.5*s) .* u)
+                it, okk = m.step!(u, S, b, rtol, maxit)
+                iters[n] += it; okn &= okk
+            end
+        else
+            b .= m.mass .* ((1.5*s/3) .* (4 .* u .- uold) .+ q)
+            e .= 2 .* u .- uold
+            uold .= u
+            iters[n], okn = m.step!(e, S, b, rtol, maxit)
+            u .= e
+        end
         times[n] = (time_ns() - t0)/1e9
         ok &= okn
         onstep(n, u)
     end
     return u, times, iters, ok
 end
-
-pp_reference_file(dir, case, sample, Δt) = joinpath(dir, string("reference_", case, "_s", sample, "_dt", Δt, ".bin"))
-
