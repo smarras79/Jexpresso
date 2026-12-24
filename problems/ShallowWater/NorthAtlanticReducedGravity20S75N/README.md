@@ -1,49 +1,59 @@
-# North Atlantic reduced gravity, 20°S to 75°N
+# NorthAtlanticReducedGravity20S75N — wind-driven shallow water on the sphere
 
-This case uses a 20–100 km mesh with 26,968 quadrilateral elements and
-a fourth-order spectral-element discretization. The active layer starts
-at rest with a thickness of 400 m. The case directory contains the mesh
-and monthly Hellerman–Rosenstein wind climatology. The northern boundary
-follows the 75°N parallel on the spherical shell.
+This case solves the reduced-gravity shallow water equations in the North
+Atlantic, from 20°S to 75°N. A 400 m layer starts at rest above a deep,
+motionless layer. The monthly Hellerman–Rosenstein wind stress drives the
+flow. The reduced gravity is 0.015 m/s².
 
-## First run on a CPU or GPU
+The [mesh](north_atlantic_20-100km_20S-75N.msh) and [wind data](data/raw/m01.12)
+ship with the case. The mesh has 26,968 quadrilaterals, 20–100 km across.
+The northern wall follows the 75°N parallel, including after refinement.
+The solver uses fourth-order spectral elements, `SSPRK54()`, DynSGS
+viscosity and a conservative wet/dry limiter.
 
-The supplied [input file](user_inputs.jl) requests **40 model years**.
-Start with the eight-step examples below. They use a fresh output directory
-and leave the production input untouched. Run each command from the
-Jexpresso repository root in the same Bash session.
+## Run it
 
-### CPU setup and short run
+Follow [steps 1–3 of the installation guide](../../../INSTALL.md) with Julia
+1.11. Run the commands from the Jexpresso root in the same Bash session.
 
-Follow [installation steps 1–3](../../../INSTALL.md) with Julia 1.11.
-This case includes its mesh and wind data. CPU runs do not require CUDA,
-a GPU or a separate GPU environment.
+> The supplied [user_inputs.jl](user_inputs.jl) runs **40 model years** on
+> a fixed mesh. For a first run, use the eight-step test below. It leaves
+> the case files unchanged.
+
+### First run on a CPU or GPU
+
+Leave `user_inputs.jl` at its defaults. The [test driver](../../../test/test_sphere_jacc.jl)
+creates a separate copy of the case for each run. Set up the working
+directory once for both CPU and GPU runs.
 
 ```bash
 export JE_ROOT="$PWD"
 export JE_RUN="$(mktemp -d)"
 export JULIA_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 echo "Results in $JE_RUN"
+```
+
+For a CPU run, use `--cpu`. No CUDA installation is needed. For a GPU-only
+run, skip to [One or two NVIDIA GPUs](#one-or-two-nvidia-gpus).
+
+```bash
 mkdir "$JE_RUN/cpu1"
 (cd "$JE_RUN/cpu1" && julia --startup-file=no --project="$JE_ROOT" \
     "$JE_ROOT/test/test_sphere_jacc.jl" --cpu --amr-l2)
 ```
 
-The `--cpu` flag selects CPU execution. The `--amr-l2` flag starts at
-level 1 (107,872 elements), permits local refinement to level 2 and
-checks the depth range every two 50 s steps. The final time is 400 s.
-For a smaller run, use `--amr` instead. It starts at level 0, permits
-level 1 and uses eight 100 s steps.
+With `--amr-l2`, the test refines the whole mesh once, then checks for
+local refinement to level 2 every two steps. Eight 50 s steps take the
+solution to 400 s.
 
 ### One or two NVIDIA GPUs
 
-Complete the [JACC environment setup](../../../docs/sphere_jacc.md)
-once on the GPU host. Set `JEGEOM` to the absolute path of the same
-JeGeom checkout used for the CPU run. Keep `JE_GPU` exported with the absolute path
-of the resulting Julia environment. Each MPI rank selects
-one GPU from the same ordered list of visible devices.
+Run the [JACC environment setup](../../../docs/sphere_jacc.md#environment)
+on the GPU host. Use the same JeGeom checkout as in the CPU installation.
+Keep `JE_GPU` set to the absolute path of the CUDA-enabled Julia project
+and use the [working directory above](#first-run-on-a-cpu-or-gpu).
 
-For one GPU, omit `--cpu` and use the CUDA-enabled project.
+**One GPU.** Omit `--cpu` and select the GPU project.
 
 ```bash
 mkdir "$JE_RUN/gpu1"
@@ -51,9 +61,9 @@ mkdir "$JE_RUN/gpu1"
     --project="$JE_GPU" "$JE_ROOT/test/test_sphere_jacc.jl" --amr-l2)
 ```
 
-For two GPUs, use the MPI launcher selected by MPI.jl. Adjust the GPU
-IDs to the allocation on your machine. On a cluster, keep the scheduler's
-device list if it already exposes the requested GPUs to both processes.
+**Two GPUs.** Launch two MPI ranks with MPI.jl. Each rank selects one GPU
+from the same list of visible devices. If the scheduler already exposes
+the allocated GPUs to both ranks, omit the `CUDA_VISIBLE_DEVICES` assignment.
 
 ```bash
 mkdir "$JE_RUN/gpu2"
@@ -65,10 +75,26 @@ mkdir "$JE_RUN/gpu2"
     run(`$(MPI.mpiexec()) -n 2 $(Base.julia_cmd()) --startup-file=no --project=$env $script --amr-l2`)')
 ```
 
-Look for a distinct device per rank in the `JACC shell rank=` lines.
-The short GPU test also checks device allocations during the RHS.
-After all three runs, compare their nine snapshots, including the
-initial state, mesh, physical fields and both DynSGS history levels.
+Check that the `JACC shell rank=` lines show a different device for each
+rank. After the first step the test checks for new GPU allocations in the
+right-hand side. Look for `allocs=[0, 0]` and `bytes=[0, 0]` in `JACC_TEST`.
+
+### What to look at
+
+For `--amr-l2`, the log should show three `Shell AMR` lines. At each of
+these times the solver writes the snapshot **before** adapting the mesh.
+
+| Time | Snapshot | Elements in the snapshot | Elements after AMR |
+|---:|---|---:|---:|
+| 100 s | `sphere_0002` | 107,872 | 108,094 |
+| 200 s | `sphere_0004` | 108,094 | 115,606 |
+| 300 s | `sphere_0006` | 115,606 | 121,261 |
+
+If you ran all three examples, compare the nine snapshots, including
+the initial state. The [comparison script](../../../test/check_sphere_restart.jl)
+checks the refinement forest, coordinates, depth, velocity, conservative
+variables and both DynSGS history levels. It also checks the viscosity
+from the first time step onwards.
 
 ```bash
 out=output/ShallowWater/NorthAtlanticReducedGravity20S75N
@@ -77,66 +103,58 @@ julia --startup-file=no --project="$JE_ROOT" test/check_sphere_restart.jl \
     "$JE_RUN/gpu1/$out"/output-* "$JE_RUN/gpu2/$out"/output-*
 ```
 
-In the level 2 run, look for three `Shell AMR` lines at 100, 200 and
-300 s. With the supplied mesh and forcing, the element count progresses
-from 107,872 to 108,094, 115,606 and 121,261. A snapshot written at an
-adaptation time contains the mesh before that change.
-
-For level 1, use `--amr` in all runs and `--jacc-amr` for the comparison.
-Create a new `JE_RUN` before repeating a comparison.
+For a smaller test, start with a fresh `JE_RUN`, use `--amr` in all three
+runs and `--jacc-amr` in the comparison. This runs from level 0 to at most
+level 1 and takes eight 100 s steps. See the [level 1 results](../../../docs/src/features/performance.md#dynamic-amr-accuracy).
 
 ## Configure a production run
 
-For a manual run, edit the existing settings in `user_inputs.jl`. The
-variables near the top set the refinement range and the default step.
-The table assumes the supplied `max_level = lvl + 1`.
+In [user_inputs.jl](user_inputs.jl), `lvl` sets the initial uniform
+refinement and `adaptive` turns local adaptation on or off. With the
+supplied `max_level = lvl + 1`, the highest permitted level sets the fixed
+time step.
 
-| `lvl` | `adaptive` | Starting elements | Permitted levels | Default step |
+| `lvl` | `adaptive` | Starting elements | Permitted levels | Time step |
 |---:|---|---:|---:|---:|
-| 0 | false | 26,968 | 0 | 500 s |
-| 1 | false | 107,872 | 1 | 250 s |
-| 2 | false | 431,488 | 2 | 125 s |
-| 0 | true | 26,968 | 0–1 | 250 s |
-| 1 | true | 107,872 | 1–2 | 125 s |
+| 0 | `false` | 26,968 | 0 | 500 s |
+| 1 | `false` | 107,872 | 1 | 250 s |
+| 2 | `false` | 431,488 | 2 | 125 s |
+| 0 | `true` | 26,968 | 0–1 | 250 s |
+| 1 | `true` | 107,872 | 1–2 | 125 s |
 
-The [marking hook](initialize.jl) uses the range of depth within each
-element. The production threshold is 1 m with checks every 100 steps.
-To reproduce the level 1 short run, set `lvl = 0`, `adaptive = true`
-and `dt = 100.0`. Change these entries in the input dictionary.
+With AMR on, [initialize.jl](initialize.jl) checks the difference between
+the largest and smallest nodal depth in each element every 100 steps.
+It marks elements for refinement above 1 m and for coarsening below
+0.25 m, within the level bounds above.
 
-```julia
-:Δt                   => dt,
-:tend                 => 800.0,
-:amr_freq             => 2,
-:amr_depth_range      => 0.001,
-:ndiagnostics_outputs => 8,
-:ndiagnostics_prints  => 1,
-```
+To reproduce a short run manually, set `adaptive = true` and use the
+settings below. Keep `:lcfl_dt => false` and `:lwrite_initial => true`.
 
-For the level 2 short run, use `lvl = 1`, `adaptive = true`, `dt = 50.0`
-and `:tend => 400.0` with the same threshold and output counts.
-Keep `:lcfl_dt => false` and `:lwrite_initial => true` in both runs.
+| Setting | Level 1 (`--amr`) | Level 2 (`--amr-l2`) |
+|---|---:|---:|
+| `lvl` | 0 | 1 |
+| `dt` (s) | 100.0 | 50.0 |
+| `:tend` (s) | 800.0 | 400.0 |
+| `:amr_freq` (steps) | 2 | 2 |
+| `:amr_depth_range` (m) | 0.001 | 0.001 |
+| `:ndiagnostics_outputs` | 8 | 8 |
+| `:ndiagnostics_prints` | 1 | 1 |
 
 ## Launch the configured case
 
-The production commands read [user_inputs.jl](user_inputs.jl) directly.
-Check `:tend`, `:ndiagnostics_outputs` and `:output_dir` before launching.
-The time integrator and mesh settings can stay the same when changing devices.
+These commands read `user_inputs.jl` directly. Check `:tend`,
+`:ndiagnostics_outputs` and `:output_dir` before starting. Leave the mesh
+`:backend` at its CPU default for both CPU and GPU runs.
 
-| Execution | Set in `user_inputs.jl` | Julia project | MPI ranks |
-|---|---|---|---|
-| CPU | `:ljacc => false` (default) | Jexpresso | One or more |
-| GPU | `:ljacc => true` | `$JE_GPU` | One per GPU |
+### On the CPU
 
-Leave the mesh `:backend` at its CPU default in both modes. With JACC,
-the time integration and hanging-node constraints run on the GPU.
-Mesh adaptation, state transfer and MPI communication use the host.
-
-**CPU.** Set `:ljacc => false`. Choose a serial run or a four-rank run.
+With `:ljacc => false` (the default), run on one CPU rank as follows.
 
 ```bash
 julia --project=. src/Jexpresso.jl ShallowWater NorthAtlanticReducedGravity20S75N
 ```
+
+For four ranks, use the launcher from MPI.jl.
 
 ```bash
 julia --project=. -e '
@@ -145,8 +163,14 @@ julia --project=. -e '
     run(`$(MPI.mpiexec()) -n 4 $(Base.julia_cmd()) --project=. -e $code`)'
 ```
 
-**GPU.** Set `:ljacc => true` and import CUDA before loading Jexpresso.
-Use one of the following commands.
+### On NVIDIA GPUs
+
+Set `:ljacc => true` and [set up JACC](../../../docs/sphere_jacc.md#environment).
+Import CUDA before loading Jexpresso. Time integration and hanging-node
+constraints run on the GPU. Mesh adaptation, state transfer and MPI
+exchange use the host.
+
+For one GPU, select the device with `CUDA_VISIBLE_DEVICES`.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 julia --project="$JE_GPU" -e '
@@ -154,6 +178,8 @@ CUDA_VISIBLE_DEVICES=0 julia --project="$JE_GPU" -e '
     using Jexpresso
     Jexpresso.run_case("ShallowWater", "NorthAtlanticReducedGravity20S75N")'
 ```
+
+For two GPUs, use one MPI rank per GPU.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 julia --project="$JE_GPU" -e '
@@ -163,17 +189,40 @@ CUDA_VISIBLE_DEVICES=0,1 julia --project="$JE_GPU" -e '
     run(`$(MPI.mpiexec()) -n 2 $(Base.julia_cmd()) --project=$env -e $code`)'
 ```
 
-## Check output and resume
+## Output
 
-Output is under `output/ShallowWater/NorthAtlanticReducedGravity20S75N/`.
-Keep the matching forest and all VTK pieces together. In the level 2 short run,
-snapshot 4 is the 200 s checkpoint immediately before adaptation.
-For level 1 it is at 400 s. To resume the level 2 run, keep its settings,
-set `:lrestart_sphere_vtk => true`, `:restart_sphere_iout => 4` and
-`:restart_sphere_input_dir` to the directory containing `sphere_0004.pvtu`
-(or `sphere_0004.vtu` for one rank). Keep the original `:tinit` and
-`:Δt`. Use four remaining outputs to compare at the original cadence.
-The [restart guide](../../../docs/sphere_restart.md) covers CPU and GPU
-continuation from a different MPI partition. Compare physical time, mesh,
-depth, momentum and both DynSGS histories against the
-[validation results](../../../docs/src/features/performance.md).
+Each run writes a new `output-*` directory under
+`output/ShallowWater/NorthAtlanticReducedGravity20S75N/`. For the short
+tests, this path is relative to `$JE_RUN/cpu1`, `$JE_RUN/gpu1` or `$JE_RUN/gpu2`.
+
+| File | Contents |
+|---|---|
+| `sphere_grid_ho.vtu` | Initial mesh and state |
+| `sphere_0001.vtu`, `sphere_0002.vtu`, … | Solution at each output time |
+| Matching `.p4est` file | Refinement forest for AMR restart |
+
+For a parallel run, open the `.pvtu` file in ParaView and keep its
+directory of `.vtu` pieces alongside it. Plot `h` for the layer thickness
+and `velocity` for the flow on the sphere.
+
+## Restart
+
+To continue the level 2 example from 200 s, use the level 2 settings
+[above](#configure-a-production-run) in `user_inputs.jl`. Keep the original
+`:tinit`, `:Δt` and AMR schedule. Point to the directory containing
+`sphere_0004.vtu` (or `sphere_0004.pvtu`) and `sphere_0004.p4est`.
+
+```julia
+:lrestart_sphere_vtk      => true,
+:restart_sphere_input_dir => "/path/to/saved/output-directory",
+:restart_sphere_iout      => 4,
+:ndiagnostics_outputs     => 4,
+```
+
+[Launch the configured case](#launch-the-configured-case) on the desired
+number of ranks. The solver restores both DynSGS history levels, applies
+the pending refinement at 200 s and advances to 400 s. Compare snapshots
+by `TimeValue` because numbering starts again after restart.
+
+For the level 1 example, snapshot 4 is at 400 s. See the [restart guide](../../../docs/sphere_restart.md)
+for the files to keep and how to change the MPI rank count or switch devices.
