@@ -81,6 +81,7 @@ function user_source!(S,
             S[4] -= cs*(q[4]-qe[4])
             S[5] -= cs*(q[5]-qe[5])
         end
+    end
 
     
     #Coriolis & geostrophic wind    
