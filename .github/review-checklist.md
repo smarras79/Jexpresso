@@ -12,7 +12,7 @@ This checklist helps PR authors see what reviewers will usually look for, and gi
 - [ ] New variables, functions, and types have descriptive names that match the existing naming in Jexpresso.
 - [ ] Repeated code has been factored out where this is simple to do.
 - [ ] Debug output and commented-out code have been removed.
-- [ ] The code follows the Jexpresso [best practices](https://jexpresso.github.io/Jexpresso/dev/features/best-practices/) and the [Julia style guide](https://docs.julialang.org/en/v1/manual/style-guide/).
+- [ ] The code follows the Jexpresso [best practices](https://jexpresso.github.io/Jexpresso/dev/features/best-practices/) and the [Julia documentation](https://docs.julialang.org/en/v1/).
 
 #### Documentation
 - [ ] New functions and types have a docstring or a top-level comment.
