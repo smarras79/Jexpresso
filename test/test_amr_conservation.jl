@@ -1,4 +1,4 @@
-# Run in a fresh process with julia --project=. test/test_amr_conservation.jl
+# Run with mpiexecjl -n 2 julia --project=. test/test_amr_conservation.jl to exercise repartitioning.
 using Test, LinearAlgebra, MPI
 import Jexpresso as JE
 
@@ -16,7 +16,7 @@ for file in ("user_inputs", "user_flux", "user_source", "user_bc", "initialize",
     Base.include(JE, joinpath(deck, file * ".jl"))
 end
 
-function mass_budget(p, u)
+function element_weights(p)
     # Use element weights once, before the hanging-node gather.
     mesh = p.mesh
     n = Int(mesh.ngl)
@@ -25,8 +25,20 @@ function mass_budget(p, u)
                           p.metrics.Je, mesh.Δx, n-1, n-1, Float64)
     w = zeros(mesh.npoin)
     JE.DSS_mass!(w, mesh.SD, p.QT, Me, mesh.connijk, mesh.nelem, mesh.npoin, n-1, Float64)
-    local_totals = [sum(w), dot(w, view(u, 1:mesh.npoin)), mesh.nelem]
+    return w
+end
+
+function mass_budget(p, u, w)
+    local_totals = [sum(w), dot(w, view(u, 1:p.mesh.npoin)), p.mesh.nelem]
     return MPI.Allreduce(local_totals, +, JE.get_mpi_comm())
+end
+
+function projection_budget(p, w)
+    # A constant field hides double counting at shared periodic corners.
+    q = reshape(1.0 .+ 0.5 .* sin.(p.mesh.ip2gip), :, 1)
+    before = dot(w, vec(q))
+    JE._ncm_project!(q, 1, JE._schur_ncmats(p), p, p.g_dss_cache, p.vaux)
+    return MPI.Allreduce([before, dot(w, vec(q))], +, JE.get_mpi_comm())
 end
 
 function run_amr(distribute, output)
@@ -47,25 +59,29 @@ function run_amr(distribute, output)
     sem, model = JE.sem_setup(inputs, MPI.Comm_size(comm), distribute)
     qp = JE.initialize(sem.mesh.SD, 0, sem.mesh, inputs, output, Float64)
     p, u = JE.params_setup(sem, qp, inputs, output, Float64, JE.build_tspan(inputs, Float64))
-    before = mass_budget(p, u)
+    before = mass_budget(p, u, element_weights(p))
     sol = JE.time_loop!(inputs, p, u, model)
-    after = mass_budget(sol.prob.p, last(sol.u))
+    weights = element_weights(sol.prob.p)
+    after = mass_budget(sol.prob.p, last(sol.u), weights)
+    projected = projection_budget(sol.prob.p, weights)
     if MPI.Comm_rank(comm) == 0
-        @info "AMR mass balance" before after relative_drift=(after[2]-before[2])/before[2]
+        projection_drift = (projected[2]-projected[1])/projected[1]
+        @info "AMR mass balance" before after relative_drift=(after[2]-before[2])/before[2] projection_drift
     end
-    return before, after, last(sol.t), inputs[:tend]
+    return before, after, last(sol.t), inputs[:tend], projected
 end
 
 cd(dirname(@__DIR__)) do
     JE.with_mpi() do distribute
         mktempdir() do output
-            before, after, t, tend = run_amr(distribute, output)
+            before, after, t, tend, projected = run_amr(distribute, output)
             @testset "3D AMR mass conservation" begin
                 @test t ≈ tend
                 @test after[3] > before[3]
                 @test before[1] > 0 && before[2] > 0
                 @test after[1] ≈ before[1] rtol=1e-12
                 @test after[2] ≈ before[2] rtol=1e-12
+                @test projected[2] ≈ projected[1] rtol=1e-12
             end
         end
     end

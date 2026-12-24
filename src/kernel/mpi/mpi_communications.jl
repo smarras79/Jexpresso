@@ -853,25 +853,10 @@ function get_ghost_ips(gelm_ghost, gfacets_ghost, gfacets_owner, conn, pelm2elm,
 
     return ips_recv, ips_owner
 end
-#=
-canonical_ghost_gids!(mesh, comm): a child rank's ids for the parent nodes of its nc faces
-on another rank (mesh.pgip_ghost) can be PERIODIC-IMAGE ids (restructure_for_periodicity
-builds them from the image side). The gathers compare them with ip2gip of the child's own
-nodes to skip the nodes a child face shares with its parent (DSS_nc_gather_rhs!, SchurNCMats,
-the algebraic preconditioner, the IMEX3D hanging flags); with an image id that test fails, and
-a shared corner/edge node is gathered to its parent AND kept by the DSS, i.e. counted twice.
-The parent rank maps each id with gip2ip, exactly as the gather does to find its target, and
-sends back ip2gip of that point; pgip_ghost is rewritten with those ids. pgip_local (what the
-parent looks up) and the child lists are left as they are; gip2ip is completed so the parent's
-own id of every local point maps back to it. Collective; returns the number of ids replaced.
-=#
-function canonical_ghost_gids!(mesh, comm)
-    nr = MPI.Comm_size(comm); rank = MPI.Comm_rank(comm)
-    gh = mesh.pgip_ghost; ow = mesh.pgip_owner
-    for ip = 1:length(mesh.ip2gip)
-        g = Int(mesh.ip2gip[ip])
-        (1 <= g <= length(mesh.gip2ip) && mesh.gip2ip[g] == 0) && (mesh.gip2ip[g] = ip)
-    end
+
+# Resolve periodic image IDs on the owning ranks. Only the supplied ghost IDs change.
+function _canonical_ghost_gids!(gh, ow, ip2gip, gip2ip, comm)
+    nr = MPI.Comm_size(comm)
     function a2a(sendv)
         sc = Int[length(v) for v in sendv]
         rc = MPI.Alltoall(MPI.UBuffer(sc, 1), comm)
@@ -889,9 +874,9 @@ function canonical_ghost_gids!(mesh, comm)
     recv = a2a(sendv)
     nbad = 0
     function canon(g)
-        ip = (1 <= g <= length(mesh.gip2ip)) ? Int(mesh.gip2ip[g]) : 0
+        ip = gip2ip === nothing ? 0 : Int(get(gip2ip, g, 0))
         ip > 0 || (nbad += 1; return g)
-        return Int(mesh.ip2gip[ip])
+        return Int(ip2gip[ip])
     end
     back = a2a([Int[canon(x) for x in recv[r]] for r = 1:nr])
     pos = zeros(Int, nr); nfix = 0
@@ -899,8 +884,17 @@ function canonical_ghost_gids!(mesh, comm)
         t = Int(ow[k]) + 1; pos[t] += 1; c = back[t][pos[t]]
         c != Int(gh[k]) && (nfix += 1; gh[k] = c)
     end
+    return nfix, nbad
+end
+
+function canonical_ghost_gids!(mesh, comm)
+    for ip in eachindex(mesh.ip2gip)
+        g = Int(mesh.ip2gip[ip])
+        (1 <= g <= length(mesh.gip2ip) && mesh.gip2ip[g] == 0) && (mesh.gip2ip[g] = ip)
+    end
+    nfix, nbad = _canonical_ghost_gids!(mesh.pgip_ghost, mesh.pgip_owner, mesh.ip2gip, mesh.gip2ip, comm)
     nall = MPI.Allreduce(nfix, +, comm); nbadall = MPI.Allreduce(nbad, +, comm)
-    rank == 0 && (nall > 0 || nbadall > 0) &&
+    MPI.Comm_rank(comm) == 0 && (nall > 0 || nbadall > 0) &&
         @info "canonical_ghost_gids!: $nall periodic-image parent ids replaced by the parent ranks' own ids ($nbadall not found on the parent rank)"
     return nall
 end

@@ -2130,36 +2130,8 @@ end
 
 
 
-#
-# Gather plan for the 3D hanging-facet gather, so that every element owning a hanging child node
-# contributes there exactly once:
-#
-# skip / skip_pg: a child cell at a convex edge of the refined region owns two (or three, at a
-#   corner) hanging facets sharing that edge; facet-by-facet gathering would add the cell's
-#   contribution at the shared child nodes once per facet. skip[i,idx] / skip_pg[i,idx] mark every
-#   (child cell, child node) already gathered by an earlier facet (local facets first, then
-#   parent-ghost facets).
-#
-# unc / app: at a concave edge a fine cell touches the coarse cell only along the edge, so none of
-#   its hanging facets reaches the child nodes on that edge, and that cell may sit on another rank
-#   than every facet that does. Such "uncovered" contributions (unc: [cell, i, j, k, s]) are summed
-#   per rank into a buffer over the local hanging child nodes s that receive one. The weights to the
-#   parent nodes depend only on the node's position on the parent face, so the gather is linear in
-#   these sums and each rank can send its own:
-#   - if the rank has a facet reaching s, it adds its sum with that facet's weights, like a facet
-#     contribution (app: [s, kind (1 local facet / 2 parent-ghost facet), facet idx, node idx on
-#     facet, half_1, half_2]);
-#   - otherwise ("orphan" node: only edge-only cells on this rank) it adds w * sum as extra rows
-#     (orph_s, orph_w) to the parent-ghost send, addressed to the parent nodes' owners; the parent
-#     gips, owners and weights come at setup from a rank covering s (via the owner of s).
-#   So no exchange beyond the parent-ghost send. When no rank has orphan rows (lx false) the
-#   parent-ghost send is the original one (cache_ghost_p); otherwise every rank uses cache_x over
-#   [parent-ghost rows; orphan rows] with gip_local_x.
-#   Assumes a hanging child node has one local ip per rank (no periodic duplicate of it).
-#
-# Built (collectively) by DSS_nc_gather_mass!, which has the connectivity, at every (re)mesh; the rhs
-# gather reuses it. Cached on the identity of the mesh lists.
-#
+# Gather each hanging element node once, including cells that touch only an edge.
+# Mass and RHS assembly share this plan until the next mesh change.
 struct NCFGatherPlan
     skip::BitMatrix
     skip_pg::BitMatrix
@@ -2232,10 +2204,18 @@ function ncf_gather_plan(non_conforming_facets, non_conforming_facets_parents_gh
             haskey(owner, ipc) || (owner[ipc] = (1, idx, i, Int(ncf[4]), Int(ncf[5])))
         end
     end
+    # Compare periodic copies by their shared ID. Keep the original IDs for MPI routing.
+    parent_ids = copy(gip_gather_ghost)
+    if MPI.Comm_size(comm) > 1
+        _canonical_ghost_gids!(parent_ids, gip_gather_owner, ip2gip, gip2ip, comm)
+    end
     for (idx, ncf) in enumerate(non_conforming_facets_parents_ghost)
         for i = 1:ngl2
             ipc = Int(IPc_list_pg[i,idx])
-            ip2gip[ipc] == gip_gather_ghost[(idx-1) * ngl2 + i] && continue
+            if ip2gip[ipc] == parent_ids[(idx-1) * ngl2 + i]
+                skip_pg[i,idx] = true
+                continue
+            end
             key = (Int(ncf[1]), ipc)
             key in seen ? (skip_pg[i,idx] = true) : push!(seen, key)
             haskey(owner, ipc) || (owner[ipc] = (2, idx, i, Int(ncf[3]), Int(ncf[4])))
