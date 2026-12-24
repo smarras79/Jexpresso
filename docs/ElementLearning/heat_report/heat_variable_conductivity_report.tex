@@ -1,9 +1,14 @@
+% Compile with LuaLaTeX (the code appendix needs Unicode fonts).
+% Overleaf: Menu > Compiler > LuaLaTeX, or keep the latexmkrc file of this folder.
+% Command line: lualatex heat_variable_conductivity_report.tex (twice)
 \documentclass[10pt,a4paper]{article}
 \usepackage[margin=2.1cm]{geometry}
+\usepackage{iftex}
+\ifPDFTeX\errmessage{This document must be compiled with LuaLaTeX or XeLaTeX. In Overleaf: Menu > Compiler > LuaLaTeX}\fi
 \usepackage{fontspec}
 \setmonofont{DejaVu Sans Mono}[Scale=0.82]
 \usepackage{amsmath,amssymb,array,booktabs,longtable,graphicx,caption,enumitem,fancyvrb}
-\newcommand{\code}[4]{\subsection*{\texttt{\detokenize{#1}}, lines #2 to #3}#4\VerbatimInput[fontsize=\scriptsize,firstline=#2,lastline=#3,numbers=left,numbersep=4pt,firstnumber=#2,xleftmargin=6mm]{../../../#1}}
+\newcommand{\code}[5]{\subsection*{\texttt{\detokenize{#1}}, lines #2 to #3}#4\VerbatimInput[fontsize=\scriptsize,numbers=left,numbersep=4pt,firstnumber=#2,xleftmargin=6mm]{code/#5}}
 \setlength{\parindent}{0pt}\setlength{\parskip}{6pt}
 \renewcommand{\arraystretch}{1.15}
 \setlist{itemsep=2pt,topsep=2pt}
@@ -361,14 +366,14 @@ The error is 2.7 times larger for the smooth material and about 14 times larger 
 
 The code of the functions of Section 3 that carry out the solves, printed from the repository at commit \texttt{7ce58d48}. The functions of the first block of Section 3 (mesh, basis, metric terms, mass matrix, element stiffness matrices and their assembly) are the unchanged Jexpresso infrastructure and are not reprinted here.
 
-\code{src/kernel/solvers/parametric_parabolic.jl}{58}{446}{Setup and step of every method, and the time loop.}
+\code{src/kernel/solvers/parametric_parabolic.jl}{58}{446}{Setup and step of every method, and the time loop.}{parametric_parabolic_58_446.jl}
 
-\code{src/kernel/elementLearningStructs.jl}{326}{703}{Static condensation and the linear solvers of the spectral-element methods.}
+\code{src/kernel/elementLearningStructs.jl}{326}{703}{Static condensation and the linear solvers of the spectral-element methods.}{elementLearningStructs_326_703.jl}
 
-\code{src/kernel/solvers/cheb_laplace.jl}{40}{47}{Chebyshev nodes.}
+\code{src/kernel/solvers/cheb_laplace.jl}{40}{47}{Chebyshev nodes.}{cheb_laplace_40_47.jl}
 
-\code{src/kernel/solvers/cheb_laplace.jl}{107}{178}{Chebyshev tau operator, transforms and setup.}
+\code{src/kernel/solvers/cheb_laplace.jl}{107}{178}{Chebyshev tau operator, transforms and setup.}{cheb_laplace_107_178.jl}
 
-\code{src/kernel/solvers/fft_laplace.jl}{215}{220}{FFTW plan of the real transforms.}
+\code{src/kernel/solvers/fft_laplace.jl}{215}{220}{FFTW plan of the real transforms.}{fft_laplace_215_220.jl}
 
 \end{document}
