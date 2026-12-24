@@ -1,0 +1,207 @@
+\section{Solvers}
+\label{sec:solvers}
+
+This section lists the methods and solvers that were compared on the parametric heat equation of the previous section, and reports their wall-clock times. The numerical description of each method is given separately.
+
+\subsection{Test problem}
+The equation is
+\begin{equation}
+u_t=\nabla\cdot\big(\alpha(\mb x;\bs\mu)\nabla u\big)+q\quad\text{in }\Omega=(0,1)^2,\qquad u=0\ \text{on }\pp\Omega,\qquad u(\mb x,0)=0,\qquad q=1,
+\label{eq:heat_test}
+\end{equation}
+integrated to $t=0.1$ with $\Delta t=10^{-2},10^{-3},10^{-4}$ (10, 100, and 1000 steps). Three families of conductivity are used:
+\begin{itemize}
+    \item \emph{Uniform}: $\alpha=1$.
+    \item \emph{Smooth}: $\alpha=\exp\big(\sum_{m,n}\mu_{mn}\cos(m\pi x)\cos(n\pi y)/\sqrt{m^2+n^2}\big)$, $0\le m,n\le3$, $m+n>0$, with 15 amplitudes $\mu_{mn}$ uniform in $[-1,1]$; $\max\alpha/\min\alpha$ ranges from 7.5 to 125 over the samples.
+    \item \emph{Blocks}: $\alpha$ constant on each of $4\times4$ equal square blocks, with 16 values in $[0.1,10]$, uniform in $\log\alpha$; $\max\alpha/\min\alpha$ ranges from 29 to 88.
+\end{itemize}
+Ten samples of $\bs\mu$ are drawn for the smooth and for the block family. The spectral-element grid has $16\times16$ elements of order $p=4,6,8$. The FFT and Chebyshev methods use $N$ intervals per direction, with $N$ the next power of two at or above $16p$ (Table~\ref{tab:heat_unknowns}).
+
+\begin{table}[htbp]
+\centering
+\caption{Number of unknowns of each method.}
+\label{tab:heat_unknowns}
+\begin{tabular}{rrrrr}
+\toprule
+$p$ & Full SEM & Condensed SEM (skeleton) & $N$ & FFT and Chebyshev\\
+\midrule
+4 & 3969 & 1665 & 64 & 3969\\
+6 & 9025 & 2625 & 128 & 16129\\
+8 & 16129 & 3585 & 128 & 16129\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Methods and solvers}
+All methods except the pseudo-spectral FFT advance in time with backward Euler, so every step solves $(1/\Delta t-\nabla\cdot\alpha\nabla)u^{n+1}=u^n/\Delta t+q$. The operator depends on $\bs\mu$ and $\Delta t$ but not on the step, so each method has a \emph{setup}, done once per material and $\Delta t$, and a \emph{step}, repeated. Nine combinations of method and solver are compared:
+\begin{itemize}
+    \item \textbf{Full SEM, Cholesky.} Sparse Cholesky factorization of the assembled symmetric positive definite matrix at setup; two triangular solves per step.
+    \item \textbf{Condensed SEM (SC), Cholesky.} Static condensation: a dense Cholesky factorization of the interior block of each element and a sparse Cholesky factorization of the skeleton matrix at setup; one skeleton solve and one interior recovery per element per step. (LU is not needed: the heat operator is symmetric positive definite.)
+    \item \textbf{Full SEM, Jacobi-CG.} Conjugate gradient on the assembled matrix, preconditioned with the inverse of its diagonal.
+    \item \textbf{Condensed SEM (SC), Jacobi-CG.} The same solver on the skeleton matrix.
+    \item \textbf{Full SEM, AMG-CG.} Conjugate gradient preconditioned with one V-cycle of smoothed-aggregation algebraic multigrid (symmetric Gauss--Seidel smoothing).
+    \item \textbf{Condensed SEM (SC), AMG-CG.} The same solver on the skeleton matrix.
+    \item \textbf{FFT with CG.} Sine-series (Fourier) discretization with backward Euler. For uniform $\alpha$ the operator is diagonal in sine space and the step is a direct solve. For variable $\alpha$ the operator is applied pseudo-spectrally and the system is solved with CG preconditioned by the constant-coefficient solve.
+    \item \textbf{FFT, pseudo-spectral.} The same sine-series discretization, without an iterative solve: the product $\alpha\nabla u$ is formed in physical space and differentiated in sine space, and a semi-implicit step treats the constant-coefficient part $\bar\alpha\nabla^2u$ implicitly, with $\bar\alpha=(\max\alpha+\min\alpha)/2$, and the remainder $\nabla\cdot((\alpha-\bar\alpha)\nabla u^n)$ explicitly. Each step costs seven real transforms. This is the only method that is not backward Euler.
+    \item \textbf{Chebyshev, GMRES.} Chebyshev tau discretization. For uniform $\alpha$ the step is a direct solve with the dense eigendecomposition (LAPACK) of the 1-D second-derivative matrix in each direction, computed at setup. For variable $\alpha$ the system is solved with GMRES preconditioned by that constant-coefficient solve. This is not a sparse direct solver.
+\end{itemize}
+
+The sparse Cholesky factorization is CHOLMOD of {\tt SuiteSparse}, which comes with Julia's {\tt SparseArrays}: the code calls {\tt cholesky(Symmetric(A))} once as the setup step and then executes {\tt F \char`\\ b} as the solve step. CG and GMRES are those of {\tt Krylov.jl}, the multigrid preconditioner is that of {\tt AlgebraicMultigrid.jl}, and the real sine and cosine transforms are those of {\tt FFTW}. All iterative solvers stop at a relative residual of $10^{-12}$ and start from a zero initial guess.
+
+\subsection{Timings}
+The times were measured on an Apple M2 (8 GB) with Julia 1.11 on one thread. They are medians over the 10 material samples. Up to 20 steps are timed per run, and the total time is the setup time plus the number of steps times the step time. Every iterative solve converged. Figure~\ref{fig:heat_timings} shows all total times; Table~\ref{tab:heat_step} gives the time per step, Table~\ref{tab:heat_setup} the setup time, and Tables~\ref{tab:heat_total_p8}--\ref{tab:heat_total_p4} the total times.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{./figures/heat_timings_all.pdf}
+\caption{Total wall-clock time to $t=0.1$ of every method for $p=4,6,8$ (rows), the three materials (columns), and the three time steps (logarithmic scale). The pseudo-spectral FFT is outlined in black.}
+\label{fig:heat_timings}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Wall-clock time per step at $\Delta t=10^{-3}$, in ms.}
+\label{tab:heat_step}
+{\small
+\begin{tabular}{@{}l rr rr rr@{}}
+\toprule
+ & \multicolumn{2}{c}{$p=4$} & \multicolumn{2}{c}{$p=6$} & \multicolumn{2}{c}{$p=8$}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Method & smooth & blocks & smooth & blocks & smooth & blocks\\
+\midrule
+Full SEM, Cholesky & 0.182 & 0.191 & 0.478 & 0.488 & 0.971 & 0.964\\
+Condensed SEM, Cholesky & 0.169 & 0.166 & 0.317 & 0.317 & 0.641 & 0.620\\
+Full SEM, Jacobi-CG & 10.2 & 14.2 & 62.8 & 87.7 & 244 & 346\\
+Condensed SEM, Jacobi-CG & 1.56 & 2.19 & 3.99 & 5.65 & 8.03 & 11.6\\
+Full SEM, AMG-CG & 13.7 & 16.0 & 81.0 & 94.5 & 315 & 367\\
+Condensed SEM, AMG-CG & 3.18 & 3.82 & 7.65 & 9.79 & 15.2 & 19.7\\
+FFT with CG & 3.76 & 7.54 & 15.3 & 30.0 & 17.3 & 29.8\\
+\textbf{FFT, pseudo-spectral} & \textbf{0.157} & \textbf{0.158} & \textbf{0.593} & \textbf{0.594} & \textbf{0.594} & \textbf{0.593}\\
+Chebyshev, GMRES & 19.4 & 30.2 & 75.4 & 162 & 77.5 & 161\\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Setup time at $\Delta t=10^{-3}$ and $p=8$, in ms.}
+\label{tab:heat_setup}
+\begin{tabular}{lrrr}
+\toprule
+Method & uniform & smooth & blocks\\
+\midrule
+Full SEM, Cholesky & 158 & 147 & 147\\
+Condensed SEM, Cholesky & 39.9 & 44.8 & 44.5\\
+Full SEM, Jacobi-CG & 112 & 60.2 & 60.5\\
+Condensed SEM, Jacobi-CG & 31.8 & 32.6 & 32.9\\
+Full SEM, AMG-CG & 135 & 93.7 & 91.1\\
+Condensed SEM, AMG-CG & 35.4 & 36.8 & 35.9\\
+FFT with CG & 0.17 & 0.61 & 0.59\\
+\textbf{FFT, pseudo-spectral} & \textbf{0.14} & \textbf{0.31} & \textbf{0.31}\\
+Chebyshev, GMRES & 3.44 & 4.35 & 4.33\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Total wall-clock time to $t=0.1$, in s, for $p=8$ (setup plus all steps; medians over the material samples).}
+\label{tab:heat_total_p8}
+{\footnotesize\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{l rrr rrr rrr}
+\toprule
+ & \multicolumn{3}{c}{uniform} & \multicolumn{3}{c}{smooth} & \multicolumn{3}{c}{blocks}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Method, $\Delta t=$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$\\
+\midrule
+Full SEM, Cholesky & 0.110 & 0.272 & 0.975 & 0.140 & 0.243 & 1.11 & 0.130 & 0.243 & 1.06\\
+Condensed SEM, Cholesky & 0.046 & 0.117 & 0.607 & 0.051 & 0.107 & 0.667 & 0.053 & 0.107 & 0.679\\
+Full SEM, Jacobi-CG & 3.07 & 17.49 & 62.19 & 4.99 & 24.42 & 97.18 & 5.89 & 34.69 & 152\\
+Condensed SEM, Jacobi-CG & 0.125 & 0.587 & 2.71 & 0.180 & 0.835 & 4.40 & 0.219 & 1.19 & 6.09\\
+Full SEM, AMG-CG & 4.32 & 27.71 & 132 & 4.31 & 31.54 & 172 & 4.54 & 36.78 & 234\\
+Condensed SEM, AMG-CG & 0.240 & 1.40 & 7.39 & 0.245 & 1.56 & 10.20 & 0.289 & 2.01 & 12.95\\
+FFT with CG & 0.0023 & 0.017 & 0.174 & 0.159 & 1.73 & 12.98 & 0.321 & 2.98 & 25.11\\
+\textbf{FFT, pseudo-spectral} & \textbf{0.0018} & \textbf{0.017} & \textbf{0.168} & \textbf{0.0063} & \textbf{0.060} & \textbf{0.596} & \textbf{0.0063} & \textbf{0.060} & \textbf{0.596}\\
+Chebyshev, GMRES & 0.013 & 0.090 & 0.852 & 0.744 & 7.76 & 66.50 & 1.41 & 16.08 & 131\\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Total wall-clock time to $t=0.1$, in s, for $p=6$ (setup plus all steps; medians over the material samples).}
+\label{tab:heat_total_p6}
+{\footnotesize\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{l rrr rrr rrr}
+\toprule
+ & \multicolumn{3}{c}{uniform} & \multicolumn{3}{c}{smooth} & \multicolumn{3}{c}{blocks}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Method, $\Delta t=$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$\\
+\midrule
+Full SEM, Cholesky & 0.043 & 0.128 & 0.586 & 0.059 & 0.105 & 0.615 & 0.053 & 0.100 & 0.548\\
+Condensed SEM, Cholesky & 0.019 & 0.046 & 0.312 & 0.021 & 0.048 & 0.336 & 0.018 & 0.048 & 0.336\\
+Full SEM, Jacobi-CG & 0.803 & 4.76 & 16.01 & 1.29 & 6.30 & 24.48 & 1.49 & 8.79 & 37.87\\
+Condensed SEM, Jacobi-CG & 0.059 & 0.316 & 1.31 & 0.089 & 0.410 & 2.11 & 0.100 & 0.575 & 2.92\\
+Full SEM, AMG-CG & 1.16 & 7.23 & 34.46 & 1.18 & 8.13 & 44.97 & 1.22 & 9.48 & 60.86\\
+Condensed SEM, AMG-CG & 0.114 & 0.685 & 3.69 & 0.119 & 0.777 & 4.93 & 0.141 & 0.990 & 6.17\\
+FFT with CG & 0.0019 & 0.023 & 0.175 & 0.162 & 1.53 & 12.88 & 0.328 & 3.00 & 25.59\\
+\textbf{FFT, pseudo-spectral} & \textbf{0.0021} & \textbf{0.017} & \textbf{0.179} & \textbf{0.0063} & \textbf{0.060} & \textbf{0.594} & \textbf{0.0063} & \textbf{0.060} & \textbf{0.597}\\
+Chebyshev, GMRES & 0.015 & 0.135 & 0.857 & 0.734 & 7.54 & 65.04 & 1.44 & 16.16 & 150\\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Total wall-clock time to $t=0.1$, in s, for $p=4$ (setup plus all steps; medians over the material samples).}
+\label{tab:heat_total_p4}
+{\footnotesize\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{l rrr rrr rrr}
+\toprule
+ & \multicolumn{3}{c}{uniform} & \multicolumn{3}{c}{smooth} & \multicolumn{3}{c}{blocks}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Method, $\Delta t=$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$\\
+\midrule
+Full SEM, Cholesky & 0.013 & 0.025 & 0.165 & 0.015 & 0.029 & 0.242 & 0.019 & 0.033 & 0.237\\
+Condensed SEM, Cholesky & 0.0056 & 0.019 & 0.163 & 0.0078 & 0.025 & 0.178 & 0.0065 & 0.023 & 0.176\\
+Full SEM, Jacobi-CG & 0.123 & 0.704 & 2.53 & 0.203 & 1.02 & 4.11 & 0.239 & 1.44 & 6.17\\
+Condensed SEM, Jacobi-CG & 0.020 & 0.113 & 0.534 & 0.034 & 0.159 & 0.840 & 0.038 & 0.223 & 1.08\\
+Full SEM, AMG-CG & 0.190 & 1.17 & 5.37 & 0.189 & 1.38 & 7.35 & 0.204 & 1.61 & 10.28\\
+Condensed SEM, AMG-CG & 0.045 & 0.262 & 1.38 & 0.049 & 0.322 & 1.94 & 0.055 & 0.389 & 2.35\\
+FFT with CG & 0.0005 & 0.0045 & 0.045 & 0.045 & 0.379 & 2.92 & 0.087 & 0.756 & 5.41\\
+\textbf{FFT, pseudo-spectral} & \textbf{0.0005} & \textbf{0.0048} & \textbf{0.043} & \textbf{0.0017} & \textbf{0.016} & \textbf{0.154} & \textbf{0.0017} & \textbf{0.016} & \textbf{0.155}\\
+Chebyshev, GMRES & 0.0029 & 0.022 & 0.201 & 0.148 & 1.94 & 17.59 & 0.323 & 3.02 & 23.41\\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+The main observations are the following.
+\begin{itemize}
+    \item The pseudo-spectral FFT removes the slowdown of the FFT for variable coefficients. At $p=8$ and $\Delta t=10^{-3}$ its step takes 0.59~ms, against 17.3~ms (smooth) and 29.8~ms (blocks) for the FFT with CG, that is, 29 and 50 times less. Its step time does not depend on the material.
+    \item Its step costs about the same as a condensed SEM step with Cholesky (0.62 to 0.64~ms at $p=8$), and its setup takes 0.3~ms against 45~ms.
+    \item Among the backward Euler methods, the condensed SEM with Cholesky is the fastest for variable conductivity. At $p=8$ (smooth, $\Delta t=10^{-3}$), static condensation gains a factor 2.3 in total time over the full SEM with Cholesky, 29 with Jacobi-CG, and 20 with AMG-CG.
+    \item For the uniform material the two FFT methods are the same direct solve.
+\end{itemize}
+
+\paragraph{Accuracy at equal $\Delta t$.}
+The times above are compared at equal $\Delta t$, not at equal accuracy, because the semi-implicit step of the pseudo-spectral FFT is not backward Euler. Table~\ref{tab:heat_accuracy} gives the relative time-discretization error at $t=0.1$ for one material sample of each family on the grid with $N=128$, against a time-converged solution on the same grid. The error of the pseudo-spectral FFT is 2.7 times larger than that of backward Euler for the smooth material and about 14 times larger for the blocks. At equal time error it remains about 11 times (smooth) and 3.6 times (blocks) faster than the FFT with CG; these two factors are computed from the measured step times and errors, not from separate runs.
+
+\begin{table}[htbp]
+\centering
+\caption{Relative time-discretization error at $t=0.1$ (BE: backward Euler, FFT with CG; PS: pseudo-spectral FFT). These errors were measured on a different machine from the timings.}
+\label{tab:heat_accuracy}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+$\Delta t$ & smooth, BE & smooth, PS & blocks, BE & blocks, PS\\
+\midrule
+$10^{-2}$ & $3.5\times10^{-2}$ & $9.3\times10^{-2}$ & $2.9\times10^{-2}$ & $3.9\times10^{-1}$\\
+$10^{-3}$ & $3.6\times10^{-3}$ & $9.6\times10^{-3}$ & $2.9\times10^{-3}$ & $5.6\times10^{-2}$\\
+$10^{-4}$ & $3.6\times10^{-4}$ & $9.6\times10^{-4}$ & $2.9\times10^{-4}$ & $4.2\times10^{-3}$\\
+$10^{-5}$ & -- & $9.6\times10^{-5}$ & -- & $4.0\times10^{-4}$\\
+\bottomrule
+\end{tabular}
+\end{table}
