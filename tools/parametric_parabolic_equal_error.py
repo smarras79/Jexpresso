@@ -5,7 +5,6 @@
 # PP_EQ_DIR is the folder of the CSV files (default: the output folder of the case).
 #
 import csv,sys,math,statistics as st,collections
-import numpy as np
 import os
 D=os.environ.get("PP_EQ_DIR","output/Parabolic/heatParametric2d/output/")
 if not D.endswith("/"): D+="/"
@@ -44,6 +43,19 @@ def tables(ps):
                     c,n=med([cost_at(R[k],t) for k in ks]); s+=f" {t:.0e}: "+(f"{c:8.4f} ({n})" if n==len(ks) else (f"{c:8.4f} ({n}!)" if n else "    --      "))
                 print(s)
 
+def series(ps):
+    # medians over the samples at every time step, one line per (p, case, method, order, dt)
+    print("SERIES,p,case,method,order,dt,median_error,median_cost,median_setup,samples")
+    for p in ps:
+        R=load(p)
+        for case in ("smooth","blocks"):
+            for (m,o) in NAME:
+                ks=[k for k in R if k[:3]==(case,m,o)]
+                if not ks: continue
+                for d in sorted({r[0] for k in ks for r in R[k]},reverse=True):
+                    rows=[r for k in ks for r in R[k] if r[0]==d]
+                    print(f"SERIES,{p},{case},{m},{o},{d:g},{st.median(r[1] for r in rows):.4e},{st.median(r[2]+r[3] for r in rows):.5e},{st.median(r[2] for r in rows):.5e},{len(rows)}")
+
 def figure(ps,out):
     import matplotlib; matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -75,4 +87,5 @@ def figure(ps,out):
 if __name__=="__main__":
     ps=[int(x) for x in sys.argv[1].split(',')]
     tables(ps)
+    series(ps)
     if len(sys.argv)>2: figure(ps,sys.argv[2])

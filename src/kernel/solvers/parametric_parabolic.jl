@@ -441,10 +441,22 @@ end
 # are reused unchanged, with S = m.setup(2Δt/3, 2). For fft_imex the explicit part
 # is evaluated at the extrapolated state 2u^n - u^{n-1}, which the step receives in
 # place of u^n (semi-implicit BDF2, SBDF2). Its frozen-coefficient amplification
-# stays bounded for every Δt when ᾱ ≥ 3 max(α)/4. The first step is a first-order
-# step with its own setup S1 = m.setup(Δt, 2).
+# stays bounded for every Δt when ᾱ ≥ 3 max(α)/4.
 #
-function pp_march(m, S, problem, case, μ, Δt, nsteps, rtol, maxit; onstep = (n, u) -> nothing, order = 1, S1 = S)
+# The first step of order 2 is a first-order step of size Δt. Its operator,
+# 1/Δt - ∇·α∇, is not the one of the setup. Two starts avoid recoding anything:
+#   S1 given     a second setup S1 = m.setup(Δt, 2), used once. Right when the
+#                setup is cheap (the transform methods).
+#   S1 nothing   the fixed-point iteration u ← (3/(2Δt) - ∇·α∇)⁻¹ (u^0/Δt + q + u/(2Δt)),
+#                which converges to the backward Euler step with a factor of at
+#                most 1/3 per iteration: PP_START_ITERATIONS steps with the setup
+#                S instead of a second factorization. Right when the setup is
+#                expensive and the step is a linear solve (the spectral elements).
+# The time of either start is part of the step times.
+#
+const PP_START_ITERATIONS = 12
+
+function pp_march(m, S, problem, case, μ, Δt, nsteps, rtol, maxit; onstep = (n, u) -> nothing, order = 1, S1 = nothing)
     src(t) = Float64[user_pp_source(problem, case, μ, a, b, t, Δt) for (a, b) in zip(m.x, m.y)]
     s     = isinf(Δt) ? 0.0 : 1/Δt
     u     = isinf(Δt) ? zeros(size(m.x)) : Float64[something(user_pp_solution(problem, a, b, 0.0), 0.0) for (a, b) in zip(m.x, m.y)]
@@ -458,10 +470,19 @@ function pp_march(m, S, problem, case, μ, Δt, nsteps, rtol, maxit; onstep = (n
     for n = 1:nsteps
         steady || n == 1 || (q = src(n*Δt))
         t0 = time_ns()
-        if order == 1 || n == 1
-            order == 2 && (uold .= u)
+        if order == 1
+            b .= m.mass .* (s .* u .+ q)
+            iters[n], okn = m.step!(u, S, b, rtol, maxit)
+        elseif n == 1 && S1 !== nothing
             b .= m.mass .* (s .* u .+ q)
             iters[n], okn = m.step!(u, S1, b, rtol, maxit)
+        elseif n == 1
+            okn = true
+            for _ = 1:PP_START_ITERATIONS
+                b .= m.mass .* (s .* uold .+ q .+ (0.5*s) .* u)
+                it, okk = m.step!(u, S, b, rtol, maxit)
+                iters[n] += it; okn &= okk
+            end
         else
             b .= m.mass .* ((1.5*s/3) .* (4 .* u .- uold) .+ q)
             e .= 2 .* u .- uold
@@ -517,9 +538,8 @@ function parametric_parabolic_solve!(sem, params, qp, inputs, OUTPUT_DIR)
                 m = pp_methods(sem, merge(inputs, Dict(:pp_transforms => false)), case, μ, ["cholesky"], xe, ye)[2]
                 order = Int(get(inputs, :pp_order, 1))
                 for Δt in dts
-                    S1 = m.setup(Δt, order)
-                    S  = order == 2 ? m.setup(2Δt/3, 2) : S1
-                    u, = pp_march(m, S, "heated", case, μ, Δt, nsteps(Δt), rtol, maxit; order, S1)
+                    S  = order == 2 ? m.setup(2Δt/3, 2) : m.setup(Δt)
+                    u, = pp_march(m, S, "heated", case, μ, Δt, nsteps(Δt), rtol, maxit; order)   # spectral elements: iterated start
                     write(pp_reference_file(refdir, case, sample, Δt; order), m.eval(u))
                     println(" # reference solution: ", case, ", sample ", sample, ", Δt = ", Δt)
                 end
@@ -659,8 +679,8 @@ end
 # solution per sample, computed on a finer mesh with BDF2 and the small time step
 # :pp_ref_dt (:pp_lreference with :pp_order => 2), so that it contains both the
 # space and the time discretization error of the method. All steps are timed:
-# setup is the time of all setups of the run (two for order 2: first step and
-# BDF2), steps the time of all steps. The cost of a given error follows from these
+# setup is the time of the setups of the run (for order 2, the transform methods
+# have a second one for the first step, see pp_march), steps the time of all steps. The cost of a given error follows from these
 # rows by interpolation in the time step.
 #
 function pp_equal_error_runs(sem, inputs, nop, cases, samples, dts, nsteps, rtol, maxit, xe, ye, refdir, OUTPUT_DIR)
@@ -677,7 +697,9 @@ function pp_equal_error_runs(sem, inputs, nop, cases, samples, dts, nsteps, rtol
             μ    = user_pp_parameters(case, sample)
             αs   = pp_diffusivity(sem.mesh, case, μ)
             list = filter(m -> m.method in methods, pp_methods(sem, inputs, case, μ, ["cholesky"], xe, ye))
-            setups(m, Δt, order) = (S1 = m.setup(Δt, order); (order == 2 ? m.setup(2Δt/3, 2) : S1, S1))
+            sem_method(m) = m.method in ("full", "condensed")
+            setups(m, Δt, order) = order == 1 ? (m.setup(Δt), nothing) :
+                                   (m.setup(2Δt/3, 2), sem_method(m) ? nothing : m.setup(Δt, 2))
             for order in orders, Δt in dts, m in list
                 isinf(Δt) && continue
                 if sample == samples[1]       # untimed warm-up for the JIT
