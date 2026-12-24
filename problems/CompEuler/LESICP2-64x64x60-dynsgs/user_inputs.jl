@@ -354,6 +354,7 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # The closure differs from the LESICP2-64x64x60 preset in LESICP-imex.
         #---------------------------------------------------------------------------
+        :les_filter_width     => :max,
         :visc_model           => DSGS(),
         # The two DynSGS coefficients, eq. (9). These ARE the paper's values;
         # they are written out rather than left to the defaults in

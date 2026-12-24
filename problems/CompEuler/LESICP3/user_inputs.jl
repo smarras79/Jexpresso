@@ -49,6 +49,7 @@ function user_inputs()
         :ifirst_wall_node_index=> 2, # This must be between 2 <= :first_wall_node_index <= nop+1
         :bdy_fluxes           => true,
         :lvisc                => true, #false by default
+        :les_filter_width     => :max,
         :visc_model           => SMAG(),
         # Smagorinsky constant. Was PhysConst.C_s = 0.21; ABL LES runs 0.13-0.18
         # and nu_t goes as C_s^2, so 0.21 alone is ~1.7x Lilly.

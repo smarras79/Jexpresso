@@ -206,11 +206,7 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # Mesh
         #
-        # :les_filter_width is DELIBERATELY NOT SET. The mesh is isotropic --
-        # dx = dy = dz = 1000 m -- so :max (the default), :geometric and :min
-        # all give the same 1000 m, and no choice here can be wrong. That is a
-        # property of the .geo, and its header explains why the y extent is one
-        # element wide rather than a slab.
+        # All LES width modes give 1000 m before division by nop on this uniform grid.
         #---------------------------------------------------------------------------
         :lread_gmsh           => true,
         :gmsh_filename        => get(ENV, "DBG_MESH",

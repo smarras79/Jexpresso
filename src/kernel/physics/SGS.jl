@@ -3681,16 +3681,8 @@ end
 #    unaffected: 3qe - 4qe + qe = 0, so subtracting a time-independent
 #    reference state changes nothing there.
 #
-# 3. THE FILTER WIDTH IS THE ONE THE REST OF THE 3D LES MACHINERY USES.
-#
-#    Delta = Delta_elem_filter[iel]/nop, i.e. exactly what SMAG and VREM get
-#    from compute_element_size_driver (:les_filter_width, default :max) and
-#    what les_statistics.jl reports against. The 2D path uses Delta_elem/ngl,
-#    the SHORTEST corner-to-corner distance -- on a 160 x 160 x 40 m element
-#    that is 40/5 = 8 m against 160/4 = 40 m here, a factor 25 in mu (Delta
-#    enters squared). Using two different filter widths for the closure and for
-#    the diagnostic that reports it is how a run ends up unable to explain its
-#    own output.
+# 3. The 3D residual model uses the supplied lengths divided by nop.
+#    The 2D residual model divides by ngl.
 #
 # DENOMINATOR FLOORS. Every field of this problem starts horizontally uniform,
 # so ‖q'_i - <q'_i>‖_inf is exactly zero at t = 0 for every slot and the ratio
@@ -5102,7 +5094,7 @@ end
 # ================================================================================
 @inline function SGS_diffusion(visc_coeffieq, ieq, ρ, ip,
                                 sgs::AbstractSGSModel,
-                                ltheta_eqn, ::NSD_2D)
+                                ltheta_eqn, ::NSD_2D, unweighted_tracer::Bool=false)
     μ_turb = sgs.μ_turb[ip]
     Pr_t   = sgs.Pr_t
     Sc_t   = sgs.Sc_t
@@ -5112,19 +5104,17 @@ end
     if ieq == 2 || ieq == 3                # momentum (u, v)
         return (μ_mol + μ_turb) * visc_coeffieq[ieq]
     elseif ieq == 4                         # temperature / energy
-        # DYNAMIC, not kinematic: the prognostic variable is ρθ (ρhl, ρqx),
-        # so the diffusive flux assembled by _expansion_visc! as κ_eff·∇θ must
-        # carry the ρ of ρ·ν_t/Pr_t·∇θ. Dividing μ_turb by ρ here cancelled it
-        # and left every scalar flux short by a factor ρ (≈14% at the surface,
-        # and inconsistent with the momentum branch above, which is dynamic).
+        # The gradient of θ in the ρθ equation needs dynamic diffusivity.
         κ_turb = μ_turb / Pr_t
         if ltheta_eqn
             return κ_turb * visc_coeffieq[ieq]
         else
             return (ρ*κ_mol + κ_turb) * visc_coeffieq[ieq]
         end
-    else                                      # other scalars (moisture, species)
-        κ_turb_scalar = μ_turb / Sc_t   # dynamic, see the θ branch above
+    elseif unweighted_tracer
+        return (κ_mol + μ_turb / (ρ * Sc_t)) * visc_coeffieq[ieq]
+    else                                      # density-weighted scalars
+        κ_turb_scalar = μ_turb / Sc_t
         return (ρ*κ_mol + κ_turb_scalar) * visc_coeffieq[ieq]
     end
 end

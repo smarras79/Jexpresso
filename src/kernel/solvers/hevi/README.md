@@ -36,6 +36,23 @@ limits read as infinite, which is the one answer guaranteed to be wrong.
 
 ---
 
+## SGS filter width
+
+Set `:les_filter_width` in `user_inputs.jl` for SMAG or VREM.
+The solver divides the selected length by the polynomial degree `nop`.
+
+| Value | Length before division by `nop` |
+| --- | --- |
+| `:global` (default) | Maximum over all elements and ranks of the shortest coordinate span. In 3D divide by `2^level` for each element. |
+| `:max` | Largest coordinate span of this element. |
+| `:min` | Smallest coordinate span of this element. |
+| `:geometric` | Geometric mean of this element's coordinate spans. Requires `:allow_geometric_filter => true`. |
+
+The spans come from the corner coordinates at mesh setup, before stretching
+or warping. LESICP IMEX presets retain `:geometric`. Earlier LESICP decks
+that used the previous `:max` default now select it explicitly. The modal
+filter (`:lfilter`) and the SGS heat diffusion law are independent settings.
+
 ## What it is worth on the LESICP2 target mesh
 
 Be clear-eyed about this. HEVI removes exactly one term from the explicit
@@ -242,7 +259,7 @@ of 0.6 at that Δt: the acoustics were never close to the limit. **90 % of the
 refusal was SGS diffusion.**
 
 And that diffusion was an artefact. `ν_t` goes as the filter width **squared**,
-and `:les_filter_width => :max` (the default) takes the width from the
+and `:les_filter_width => :max` takes the width from the
 *coarsest* element edge. On a 10 × 1 × 60 mesh the elements are 640 × 1600 ×
 40 m and the coarsest edge is the **one element across y** — a direction the
 case never meant to resolve. 1600 m against a 40 m vertical gap is 40× on the
@@ -250,7 +267,8 @@ width and **1600× on ν_t**, which is what turned a ~0.02 1/s term into 29 1/s.
 
 `compute_element_size_driver` warns about this at setup (`LES filter width :max
 gives ... a factor N on the filter and N² on the eddy viscosity`). On a
-quasi-2D mesh set `:les_filter_width => :geometric`. `:max` is for *genuine*
+quasi-2D LESICP mesh use `:les_filter_width => :geometric` with
+`:allow_geometric_filter => true`. `:max` is for *genuine*
 anisotropy — on the 64 × 64 × 60 production mesh it is 1.59× on the width and
 2.5× on ν_t, which is a modelling choice someone can defend.
 

@@ -315,7 +315,7 @@ runs, so `sgs.mu_turb` is POPULATED by the time `cfl_limits` reads it -- these
 rates are not taken on a zero-viscosity state, whatever the CFL report's own
 "taken at t = 0" caveat says. And nu_t goes as the filter width SQUARED. On
 that mesh the elements are 640 x 1600 x 40 m with ONE element across y, so
-`:les_filter_width => :max` (the default) hands the whole domain the 1600 m
+`:les_filter_width => :max` hands the whole domain the 1600 m
 dummy direction: 1600/40 = 40 on the width, 1600x on nu_t, and a viscous rate
 that was negligible becomes the binding term. `compute_element_size_driver`
 warns about exactly this at setup; `:geometric` is the fix on a quasi-2D mesh.
@@ -864,12 +864,10 @@ function build_hevi(params, inputs)
                                terms.vdiff_implicit ?
                                  "The vertical part is already implicit, so this is the horizontal " *
                                  "and cross terms; the remaining lever is the closure. " :
-                                 "Look FIRST at the LES filter width line in the mesh report: on a " *
-                                 "quasi-2D mesh (one element across a direction) the default " *
-                                 ":les_filter_width => :max takes the width from that dummy " *
-                                 "direction and inflates nu_t by its square -- 1600x on the " *
-                                 "10x1x60 LESICP2 mesh. :les_filter_width => :geometric is the fix " *
-                                 "there. If the width is right, :implicit_vdiff => true moves " *
+                                 "Check the LES filter width. On quasi-2D grids :max can pick " *
+                                 "a wide dummy direction. LESICP uses :les_filter_width => :geometric " *
+                                 "with :allow_geometric_filter => true. " *
+                                 "If the width is right, :implicit_vdiff => true moves " *
                                  "d/dz(mu d/dz) into the column operator for the cost of a wider " *
                                  "band and no new solve. ")
             end

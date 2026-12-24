@@ -238,6 +238,7 @@ const _CACHE_FINGERPRINT_KEYS = (
     :ladapt, :linitial_refine, :init_refine_lvl, :lamr,
     :lpreadapt, :preadapt_max_level, :amr_max_level, :lrestart_amr,
     :lxy_partition, :lwarp,
+    :les_filter_width, :allow_geometric_filter,
     :lproject_to_sphere, :sphere_radius, :cubed_sphere_map,
     # Curving the boundary onto an exact shape MOVES nodes, so a cached mesh
     # built with a different (or absent) :exact_geometry must not be reused.
@@ -275,7 +276,8 @@ const _CACHE_FINGERPRINT_KEYS = (
 # written on that path carries surplus elements and a mass matrix inflated by
 # the ghost fraction. The element counts change but no struct field does, so
 # the struct-shape signature cannot see this — it needs the manual bump.
-const _CACHE_SCHEMA_VERSION = 6
+# v7: cached LES widths now default to the global scale.
+const _CACHE_SCHEMA_VERSION = 7
 
 # Signature of the field sets of the structs that get serialized into the
 # caches (St_mesh in the mesh cache, St_metrics in the SEM cache).

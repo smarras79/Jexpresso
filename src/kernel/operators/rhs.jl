@@ -1190,6 +1190,7 @@ function _build_rhs!(RHS, u, params, time)
         end
     else
         @timeit_debug JEXPRESSO_TIMER "DSS_global_RHS" DSS_global_RHS!(@view(params.RHS[:,:]), params.g_dss_cache, params.neqs)
+        params.bc_cons === nothing || apply_bc_constraints_rhs!(params.RHS, params.bc_cons)
     end
     
     #if (rem(time, Δt) == 0 && time > 0.0)
@@ -1981,7 +1982,7 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                         connijk, Float64(params.mesh.Δeffective_l),
                         params.mesh.Δelem_filter, Int64(params.mesh.nop),
                         params.QT, params.VT, SD, params.AD, params.SOL_VARS_TYPE,
-                        params.sgs, params.mp)
+                        params.sgs, params.mp, get(params.inputs, :unweighted_tracers, ()))
 end
 
 # Function barrier for the 2D DSGS viscous assembly. Mirrors
@@ -2180,10 +2181,8 @@ function _viscous_rhs_el_2d!(uaux, qe, uprimitive,
                              connijk, Δ,
                              Δelem_filter, nop,
                              QT, VT, SD, AD, SOL_VARS_TYPE,
-                             sgs, mp)
+                             sgs, mp, unweighted_tracers=())
     micro = size(Tabs, 1)
-    # See _viscous_rhs_el_3d!: prefer the per-element, isotropy-aware filter
-    # width over the single global Δeffective_l.
     luse_local_Δ = length(Δelem_filter) == nelem && nop > 0
     Δ_effective  = Δ
     for iel = 1:nelem
@@ -2224,7 +2223,8 @@ function _viscous_rhs_el_2d!(uaux, qe, uprimitive,
                                  connijk_mesh,
                                  inputs, rhs_el,
                                  iel, ieq, sgs,
-                                 QT, VT, SD, AD; Δ=Δ_effective)
+                                 QT, VT, SD, AD; Δ=Δ_effective,
+                                 unweighted_tracer=ieq in unweighted_tracers)
             else
                 _expansion_visc!(rhs_diffξ_el,
                                  rhs_diffη_el,
@@ -2397,18 +2397,7 @@ function _viscous_rhs_el_3d!(uaux, qe, uprimitive,
                              sgs, mp)
     Δ_effective = Δ
     micro = size(mp.Tabs, 1)
-    # Δ_effective is the LES FILTER WIDTH, and nu_t = (C_s*Δ)^2 |S| makes it a
-    # direct multiplier on how dissipative the run is.
-    #
-    # Δelem_filter is per element and is chosen ONCE, by
-    # compute_element_size_driver from :les_filter_width (default :max =
-    # max(dx,dy,dz)); see the comment there for why the coarsest direction is
-    # the right one and not the cell volume.
-    #
-    # Δ (= mesh.Δeffective_l) is only the fallback for a mesh built before
-    # Δelem_filter existed: ONE number for the whole domain, the largest
-    # element's shortest edge over nop -- neither local nor consistent with the
-    # choice above, which is why it is a fallback and not a mode.
+    # The selected widths already include any refinement scaling.
     luse_local_Δ = length(Δelem_filter) == nelem && nop > 0
 
     for iel = 1:nelem
@@ -3562,7 +3551,7 @@ function _expansion_visc!(rhs_diffξ_el, rhs_diffη_el,
                           inputs, rhs_el,
                           iel, ieq,
                           sgs::AbstractSGSModel,
-                          QT::Inexact, VT, SD::NSD_2D, ::ContGal; Δ=1.0)
+                          QT::Inexact, VT, SD::NSD_2D, ::ContGal; Δ=1.0, unweighted_tracer=false)
 
     micro      = size(Tabs, 1)
     ltheta_eqn = sgs.ltheta_eqn
@@ -3658,7 +3647,8 @@ function _expansion_visc!(rhs_diffξ_el, rhs_diffη_el,
                     dqdx = dqdξ*dξdx_kl + dqdη*dηdx_kl
                     dqdy = dqdξ*dξdy_kl + dqdη*dηdy_kl
 
-                    effective_diffusivity = SGS_diffusion(visc_coeffieq, ieq, ρ, ip, sgs, ltheta_eqn, SD)
+                    effective_diffusivity = SGS_diffusion(visc_coeffieq, ieq, ρ, ip, sgs, ltheta_eqn, SD,
+                                                         unweighted_tracer)
                     flux_x = effective_diffusivity * dqdx
                     flux_y = effective_diffusivity * dqdy
                 end

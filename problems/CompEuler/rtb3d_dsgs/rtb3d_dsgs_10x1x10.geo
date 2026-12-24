@@ -7,20 +7,8 @@
 //
 //  WHY THE y EXTENT IS 1000 m -- IT IS ONE ELEMENT WIDE, NOT A SLAB
 //  ----------------------------------------------------------------
-//  A dummy direction that is many elements WIDE but one element DEEP is
-//  harmless for an inviscid or constant-viscosity run and is not harmless for
-//  an LES closure. The LES filter width is chosen per element by
-//  compute_element_size_driver from :les_filter_width, whose default (:max)
-//  is max(dx, dy, dz), and the eddy viscosity goes as Delta SQUARED. A 5000 m
-//  y extent on this mesh would hand the whole domain Delta = 1250 m instead
-//  of 250 m -- 25x on nu -- from a direction the solution does not vary in.
-//  `mesh.jl` warns about exactly this, and :geometric would only soften it
-//  (cbrt(1000*5000*1000) = 1710 m), not fix it.
-//
-//  Making the dummy direction exactly one real element wide removes the
-//  question instead of answering it: :max, :geometric and :min all give
-//  1000 m here, so no filter-width setting can be wrong and the deck does not
-//  have to carry a key whose only purpose is to work around the mesh.
+//  A 1000 m y extent keeps the cells isotropic. All LES filter width
+//  modes then give 1000 m before division by the polynomial degree.
 //
 //  NOTE ON THE FILE THIS IS DERIVED FROM. rtb_hevi/rtb_10x1x10.geo now reads
 //  ymax = 5000, nelemz = 50; the rtb_10x1x10.msh committed beside it is

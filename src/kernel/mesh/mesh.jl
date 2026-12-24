@@ -6572,8 +6572,39 @@ end
 # WARNING: this only gives an estimate if the grid is not cartesian
 #
 #----------------------------------------------------------------------
-# `inputs` is optional so the standalone callers that only want the sizes keep
-# working; it is read for :lstop_on_bad_grid alone.
+# Store the width before division by nop for the solver and LES diagnostics.
+function _select_les_filter_width!(mesh, SD, inputs)
+    if inputs !== nothing
+        for k in keys(inputs)
+            ks = String(k)
+            (startswith(ks, "les_filter_width") || startswith(ks, "les_filterwidth")) &&
+                ks != "les_filter_width" &&
+                error(" # ERROR mesh.jl: unknown deck key :", ks,
+                      " -- did you mean :les_filter_width? A misspelt key is ignored ",
+                      "silently, and this one sets the LES filter width, which enters ",
+                      "the eddy viscosity SQUARED.")
+        end
+    end
+    fw = inputs === nothing ? :global : Symbol(get(inputs, :les_filter_width, :global))
+    if fw === :global
+        # The original 3D operator scales the global length by refinement level.
+        if SD isa NSD_3D && length(mesh.ad_lvl) == mesh.nelem
+            mesh.Δelem_filter .= calculate_effective_delta.(TFloat(mesh.Δelem_l), mesh.ad_lvl)
+        else
+            fill!(mesh.Δelem_filter, mesh.Δelem_l)
+        end
+    elseif fw === :geometric
+        get(inputs, :allow_geometric_filter, false) ||
+            error("Geometric LES width requires explicit opt-in. Use :min for GIGALES.")
+        copyto!(mesh.Δelem_filter, mesh.Δelem_geo)
+    elseif fw === :min
+        copyto!(mesh.Δelem_filter, mesh.Δelem)
+    elseif fw !== :max
+        error("Expected :les_filter_width = :global, :max, :min or :geometric, got $fw.")
+    end
+    return fw
+end
+
 function compute_element_size_driver(mesh::St_mesh, SD, T, backend; inputs = nothing)
     
     comm = get_mpi_comm()
@@ -6589,58 +6620,7 @@ function compute_element_size_driver(mesh::St_mesh, SD, T, backend; inputs = not
     mesh.Δeffective_s = TFloat(mesh.Δelem_s/mesh.nop)
     mesh.Δeffective_l = TFloat(mesh.Δelem_l/mesh.nop)
 
-    # Δelem_s/nop is an EQUISPACED estimate of the nodal resolution and the
-    # LGL grid is not equispaced: the nodes crowd towards the element edges,
-    # so the smallest gap is smaller than Δelem/nop — by 1.45x at nop = 4, and
-    # by more as the order goes up (the clustering is O(1/nop²)). That gap,
-    # not Δelem/nop, is what an explicit time step has to resolve, so measure
-    # it directly and let computeCFL report against it. Same quantity, and the
-    # same reasoning, as the Δmin of kernel/mesh/sphere_metrics.jl.
-    #-------------------------------------------------------------------------
-    # THE LES FILTER WIDTH -- a modelling choice, made ONCE, here.
-    #
-    # nu_t = (C_s * Delta)^2 |S|, so this is a direct multiplier on the eddy
-    # viscosity and therefore on how dissipative the run is. compute_element_size!
-    # has already written max(dx,dy,dz); the other two modes overwrite it.
-    #
-    #   :max        (default) max(dx,dy,dz). A filter cannot resolve better than
-    #               the COARSEST direction of its cell. On a 160 x 160 x 40 m
-    #               element the volume-equivalent 100.8 m claims a horizontal
-    #               resolution the grid does not have.
-    #   :geometric  volume-equivalent width for LESICP. Keep GIGALES on :min.
-    #   :min        min(dx,dy,dz). Least dissipative; here for completeness.
-    #
-    # Doing it in ONE place matters more than it looks: the SGS closure in
-    # rhs.jl and the SGS-stress diagnostic in les_statistics.jl both read this
-    # array, and if they ever disagreed about the filter width the reported
-    # subfilter fluxes would not be the ones the model actually applied.
-    #-------------------------------------------------------------------------
-    # A MISSPELT KEY IS A SILENT NO-OP, and this one costs a factor of the
-    # filter width SQUARED on the eddy viscosity. `:les_filter_widthc => :max`
-    # sat in two decks in this repo reading exactly like a setting and doing
-    # nothing. Nothing else in the deck reader rejects unknown keys, so reject
-    # the near-misses of this one here rather than let the next one through.
-    if inputs !== nothing
-        for k in keys(inputs)
-            ks = String(k)
-            (startswith(ks, "les_filter_width") || startswith(ks, "les_filterwidth")) &&
-                ks != "les_filter_width" &&
-                error(" # ERROR mesh.jl: unknown deck key :", ks,
-                      " -- did you mean :les_filter_width? A misspelt key is ignored ",
-                      "silently, and this one sets the LES filter width, which enters ",
-                      "the eddy viscosity SQUARED.")
-        end
-    end
-    fw = inputs === nothing ? :max : Symbol(get(inputs, :les_filter_width, :max))
-    fw in (:max, :min, :geometric) ||
-        error("Expected :les_filter_width = :max, :min or :geometric, got $fw.")
-    if fw === :geometric
-        get(inputs, :allow_geometric_filter, false) ||
-            error("Geometric LES width requires explicit opt-in. Use :min for GIGALES.")
-        copyto!(mesh.Δelem_filter, mesh.Δelem_geo)
-    elseif fw === :min
-        copyto!(mesh.Δelem_filter, mesh.Δelem)
-    end
+    fw = _select_les_filter_width!(mesh, SD, inputs)
     # COLLECTIVE, so above the rank-0 print: these arrays are rank-local, and a
     # range taken on rank 0 alone would report whatever slice of the mesh that
     # rank happens to own.
@@ -6696,6 +6676,13 @@ function compute_element_size_driver(mesh::St_mesh, SD, T, backend; inputs = not
         end
     end
 
+    # Δelem_s/nop is an EQUISPACED estimate of the nodal resolution and the
+    # LGL grid is not equispaced: the nodes crowd towards the element edges,
+    # so the smallest gap is smaller than Δelem/nop — by 1.45x at nop = 4, and
+    # by more as the order goes up (the clustering is O(1/nop²)). That gap,
+    # not Δelem/nop, is what an explicit time step has to resolve, so measure
+    # it directly and let computeCFL report against it. Same quantity, and the
+    # same reasoning, as the Δmin of kernel/mesh/sphere_metrics.jl.
     Δnode_local  = compute_min_node_spacing(mesh, mesh.SD, T)
     Δnode_global = MPI.Allreduce(Δnode_local, MPI.MIN, comm)
     # Inf comes back from the 1D no-op (and from a run with no elements at
@@ -6838,7 +6825,7 @@ function compute_element_size!(SD::NSD_2D, ie, mesh::St_mesh, T)
     
     mesh.Δelem[ie]     = min(dx, dy)       #shortest distance of two points corner within a given element
     mesh.Δelem_geo[ie]    = sqrt(dx*dy)     #area-equivalent (isotropic) size
-    mesh.Δelem_filter[ie] = max(dx, dy)     #longest edge: what SMAG/VREM use
+    mesh.Δelem_filter[ie] = max(dx, dy)     # :max candidate
     #mesh.Δelem_largest[ie]  = max(dx, dy) #longest distance of two points corner within a given element
     
 end
@@ -6877,10 +6864,7 @@ function compute_element_size!(SD::NSD_3D, ie, mesh::St_mesh, T)
     
     mesh.Δelem[ie]        = min(dx, dy, dz)     #shortest corner-to-corner distance: the CFL length scale
     mesh.Δelem_geo[ie]    = cbrt(dx*dy*dz)      #volume-equivalent (isotropic) size
-    # The LES filter width. Written as the LONGEST edge here and overwritten by
-    # compute_element_size_driver when :les_filter_width asks for something
-    # else, so the default costs no branch in this per-element loop.
-    mesh.Δelem_filter[ie] = max(dx, dy, dz)     #longest edge: what SMAG/VREM use
+    mesh.Δelem_filter[ie] = max(dx, dy, dz)     # :max candidate
     
 end
 
