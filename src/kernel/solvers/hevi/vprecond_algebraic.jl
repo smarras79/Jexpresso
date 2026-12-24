@@ -1,41 +1,7 @@
 #=============================================================================
- vprecond_algebraic.jl -- topology-free vertical preconditioner for the
-                          five-field IMEX3D stage solve
-                          (:imex_precond => :algebraic).
-
- WHY
- ---
- The built-in five-field preconditioner (`IMEX3DPrecond`) is HEVI's vertical
- operator factorised as one banded matrix PER COLUMN. That needs every column
- whole and regular from floor to lid, which a non-conforming (AMR) mesh does not
- give: fine columns end at a refinement interface, hanging nodes sit on coarse
- nodes, and `build_column_comm` cannot cover the (column, level) slots.
-
- This builds the SAME operator, I - gdt*A_v with A_v the vertical-only acoustic
- operator (`build_hevi_operator(...; full = false)`), as one sparse matrix over
- the rank's points, by probing A_v itself -- so it inherits every detail of the
- discretisation (flux form, metric terms, wall rows, gamma_rho, and the
- non-conforming gather/scatter that hevi_apply_A! applies under :ladapt) without
- re-deriving any of it -- and factorises it with a sparse LU. No column, level
- or ownership structure is used anywhere. This is the five-field counterpart of
- the :hvlu prototype (imex_amg_wt, loworder_schur_pc.jl), which assembled the
- scalar Schur operator with zeta chains only and matched the column solve
- bit for bit.
-
- PROBING
- -------
- A_v couples a point to the points on the same zeta line of each element that
- holds it, and, on a non-conforming mesh, to the face points of the facet it
- hangs on (gather before the DSS, scatter after the mass division). Its pattern
- is therefore Sc * Sg * Sl (zeta lines first, then gather, then scatter,
- each with the identity). Columns that share no row get one colour; one application of A_v
- per colour and per field recovers every entry.
-
- SCOPE (for now)
- ---------------
- One rank. Periodic copies of a point (same mesh.ip2gip) are one unknown. The
- multi-rank version needs the p4est multiplicity fix first (columns.jl,
- check_columnar_partition).
+ The :algebraic IMEX3D preconditioner probes the vertical operator A_v and
+ factors I - gdt*A_v without requiring whole columns. Periodic copies share
+ an unknown. Matrix columns with disjoint row support share one probe per field.
 =============================================================================#
 
 mutable struct AlgVertPrecond
@@ -107,20 +73,6 @@ function _algvp_face_nodes(lfid, ngl)
     return [(i, j, k) for k in n for j in m for i in l]
 end
 
-# The model's non-conforming treatment, exactly as DSS_nc_gather_rhs! /
-# DSS_nc_scatter_rhs! / conformity4ncf_q! apply it (one rank's facets):
-#   Sseq  the scatter, facet by facet IN ORDER: every child face point becomes the
-#         interpolation of the parent face points' CURRENT values, so a later facet
-#         overwrites an earlier one and a hanging parent composes (nested levels);
-#   Gt    the gather: slot (f, i) -- facet f's child element's own value at face
-#         point i -- goes to the parent face points with the interpolation weights,
-#         once per facet that lists it as hanging;
-#   Gm    the same gather of the element mass M0_e(i) q(i) (conformity4ncf_q!).
-# With A0 the probe WITHOUT gather/scatter and E the probed slot values,
-#   A_nc = Sseq (A0 + Minv Gt E),   input projection Tin = Sseq Minv (M0 + Gm).
-# A dictionary-of-pairs W (one interpolation per hanging point) is only right when no
-# point hangs on two facets: a forced level-2 refinement next to level 1 broke it
-# (2.7e-3 off the operator on one rank, GMRES then stalled).
 # LGL nodes on [-1, 1], ascending
 function _algvp_lgl_nodes(ngl)
     N = ngl - 1
@@ -193,25 +145,8 @@ function _algvp_facet_list(mesh, params, uid, idof)
     return L
 end
 
-# The model's non-conforming treatment, exactly as DSS_nc_gather_rhs! /
-# DSS_nc_scatter_rhs! / conformity4ncf_q! apply it (one rank's facets):
-#   Sseq  the scatter, facet by facet IN ORDER: every child face point becomes the
-#         interpolation of the parent face points' CURRENT values, so a later facet
-#         overwrites an earlier one and a hanging parent composes (nested levels);
-#   Gt    the gather: slot (f, i) -- facet f's child element's own value at face
-#         point i -- goes to the parent face points with the interpolation weights,
-#         once per facet that lists it as hanging;
-#   Gm    the same gather of the element mass M0_e(i) q(i) (conformity4ncf_q!).
-# With A0 the probe WITHOUT gather/scatter and E the probed slot values,
-#   A_nc = Sseq (A0 + Minv Gt E),   input projection Tin = Sseq Minv (M0 + Gm).
-# A dictionary-of-pairs W (one interpolation per hanging point) is only right when no
-# point hangs on two facets: a forced level-2 refinement next to level 1 broke it
-# (2.7e-3 off the operator on one rank, GMRES then stalled).
-# Every facet this rank can treat, in the order DSS_nc_scatter_rhs! sets their
-# hanging points: its own (child and parent element local), then those whose parent
-# element is on another rank -- their parent face points coincide with child nodes,
-# so they are this rank's shared copies and the facet is handled like an own one
-# (with the parent element's share missing from those rows, as at any shared point).
+# Follow DSS scatter order. Visit local facets first, then remote-parent
+# facets whose parent points all have local unknowns.
 function _algvp_facet_list(mesh, uid, idof)
     ngl = Int(mesh.ngl); ng2 = ngl^2
     L = NamedTuple{(:child, :lfid, :h1, :h2, :cip, :puid, :hang),
@@ -237,20 +172,9 @@ function _algvp_facet_list(mesh, uid, idof)
     return L
 end
 
-# The model's non-conforming treatment, exactly as DSS_nc_gather_rhs! /
-# DSS_nc_scatter_rhs! / conformity4ncf_q! apply it, over the facets of L:
-#   Sseq  the scatter, facet by facet IN ORDER: every child face point becomes the
-#         interpolation of the parent face points' CURRENT values, so a later facet
-#         overwrites an earlier one and a hanging parent composes (nested levels);
-#   Gt    the gather: slot (f, i) -- facet f's child element's own value at face
-#         point i -- goes to the parent face points with the interpolation weights,
-#         once per facet that lists it as hanging;
-#   Gm    the same gather of the element mass M0_e(i) q(i) (conformity4ncf_q!).
-# With A0 the probe WITHOUT gather/scatter and E the probed slot values,
-#   A_nc = Sseq (A0 + Minv Gt E),   input projection Tin = Sseq Minv (M0 + Gm).
-# A dictionary-of-pairs W (one interpolation per hanging point) is only right when no
-# point hangs on two facets: a forced level-2 refinement next to level 1 broke it
-# (2.7e-3 off the operator on one rank, GMRES then stalled).
+# Sseq composes scatters in facet order. Gt gathers child slots (facet, node)
+# and Gm gathers mass-weighted nodal values. For the raw probe A0 and slot values E,
+# A_nc = Sseq (A0 + Minv Gt E) and Tin = Sseq Minv (M0 + Gm).
 function _algvp_nc_ops(mesh, params, uid, nu, L; ncw::Symbol = :full)
     ngl = Int(mesh.ngl); ng2 = ngl^2; interp = params.interp
     ω = params.ω; Je = params.metrics.Je
@@ -746,14 +670,8 @@ function imex_precond_apply!(pc::AlgVertPrecond, V, params, gdt)
             @inbounds for ip = 1:npoin; V[ip, q] = pc.tmp[ip] * pc.invmult[ip]; end
         end
     end
-    # AMR: the hanging rows of I - gdt A are slaved to their parents (A scatters its
-    # output and projects its input), so the exact solution obeys, at every hanging c,
-    #     x_c = interp(x_p) + r_c - interp(r_p),   i.e.  x = S (x - r) + r
-    # with S the model's scatter. Impose it, across ranks too: the identity for an
-    # exact inverse, and it slaves the points that hang on another rank's parent,
-    # which the local solve can only treat as free lines (160+ iterations after a
-    # level-2 refinement on 5 ranks without it). S x alone stalls (b is not exactly
-    # conforming): residual 1.3e-3 after 600 iterations.
+    # The RHS r can be nonconforming. Enforce x = S (x - r) + r at hanging nodes
+    # with the model's scatter S, including parents on other ranks.
     if lscat
         mesh = params.mesh; ngl = Int(mesh.ngl); Rin = ALGVP_RIN[]
         V .-= Rin
@@ -925,28 +843,9 @@ function _algschur_refactor!(pc::AlgSchurPrecond, λ::Float64)
     return pc
 end
 
-# H_v = D + lam W G_z m_z / tpe + lam Div m_z with m_z(P) from the vertical momentum,
-# from the two probed blocks and the pointwise coefficients
-# Hanging unknowns are slaves: the preconditioner's output there is overwritten by the
-# scatter (imex_precond_apply!'s lscat), so their own rows only carry the near-singular
-# part of H_v (a tiny diagonal next to an interpolation of the parent rows; at level 3 the
-# LU pivots there fell to 1e-7 of the largest and GMRES stalled at a residual of 0.99).
-# Fold the hanging columns into the parents they interpolate (H_v Sseq: Sseq is the
-# identity at the other unknowns and the parent weights at the hanging ones) and keep only
-# the diagonal of the hanging rows. Points hanging on another rank's parent have identity
-# Sseq rows here and keep their rows. JEXPRESSO_ALGSCHUR_SLAVE=0: the full H_v.
-# H_v is not definite on refined meshes: at element-face nodes of level 2-3 elements the
-# Div*Gz part of the composed vertical operator has the wrong sign (P60L3, 10-22: 600-1100
-# negative diagonals per rank, beta/tpe normal there), and on some level-3 meshes the LU
-# then has pivots of 1e-7 of the largest, amplifies by 1e8, and GMRES stalls at 0.99.
-# JEXPRESSO_ALGSCHUR_NEGDIAG:
-#   auto (default) -- factor H_v as it is; only a rank whose smallest pivot is below
-#                     JEXPRESSO_ALGSCHUR_PIVMIN (1e-5) of the largest decouples, and refactors
-#   decouple       -- always: unknowns with a negative diagonal keep only |diagonal|
-#   abs            -- always: the diagonal becomes |d|, couplings kept
-#   off            -- as is
-# Decoupling everywhere cost 61 iterations per solve against 12-40 (2700-3200 s); on the
-# dumped bad matrices it brings the amplification from 6e7 to 3.5e4.
+# H_v = D + λ WG m_z/tpe + λ Div m_z. JEXPRESSO_ALGSCHUR_SLAVE=0 keeps hanging columns.
+# JEXPRESSO_ALGSCHUR_NEGDIAG handles negative diagonals with off, abs, decouple or auto.
+# Auto retries with decoupling if the LU pivot ratio falls below JEXPRESSO_ALGSCHUR_PIVMIN.
 function _algschur_negdiag(Hv::SparseMatrixCSC, mode::String)
     mode == "off" && return Hv
     dg = diag(Hv); neg = dg .< 0
@@ -1144,29 +1043,9 @@ end
 
 
 #=============================================================================
- AlgSchurCO -- the Schur preconditioner on COLUMN OWNERS, so the mesh partition may cut
- coarse columns.
-
- The preconditioner is block Jacobi over whole vertical columns: an exact LU of the
- vertical Schur operator per column. When the mesh partition cuts a column, each rank
- only has a truncated column and the solve stagnates. Here every coarse column has an
- OWNER (the rank holding most of its points), and the owner solves the whole column:
-
-  build  every rank composes its two probed blocks (GzOp, DivOp) as before, in local
-         unknowns, and sends each row to the owner of the row's column, in global ids.
-         At conforming points a row times the probe's (local) mass is a sum of element
-         contributions, so the owner SUMS those rows over ranks and divides by the
-         global mass -- exactly the row a rank holding the whole column would have.
-         Hanging rows (an interpolation of parent rows, not a sum) are taken from one
-         rank. Couplings to points of other owners' columns are dropped (as couplings to
-         other ranks are in the per-rank version).
-  apply  points of columns owned elsewhere send their right-hand side to the owner and
-         get the solution back: two exchanges per apply, and only the cut columns move.
-
- A column of a point: the structured coarse grid (level-0 element width), the smallest
- over a point's copies so periodic images agree. With a column-preserving partition
- nothing moves and the rows differ from the per-rank version only at points shared
- between ranks (global instead of local sums there).
+ The rank with the most unknowns in a coarse column solves it. The owner combines
+ conforming rows by mass and takes each hanging row from one rank. Split columns
+ send the RHS to the owner and receive the solution in a second exchange.
 =============================================================================#
 mutable struct AlgSchurCO
     comm::MPI.Comm

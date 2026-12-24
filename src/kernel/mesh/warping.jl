@@ -214,11 +214,7 @@ function warp_mesh_3D!(mesh,inputs)
 
     end
 
-    # KEEP THE TWO COPIES OF THE VERTICAL COORDINATE IN STEP, as stretching.jl
-    # does after it writes coords[3,:]. The 3D metric terms are built from
-    # mesh.x/y/z, and so are the initial sounding interpolation and the
-    # :les_projection locator: without this the discretisation ran on the FLAT
-    # grid while the column topology and the wall model saw the terrain.
+    # Keep mesh.z in sync so metrics and interpolation use the warped heights.
     @inbounds for ip = 1:mesh.npoin
         mesh.z[ip] = mesh.coords[3, ip]
     end

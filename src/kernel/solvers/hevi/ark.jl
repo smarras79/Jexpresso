@@ -1364,15 +1364,8 @@ end
     return nothing
 end
 
-# Charge one device pass to a named HEVI_PROFILE row, with the same
-# synchronise _ark_gap! needs and for the same reason: the pass is a queue of
-# kernels, so without it the piece is smeared into whatever runs next. On the
-# STATE_DEV path that was the whole problem -- rhs_dev!, f_imp and the filter
-# ran asynchronously and dropped into the profile's `gap` as one 0.39 s/step
-# lump (60x12 km deck, 0.98 s/step). Returns f()'s value so a pass whose
-# result is a predicate (the device filter) can be timed in place. A no-op
-# when the profile is off: the un-instrumented step keeps the overlap
-# between the RHS and the stage solve, which is part of why it is fast.
+# Synchronize only when profiling so each pass accounts for its own kernels.
+# Preserve the return value for callers such as the device filter.
 function _devprof!(f::F, tkey::Symbol, nkey::Symbol) where {F}
     hevi_prof_on() || return f()
     _t = time_ns()
@@ -1728,24 +1721,9 @@ function _ODEC.perform_step!(integrator, cache::HEVI_ARK_Cache, repeat_step = fa
 end
 
 #=----------------------------------------------------------------------------
- Linear IMEX experiment (JEXPRESSO_IMEX_LINEXP=1, run at the first step, then exit).
-
- At rest the full rhs! linearises to the implicit operator A (imex_jacobian_check),
- so the model reduces to "integrate du/dt = A (u - qe) with the ARK, filter per
- stage". This integrates exactly that, with the model's own A (hv.fimp!), stage
- solve (hv.solve!) and filter!, and nothing else -- no rhs!, no physics, no BCs
- beyond what A carries -- from a deterministic seed in E above 10 km:
-
-   DIRK : ARS343 implicit half only (aE terms vanish, f_exp = 0), filter on each
-          stage value after its solve (as rhs! does in :stage mode)
-   CK54 : Carpenter-Kennedy 2N54 on A, filter on the register before each stage
-          (as rhs! does for the explicit run)
- filter "dev": every equation filtered as a deviation from qe (linear);
- filter "v2" : :filter_dev_eqs as the deck sets it (rho, E as totals -> affine);
- filter "off": no filter.
- Printed every JEXPRESSO_IMEX_LINEXP_EVERY steps, over nodes with z > 10 km:
- |rho w|max and the horizontal-anomaly |rho w'|max (per-level mean removed),
- and |E'|max, with the growth rate of the anomaly since the previous print.
+ JEXPRESSO_IMEX_LINEXP selects comma-separated scheme:filter pairs for the linear operator.
+ DIRK and CK54 filter per stage, DIRKs per step. Compare anomaly growth above 10 km
+ every JEXPRESSO_IMEX_LINEXP_EVERY steps, then exit.
 ----------------------------------------------------------------------------=#
 function imex_linear_experiment(p, hv, tab, dt)
     npoin = Int(p.mesh.npoin); neqs = Int(p.neqs); qe = p.qp.qe

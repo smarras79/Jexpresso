@@ -23,21 +23,12 @@
 # the 3x cap throughout a convective mixed layer, i.e. exactly where a CBL
 # LES is most sensitive to spurious dissipation.
 #
-# :sgs_n2_virtual (default true): the clear-air N² includes the water-vapour (virtual temperature)
-# buoyancy, g 0.608 dqv/dz / (1 + 0.608 qv), as SAM's subgrid buoyancy term does. Without it a moist
-# surface layer that is unstable in θv but neutral in θ gets no buoyant SGS mixing (GIGALES spin-up:
-# surface evaporation piled up in the lowest ~100 m for the first hour). Set in params_setup.jl.
+# Include water-vapour buoyancy in clear-air N² so moisture gradients can drive mixing.
 const SGS_N2_VIRTUAL = Ref(true)
-# Saturated N²: Durran & Klemp's -g/(1+qw) dqw/dz with qw = qs + qn = qt (true, 10-27) or the old
-# -g/(1+qn) dqn/dz, which drops dqs/dz (:sgs_n2_dqw / DBG_N2DQW)
+# Use the total water gradient for saturated N². Disabling this uses condensate alone.
 const SGS_N2_DQW = Ref(true)
 
-# JEXPRESSO_PREC=32: the unstable branch is UNBOUNDED below in Ri --
-#   fRi = sqrt(1 - Ri/Pr_t) -> sqrt(|Ri|) as Ri -> -Inf.
-# The caller only guards the strain floor with a Float64-sized 1e-12, and in a calm
-# sponge layer Float32 round-off lifts Sij2 above that floor, so Ri = N2/Sij2 can reach
-# -1.6e6 and fRi ~ 1276 -- an amplification of the viscous flux by that factor in ONE
-# stage (measured: |d_src| 3.5e5 -> 4.5e8 -> NaN in the FP32 run).  Cap fRi at 4.
+# Cap the stability factor at 4 to limit amplification when strain is nearly zero.
 const SGS_FRI_MAX2 = 16.0
 @inline function sgs_stability_function(Ri, Pr_t)
     return sqrt(clamp(1.0 - Ri/Pr_t, zero(Ri), oftype(Ri, SGS_FRI_MAX2)))

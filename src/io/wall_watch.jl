@@ -1,17 +1,5 @@
-#
-# wall_watch_report -- one line per call on the state of the MOST wall nodes.
-#
-# Collective (Allreduce), so every rank must call it. Enabled with
-# JEXPRESSO_WALL_WATCH=<steps> in the environment; see TimeIntegrators.jl.
-#
-# Prints, for the wall node with the largest |u_h| anywhere in the domain:
-# where it is, its own velocity, the velocity at the first node above it
-# (ifirst_wall_node_index), rho, theta on both, mu_turb on both, and the
-# u_star / tau that MOST would build from the node above. Then a summary over
-# every wall node: how many are above `thresh` m/s, the mean |u_h| offset
-# between the wall node and the node above, and the extrema on the layer
-# above. Meant to be pasted, not parsed.
-#
+# JEXPRESSO_WALL_WATCH=<steps> reports MOST wall extrema and the layer above.
+# All ranks must participate in the reductions.
 
 # Live VmRSS and VmSize of this process in GB from /proc (Linux); NaN elsewhere.
 function _wall_watch_procmem()
@@ -91,10 +79,7 @@ function wall_watch_report(params, u, t, step; io = stdout, thresh = 12.0)
 
     best   = -Inf
     rec    = zeros(Float64, 14)     # x y u v u1 v1 w1 rho th th1 mu mu1 z1 rho1
-    # Where does the wall layer go wrong? The most negative th_wall - th_node2
-    # (the cold 2-dz wall mode) and the largest LOCAL explicit vertical
-    # theta-diffusion number dt*mu[5]*mu_t/(rho*Pr_t*z1^2) at node 2, each with
-    # its position, surface height, slope and node-2 state.
+    # Locate the minimum wall-to-node θ difference and maximum vertical diffusion CFL.
     nzf    = params.metrics.nz
     dtw    = Float64(params.Δt)
     c5     = Float64(params.visc_coeff[5])
@@ -166,22 +151,12 @@ function wall_watch_report(params, u, t, step; io = stdout, thresh = 12.0)
     g_thwn = MPI.Allreduce(thw_min, MPI.MIN, comm)
     g_dthx = MPI.Allreduce(dth_max, MPI.MAX, comm)
     g_dthn = MPI.Allreduce(dth_min, MPI.MIN, comm)
-    # Memory across ranks, in GB. mpirun-launched ranks are invisible to sacct,
-    # and job 1300883 died of std::bad_alloc at t = 9540 with no record. A
-    # bad_alloc is malloc returning NULL, which under Linux overcommit means
-    # RLIMIT_AS (ulimit -v), not the cgroup (that would be a SIGKILL) -- so the
-    # VIRTUAL size is the number that matters, and it is far above the RSS for
-    # a Julia process with libfabric buffers registered. /proc gives the live
-    # values on Linux; elsewhere only the peak RSS is available.
+    # Report the largest memory readings across ranks. Live values require Linux.
     rss_now, vsz_now = _wall_watch_procmem()
     g_rss  = MPI.Allreduce(Float64(Sys.maxrss()) / 2^30, MPI.MAX, comm)
     g_rssn = MPI.Allreduce(rss_now, MPI.MAX, comm)
     g_vsz  = MPI.Allreduce(vsz_now, MPI.MAX, comm)
-    # Split the RSS into the three places it can live, so a growth can be
-    # attributed instead of guessed: the live Julia heap (GC's problem), the
-    # LLVM code cache (malloc'd, never freed, and where job 1305251 threw its
-    # bad_alloc), and whatever is left -- MPI/libfabric registrations, glibc
-    # arenas, the code image.
+    # Heap, JIT and RSS maxima can come from different ranks.
     g_heap = MPI.Allreduce(Float64(Base.gc_live_bytes()) / 2^30, MPI.MAX, comm)
     g_jit  = MPI.Allreduce(Float64(Base.jit_total_bytes()) / 2^30, MPI.MAX, comm)
 

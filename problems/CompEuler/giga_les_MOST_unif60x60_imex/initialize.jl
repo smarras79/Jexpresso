@@ -465,11 +465,7 @@ function user_get_adapt_flags!(adapt_flags, inputs, old_ad_lvl, q, qe,
         # @info q[ips,4] - qe[ips,4]
         qn_el      = qn[ips]
         z_el       = z[ips]
-        # Element-centre height. The region tests below used to be `all(z_el .< 6000)`
-        # and `all(z_el .>= 6000)`: an element whose nodes straddle a threshold
-        # satisfied NEITHER, so once a cloud had refined it, no branch could ever
-        # coarsen it -- a thin refined line left at the threshold for the rest of
-        # the run. A single centre height makes the two regions exhaustive.
+        # Use the element centre so cells straddling a height threshold can still coarsen.
         zc         = sum(z_el) / length(z_el)
         if any(qn_el .> tol) && (old_ad_lvl[iel] < max_level) && (zc < GIGALES_AMR_ZTOP)
             adapt_flags[iel] = refine_flag

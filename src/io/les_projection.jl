@@ -1,54 +1,12 @@
 #=============================================================================
- les_projection.jl -- LES statistics on a user-defined structured plane.
-
- WHY
- ---
- horizontal_mean! and compute_xz_cross_section! average NODE values with equal
- weights and report one value per LGL node. LGL nodes cluster at element
- edges, so the output grid is non-uniform, depends on the mesh (and on AMR),
- and anything that varies with a node's position inside its element shows up
- as a "griddy" element-periodic pattern. Here the solution polynomial is
- instead EVALUATED at the points of a uniform structured grid, the statistics
- are formed there, and the average along the normal direction is taken over
- uniformly spaced samples. The output is mesh-independent and can be put
- directly on the protocol grid.
-
- INPUT (user_inputs.jl)
- ----------------------
+ Interpolate LES fields onto a uniform plane before computing statistics.
+ Set `at` for a slice or omit it to average over `navg` samples along the normal.
      :les_projection => [
          (plane = "xz", npts = (513, 300), range1 = (0.0, 10240.0), range2 = (5.0, 2995.0)),
          (plane = "xy", npts = (512, 512), at = 100.0),
      ]
 
-   plane   "xz", "xy" or "yz". The two letters are the plane axes, in order.
-   npts    (n1, n2) points along the two plane axes, endpoints included.
-   range1  (a, b) extent along the first axis;  default: the whole domain.
-   range2  (a, b) extent along the second axis; default: the whole domain.
-   at      position along the normal axis. Given: a SLICE, time average only.
-           Omitted: the plane is AVERAGED along the normal axis.
-   navg    number of samples along the normal axis when averaging; default
-           the domain length over the first-axis spacing. The samples are cell
-           centred, L*(k-1/2)/navg, so none sits on a periodic boundary.
-
- The quantities are exactly those of :lesprofile_vars / :lesstress_vars: each
- target point gets the conserved variables, the reference state and the SGS
- cache interpolated to it, and the deck's own user_les_profiles! and
- user_les_stress! are called on those values.
-
- OUTPUT (at the end of the statistics window, rank 0)
- ------
-   les_proj_<k>_<plane>_tavg.vtr        the time-averaged plane, all variables
-   les_proj_<k>_<plane>_profile_tavg.dat  for xz and yz: the plane further
-                                        averaged over its first (horizontal) axis,
-                                        i.e. the z profile, same columns as
-                                        les_statistics_tavg.dat + les_stress_tavg.dat
-
- COST
- ----
- Setup locates every target point once (element bounding box, then Newton on
- the element map, so warped and AMR meshes work). Each statistics call is one
- tensor-product interpolation per point and NO communication; the sums are
- reduced to rank 0 once, in chunks, at the end.
+ Rank 0 writes each time-averaged plane and a vertical profile for xz and yz.
 =============================================================================#
 
 mutable struct LESProjPlane

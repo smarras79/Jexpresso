@@ -495,10 +495,8 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
         inputs[:mu_z] = 0.0
     end
 
-    # Upper-layer horizontal filter (filter.jl, set_upper_filter!): damps the
-    # in-element modes of degree >= :filter_upper_deg along ξ and η, equations
-    # :filter_upper_eqs only, by :filter_upper_mu per application at full
-    # strength; strength ramps 0 -> 1 between element-mean z = z0 and z1.
+    # Ramp horizontal damping from zero at z0 to :filter_upper_mu at z1
+    # for modes of degree ≥ :filter_upper_deg in :filter_upper_eqs.
     if(!haskey(inputs,:lfilter_upper))
         inputs[:lfilter_upper] = false
     end

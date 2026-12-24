@@ -25,25 +25,8 @@ const FILTER_NO_CONN_LAG_3D = zeros(Int64,   0, 0, 0, 0)
 const FILTER_NO_JE_LAG_3D   = zeros(Float64, 0, 0, 0, 0)
 
 
-#---------------------------------------------------------------------------------------
-# Upper-layer horizontal filter (:lfilter_upper; 3D ::TOTAL CPU path only).
-#
-# The erf filter leaves every mode up to 2N/3 alone: at N = 4 its weights are
-# (1, 1, 1, 0.996, 0), so it damps the degree-4 mode only and :mu_x only sets
-# how much. In the stable layer above the convective boundary layer
-# Smagorinsky-Lilly is off (Ri >= Pr_t) and the LESICP runs carry a bump with
-# the period of one element in u, v, w there, mostly degree 2 along x
-# (LESICP2 128x128, z = 1.4 km: 61% of the v variance at 60-100 m wavelength,
-# none at 160 m). That mode is never touched by the erf filter at any :mu_x.
-#
-# This pass damps the in-element orthogonal Legendre modes of degree
-# >= :filter_upper_deg along ξ and η, in equations :filter_upper_eqs (momentum
-# by default), by a fraction r*:filter_upper_mu per application. r ramps
-# linearly from 0 at element-mean z = :filter_upper_z0 to 1 at
-# :filter_upper_z1. Element means are kept, and ζ is not filtered, so the
-# inversion's vertical structure is left alone. It acts after the erf filter:
-# per element the ξ operator is (I - r*μ*H)*fx, the η operator likewise.
-#---------------------------------------------------------------------------------------
+# The 3D TOTAL CPU filter applies extra damping along ξ and η after the erf filter.
+# Strength increases linearly with element-mean height between z0 and z1.
 struct UpperFilter
     r     :: Vector{Float64}     # per-element strength in [0,1]
     eqs   :: UnitRange{Int}      # equations it acts on
@@ -61,12 +44,8 @@ function set_upper_filter!(mesh, xgl, fx, fy, inputs, rank)
     nelem = Int64(mesh.nelem); ngl = Int64(mesh.ngl)
     deg = Int(inputs[:filter_upper_deg]); μ = Float64(inputs[:filter_upper_mu])
     z0  = Float64(inputs[:filter_upper_z0]); z1 = Float64(inputs[:filter_upper_z1])
-    # H projects onto the ORTHOGONAL Legendre modes P_deg..P_N. Each of them
-    # integrates to zero, so the element mean is kept exactly. (The
-    # hierarchical bubble P_2 - P_0 of the erf filter's basis does not
-    # integrate to zero: damping it removed momentum -- 4x4x60, mu 0.5: v_mean
-    # moved 2.5e-3 m/s in 2 s.) Face values do change; the DSS average that
-    # follows restores continuity, as for the other filters here.
+    # Project onto zero-mean Legendre modes to preserve the element mean.
+    # DSS restores continuity across faces after filtering.
     x = Float64.(xgl[1:ngl])
     V = zeros(Float64, ngl, ngl)                 # V[i,k] = P_{k-1}(x_i)
     V[:,1] .= 1.0

@@ -91,16 +91,8 @@ function allocate_SamMicrophysics(nelem, npoin, ngl, T, backend , SD; lmoist=fal
     return mp
 end
 
-#-------------------------------------------------------------------------------------------
-# Host view of the microphysics fields.
-#
-# JEXPRESSO_DEV_STORAGE=1 allocates St_SamMicrophysics with a CUDA backend, so every
-# array field is a CuArray.  The output path (call_user_uout -> user_uout!) reads the
-# point fields with scalar indices on the host and would raise "Scalar indexing is
-# disallowed".  This builds a NamedTuple with the SAME field names and host arrays, so
-# `mp.Tabs[ip]` etc. keep working unchanged.  Called once per output snapshot (never in
-# a time step), and a no-op for the host-allocated struct.
-#-------------------------------------------------------------------------------------------
+# Copy device arrays to the host for scalar indexing during output.
+# Host fields already support scalar indexing and pass through unchanged.
 function host_microphysics(mp)
     hasproperty(mp, :Tabs) || return mp
     getfield(mp, :Tabs) isa Array && return mp

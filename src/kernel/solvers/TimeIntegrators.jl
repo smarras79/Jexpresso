@@ -615,22 +615,12 @@ function time_loop!(inputs, params, u, args...)
     end
     function do_les_statistics!(integrator)
         println_rank(" # LES Statistics at t=", integrator.t; msg_rank = rank)
-        # MEMORY PROBE. JEXPRESSO_STAT_LOOP=N calls les_statistics N times in
-        # place and reports where the memory goes, so a per-call growth is
-        # measured in one time step instead of inferred from a long run.
-        # It accumulates into the averages N times, so the statistics of a
-        # looped run are meaningless -- diagnosis only.
-        # JEXPRESSO_STAT_SKIP=1 keeps the callback and therefore the tstop, but
-        # does no work. A statistics time is a tstop, so the integrator truncates
-        # the step to land on it and the implicit operator is refactorised; that
-        # is a second difference between "statistics on" and "statistics off",
-        # and this switch is what separates the two.
+        # JEXPRESSO_STAT_LOOP=N measures allocations by repeating the same sample.
+        # Repeated samples invalidate the averages. JEXPRESSO_STAT_SKIP=1 skips
+        # sampling while preserving the tstop and any resulting refactorization.
         get(ENV, "JEXPRESSO_STAT_SKIP", "0") == "1" && return
-        # JEXPRESSO_HEAP_SNAP="a,b" writes a heap snapshot on rank 0 after the
-        # a-th and b-th statistics call. Diffing the two says which objects are
-        # being retained, which is the only way to answer "what is growing"
-        # without guessing. Each snapshot is large (comparable to the heap) and
-        # takes seconds, so it is off unless asked for.
+        # JEXPRESSO_HEAP_SNAP selects the statistics calls at which rank 0
+        # snapshots the heap before sampling. Each file can approach the heap size.
         _snapspec = get(ENV, "JEXPRESSO_HEAP_SNAP", "")
         _statcall[] += 1
         if !isempty(_snapspec) && rank == 0 &&
@@ -645,11 +635,7 @@ function time_loop!(inputs, params, u, args...)
             _alloc0 = Base.gc_bytes()   # monotonic; gc_num().allocd resets at every GC
             les_statistics(integrator.u, integrator.p, integrator.t)
             _allocd = (Base.gc_bytes() - _alloc0) / 2^20
-            # JEXPRESSO_STAT_GC: collect right after the statistics instead of
-            # leaving its garbage to interleave with the time loop's. The run
-            # grows ~1.6 MB per call in situ while 500 calls back to back grow
-            # nothing, which is what interleaved allocation patterns do to a
-            # heap that never returns its free blocks.
+            # JEXPRESSO_STAT_GC requests incremental (1) or full (2) collection after sampling.
             _gcmode = get(ENV, "JEXPRESSO_STAT_GC", "")
             _gcmode == "1" && GC.gc(false)
             _gcmode == "2" && GC.gc(true)
@@ -813,16 +799,8 @@ function time_loop!(inputs, params, u, args...)
     cb_filter = DiscreteCallback((u, t, integrator) -> true,
                                  integrator -> filter_step!(integrator.u, integrator.p, integrator.t);
                                  save_positions = (false, false))
-    # save_positions=(false,false) ON EVERY ONE OF THESE. A DiscreteCallback
-    # defaults to (true,true), which makes the integrator push a COPY OF u into
-    # the solution object before and after each firing. Those copies are live
-    # data, so the GC cannot reclaim them and --heap-size-hint does not bound
-    # them: at 9000-10800 s with statistics every 2 s the heap grew ~6 MB per
-    # call, 1.2 GB over the window, and the 64x64x60 runs died of std::bad_alloc
-    # at the cgroup limit. A heap snapshot at the 5th and the 95th statistics
-    # call showed 306 retained arrays of exactly npoin*neqs Float64 -- u, once
-    # per save. None of these callbacks wants a saved state: the output callback
-    # writes its own VTK, and the rest only read and print.
+    # Keep save_positions=(false,false) so these callbacks do not retain two
+    # copies of the full state per event. The output callback writes its own VTK.
     qn_prof_condition(u, t, integrator) = t >= qn_prof_next[] - 1e-6 * qn_prof_dt
     function do_qn_profile!(integrator)
         # _WPROBE: 每 60 s 打印 max|w| 及其位置 + 四个角点列的 max|w|（周期角点失稳用）
@@ -1106,12 +1084,8 @@ function time_loop!(inputs, params, u, args...)
             DiscreteCallback(cfl_periodic_condition, cfl_periodic_affect!; save_positions=(false,false)) :
             nothing
 
-        #---------------------------------------------------------------------
-        # WALL-NODE WATCH -- JEXPRESSO_WALL_WATCH=<steps> in the environment.
-        # Default off. Collective like the CFL report (one Allreduce set per
-        # call), so the condition counts steps on every rank. One or two lines
-        # per call, see src/io/wall_watch.jl.
-        #---------------------------------------------------------------------
+        # JEXPRESSO_WALL_WATCH sets the report interval in steps (off by default).
+        # All ranks must count steps together because the report uses MPI reductions.
         _ww_count = Ref{Int}(0)
         _statcall = Ref{Int}(0)
         _env_ww   = strip(get(ENV, "JEXPRESSO_WALL_WATCH", ""))

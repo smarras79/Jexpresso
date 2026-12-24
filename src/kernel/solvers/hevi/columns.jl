@@ -149,11 +149,8 @@ mutable struct HEVIProfile
     # `sub-accounted` and the solve total.
     t_srhs::Float64;  n_srhs::Int    # schur_setup_rhs!
     t_srec::Float64;  n_srec::Int    # schur_recover!
-    # The step filter, on the STATE_DEV path. There the filter runs on a device
-    # state and is worth its own row: the pass is asynchronous, so it can only
-    # be measured with a synchronise after it (_devprof! in ark.jl). Stays 0 on
-    # the host path, which has sync points of its own and charges the filter to
-    # the gap instead -- so the two never double count.
+    # _devprof! synchronizes the device filter for timing. Host filter time
+    # stays in the gap so it is counted only once.
     t_filter::Float64; n_filter::Int
 end
 const HEVI_PROF       = Ref(false)
@@ -744,12 +741,8 @@ function build_column_topology(mesh, comm; rtol::Real = 1.0e-6)
     ncol    = length(present)
     slot    = Dict{Int,Int}(g => i for (i, g) in enumerate(present))
 
-    # Level of a node within its column. If every column is held WHOLE by one
-    # rank (:lxy_partition), the level is simply the node's rank in z within
-    # its column -- exact for any vertical extrusion, however the terrain warp
-    # relaxes with height. Otherwise fall back to a global catalogue of the
-    # normalised height (z - zbot)/(ztop - zbot), which lines up between
-    # columns only when the warp is linear in the computational coordinate.
+    # Number levels by increasing z in whole columns. Split columns use
+    # normalized height, which aligns across columns only for a linear vertical warp.
     members = [Int[] for _ = 1:ncol]
     @inbounds for ip = 1:npoin
         push!(members[slot[gcol_of[ip]]], ip)

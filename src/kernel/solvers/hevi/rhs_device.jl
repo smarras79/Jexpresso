@@ -29,26 +29,9 @@ const RHS_INV_CHECKED = Ref(false)
 const _RHS_INV_E = Ref{Any}(nothing)          # the device element arrays (inviscid + viscous) of the current call
 const _RHS_CTX = Ref{Any}(nothing)            # the current call's uploaded state & fields, shared by the passes
 
-#-------------------------------------------------------------------------------------------
-# Per-MESH device scratch: every temporary the explicit RHS and the implicit half need,
-# allocated once per mesh instead of on every call.
-#
-# WHY.  Five rhs! calls plus four f_imp calls per step used to allocate and free ~100 MB
-# (60x12 km) to ~370 MB (60x60 km L2) of device arrays each time.  That churn costs only
-# ~0.1% of the step time -- the real cost is MEMORY.  After an AMR remesh the mesh grows while
-# the allocator's pool still holds the old, wrong-sized blocks, and the 60x60 km L2 case died
-# three times on exactly those allocations: 71.061 MiB in _gpu_rhs_inviscid! (Fl), 41.389 MiB
-# inside _fg_setup!, 59.223 MiB inside _schur_gpu_data.  Resident buffers make the footprint a
-# constant that can be budgeted before the run instead of discovered by crashing.
-#
-# SHAPE.  Same role and shape as _ViscScratch below, and the same reason the St_* structs in
-# globalStructs.jl keep their sizes in fields rather than type parameters: a remesh must not
-# change the type, or every kernel recompiles (the 2026-10-24 lesson, 67 s per remesh).
-#
-# OWNERSHIP.  Nothing here may reach _free!.  The element arrays are handed to _RHS_INV_E[] and
-# consumed by _gpu_rhs_assemble! within the same call; the front's Mf is aliased by the RHS
-# context (Tabs / qn / smic / mp), so the context's free list must not include it either.
-# _jk_inv_point! OVERWRITES every entry it touches, so reusing a buffer cannot leak stale data.
+# Keep device buffers for one mesh. Store sizes as fields to avoid recompiling after AMR.
+# Assembly borrows the element arrays and the RHS context aliases Mf.
+# Neither may pass these buffers to _free!.
 mutable struct _ImexScratch
     D::Any                                    # the SchurGPUData this was built for (identity)
     npoin::Int; nelem::Int
@@ -611,20 +594,8 @@ function _sgs_owner(params)
     return own
 end
 
-# --- the viscous kernel's per-mesh scratch -----------------------------------
-# Two kinds of per-call work here were pure overhead. The static element fields
-# (Δ2, the SAM directional factors Fx/Fy and the wall distance) are functions of
-# the mesh only, yet they were rebuilt as host vectors and uploaded on every
-# call; and the element scratch (Up, the three contravariant flux arrays, the SGS
-# diagnostics SD and the 7 element term arrays E) was allocated and freed on
-# every call. Both live for the life of the mesh now, keyed on the SchurGPUData
-# instance D -- _schur_gpu_data compares the host conn/metrics identity and builds
-# a new D on every remesh, so a new mesh rebuilds all of this.
-# Every array below is pure scratch: Up at every point (all 7 columns), Cx/Cy/Cz
-# at every element node for every one of the 7 equations, SD at every element node
-# for all 9 diagnostics, E at every element node -- each element is written before
-# it is read, so reusing them cannot change a result. (The device copies of the
-# static host vectors come from _resident, which keeps one copy per host array.)
+# Cache mesh fields and viscous work arrays until SchurGPUData, wall data
+# or kernel options change. Kernels must overwrite scratch entries before reading them.
 mutable struct _ViscScratch
     D::Any                                    # the SchurGPUData this was built for (identity)
     id_zwall::Any                             # sgs.zwall identity
@@ -840,13 +811,8 @@ function _jk_bc_dir!(n, Q, ips, ptr, nrm)
 end
 
 # saturation_adjustment_sam_microphysics! + compute_Pm! + compute_dqpdt_sam_micro! at one point (TOTAL, 3D)
-# JEXPRESSO_PREC: the saturation-adjustment Newton loop converges on |dT| < tol (Kelvin).
-# `fff` is O(lstarn*(qt-qsat) + lstarp*qp) ~ O(100), so Float32 round-off (~1.2e-7 relative)
-# already perturbs dT by ~1e-5 K through dfff.  A 1e-4 K tolerance therefore sits ON the
-# Float32 noise floor: the loop never exits except through the 50-step cap, and the linear
-# extrapolation that follows (qsat += dT*dqsat) then pushes qsat negative, which makes
-# qnv = qt - qsat explode and blows the enthalpy flux up by that factor in one stage.
-# Float64 keeps exactly the tolerance it has always had.
+# Float32 roundoff can stall the saturation adjustment at the Float64
+# temperature tolerance (K). Use a larger threshold to avoid hitting the iteration cap.
 const MICRO_DT_TOL = TFloat === Float32 ? 1.0e-3 : 1.0e-4
 
 function _jk_micro!(ip, Q, qe, z, Tabs, qn, qc, qi, qr, qs, qg, Pr, Ps, Pg, Smic, qsatt,

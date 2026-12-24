@@ -9,13 +9,7 @@
 # time_loop!); this in-RHS filter would add one per RK stage on top of it.
 const FILTER_IN_RHS = Ref(false)
 
-# Jexpresso.jl only does `using CUDA` when a device path is switched on
-# (JEXPRESSO_SCHUR_GPU / JEXPRESSO_FILTER_GPU), and this file is included long
-# before that conditional.  On a plain CPU run the module therefore has no
-# `CUDA` binding, and a bare `x isa CUDA.CuArray` throws UndefVarError the first
-# time rhs! runs -- which is what turned every CI case red once the device layer
-# landed.  Resolve the name at run time and short-circuit: without CUDA loaded
-# the device branch is unreachable anyway.
+# CPU-only runs may have no CUDA binding when rhs! is called.
 @inline _is_cuda_array(x) = isdefined(@__MODULE__, :CUDA) && x isa CUDA.CuArray
 
 # PERF: `using Distributions` removed — the file never references
@@ -1149,10 +1143,7 @@ function _build_rhs!(RHS, u, params, time)
         # actually produced. The deck headers tell people to check whether μ is
         # pinned at the C₂Δ(‖v‖+c) cap, and without this the only way to see
         # that is to open the VTU and eyeball a piecewise-constant field.
-        # One line per step, at the stage that sits on t = tⁿ (τ = 0), where the
-        # three stencil values are step-level states. dsgs_monitor itself checks
-        # JEXPRESSO_DSGS_MONITOR. The history roll lives in master's DynSGS block
-        # above, which owns the qn/qnm1/qnm2 rotation and dsgs_nhist.
+        # Sample at τ = 0, when the three stencil values are step-level states.
         (time - params.dsgs_thist[] <= 1.0e-8*params.Δt) && dsgs_monitor(params, Float64(time))
     end
     # with the face integrals on the element nodes (lsurf_el) they were added before the gather and the DSS

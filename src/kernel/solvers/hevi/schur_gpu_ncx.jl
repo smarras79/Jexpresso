@@ -1,25 +1,7 @@
 #=============================================================================
- schur_gpu_ncx.jl -- the projection Pi of the Schur sweeps in ONE message round.
-
- Pi(t) = scatter( Minv .* DSS( t_local + ghost gather ) ) took four rounds on the
- device path: the ghost gather (children -> parents on another rank), the two phases of
- assemble_mpi! (copies -> owner, owner -> copies) and the ghost scatter (parents ->
- children on another rank), each with its own copies to and from the host.
-
- Here every global point g is a sum of CONTRIBUTIONS, one per rank r:
-     c_r(g) = sum of r's local copies of g  +  r's ghost-gather rows aimed at g,
- and every rank that needs DSS(g) (it holds a shared copy, receives ghost gathers at g,
- or interpolates a hanging child from g) is a READER of g. In one round each contributor
- sends c_r(g) to every other reader; every reader sums the contributions in ascending
- rank order, so all readers get the same bits. A rank that interpolates a child from a
- parent it does not hold keeps that parent as a HALO value; the interpolation rows (the
- parent rank's Sg rows) are sent over once per mesh. The hanging rows are then applied
- to [local points; halo] exactly as before: all from the pre-scatter values, the rows of
- children on another rank's parent last (overwriting).
-
- Who contributes to and reads which point comes from a directory (point g lives on rank
- g mod nranks), set up once per mesh. Equal to the four-round version up to rounding.
- JEXPRESSO_SCHUR_GPU_NCX=0 goes back to the four rounds.
+ Exchange local and ghost contributions in one round. All readers sum in rank order.
+ Interpolate from local and halo values, writing rows with remote parents last.
+ JEXPRESSO_SCHUR_GPU_NCX=0 restores four rounds.
 =============================================================================#
 
 mutable struct GPUNCX

@@ -1,31 +1,11 @@
 #=============================================================================
- qn_profile.jl -- time series of the horizontally averaged cloud condensate
- profile (qn = qc + qi, params.mp.qn) on a fixed vertical grid, independent
- of the AMR level of the mesh.
-
- INPUT (user_inputs.jl)
- ----------------------
+ Integrate cloud condensate (qn = qc + qi) over fixed layers across AMR levels.
+ The quadrature requires unwarped, axis-aligned elements.
      :qn_profile_interval => 2.0     # seconds between profiles; 0 (default) = off
      :qn_profile_dz       => 100.0   # layer thickness of the output grid [m] (default 100)
 
- OUTPUT (rank 0, appended: continues across AMR windows and restarts)
- ------
-     <output_dir>/qn_profile.dat
-         "# z_bottom ..." and "# z_top ..." header lines, then one row per profile:
-         t  qn_1 ... qn_nz
-     qn_k = ∫_{layer k} qn dV / (Lx Ly Δz_k), the horizontal and in-layer mean [kg/kg].
-     Layers are [zmin + (k-1) dz, zmin + k dz); the top one is cut at zmax.
-     A restart from an earlier snapshot appends rows with times already in the
-     file; readers should keep the last row for each time.
-
- METHOD
- ------
- For every element and every output layer it overlaps, the solution polynomial is
- integrated exactly over the overlap: ngl-point Gauss-Legendre in the vertical on
- the overlap, the element's own LGL rule in the horizontal. The layers therefore
- add up to the exact column integral whatever the local AMR level. The per-mesh
- plan (node weights of every element/layer overlap) is built once per (re)mesh.
- Requires undeformed axis-aligned box elements (no warping); checked at plan build.
+ Rank 0 appends layer means [kg/kg] to qn_profile.dat. After a restart,
+ keep the last row for each time.
 =============================================================================#
 
 struct QnProfilePlan

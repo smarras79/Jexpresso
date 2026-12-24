@@ -1,11 +1,5 @@
-# Rayleigh sponge, protocol 1.3: relax POTENTIAL TEMPERATURE and the three WIND
-# COMPONENTS, S = -c*rho*(u - u_e), -c*rho*(theta - theta_e). The old form relaxed
-# rho*u and rho*theta with rho free, i.e. pulled theta towards rho_e*theta_e/rho:
-# a compressed parcel was cooled and sank harder. With the mountain waves of the
-# 1000 m ridge in the sponge that grew a disturbance at 3-4.5 km (w rms 2.06 at
-# 3.5 km, rising; alpha 1/60 made it worse) that the primitive form removes
-# (0.34, flat; jobs 1401354 / 1402636 / 1403092). Read once at include time.
-# DBG_SPONGE_FORM=conserved restores the old form.
+# The Rayleigh sponge relaxes wind and potential temperature to the reference state (protocol 1.3).
+# DBG_SPONGE_FORM=conserved relaxes momentum and density-weighted potential temperature instead.
 const LESICP_IMEX_PRIMITIVE = get(LESICP_CONFIG.env, "DBG_SPONGE_FORM", "primitive") == "primitive"
 const LESICP_IMEX_SPONGE_Z = parse(Float64, get(LESICP_CONFIG.env, "DBG_SPONGE_Z", "3000.0"))
 const LESICP_IMEX_SPONGE_ALPHA = parse(Float64, get(LESICP_CONFIG.env, "DBG_SPONGE_ALPHA", string(1.0/300.0)))

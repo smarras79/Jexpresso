@@ -4250,15 +4250,8 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     #end 
 end
 
-# Column-preserving repartition (:amr_column_partition). IMEX on AMR preconditions
-# the stage solve with a vertical LU along whole columns; a partition that cuts a
-# column in z leaves each rank a truncated column and the solve stagnates (a forced
-# level-2 refinement on 5 ranks: 3000 GMRES iterations, residual 8e-3, then rho < 0).
-# p4est's weighted partition can only cut where the cumulative weight increases, so
-# give the LAST quadrant (SFC order) of every coarse column the column's quadrant
-# count and all others zero: cuts then fall between columns only. Needs trees that
-# are column-ordered (tools/reorder_msh_columns.jl); returns nothing -- p4est's own
-# partition -- when they are not, or when some rank would end up empty.
+# Keep coarse columns intact for the vertical preconditioner by assigning each
+# column's weight to its last quadrant. This requires column-ordered trees.
 const COLUMN_PARTITION_WARNED = Ref(false)
 # After a checkpoint load on a different rank count p4est partitions UNIFORMLY, which cuts
 # the coarse columns the IMEX vertical preconditioner needs whole: repartition by column.
@@ -4354,13 +4347,8 @@ function column_partition_weights(model, inputs)
     tot  = MPI.Allreduce(lcnt, MPI.SUM, comm)
     totn = MPI.Allreduce(lnel, MPI.SUM, comm)
     maxr = MPI.Allreduce([lcnt[c] > 0 ? rank : -1 for c = 1:ncol], MPI.MAX, comm)
-    # JEXPRESSO_COLPART_SPLIT=1 (needs the column-owner Schur preconditioner,
-    # JEXPRESSO_ALGSCHUR_CO=1): balance ELEMENTS, and cut inside a column only when no
-    # column boundary lies within JEXPRESSO_COLPART_TOL (default 0.1) of a rank's share
-    # from the ideal cut -- few cut columns, so little moves in the column-owner solves
-    # and the halos stay those of whole columns. The cuts are imposed by weighting the
-    # LAST quadrant of every segment 1 (total P): p4est's rule then gives rank p exactly
-    # segment p.
+    # Prefer whole columns within JEXPRESSO_COLPART_TOL of the ideal load per rank.
+    # Split columns need the column-owner solver (JEXPRESSO_ALGSCHUR_CO=1).
     if get(ENV, "JEXPRESSO_COLPART_SPLIT", "0") == "1"
         get(ENV, "JEXPRESSO_ALGSCHUR_CO", "0") == "1" || (rank == 0 &&
             @warn "column partition (split): JEXPRESSO_ALGSCHUR_CO is off -- a cut column stalls the per-rank preconditioner")
@@ -4416,13 +4404,8 @@ function column_partition_weights(model, inputs)
     if any(iszero, load) || lchains
         msg = any(iszero, load) ? "a column is heavier than one rank's share (max $(maximum(tot) ÷ 100) of $(W ÷ 100) weighted quadrants on $nranks ranks)" :
               "prefix rule max $(maximum(loadn)) elements"
-        # The prefix rule above leaves a rank without a column. p4est's own partition (the old
-        # fallback, JEXPRESSO_COLPART_CHAINS=0) cuts columns anywhere, and a column cut
-        # horizontally gives the per-rank vertical Schur preconditioner one-sided d/dz rows with
-        # large negative diagonals: H P^-1 indefinite, GMRES at 0.997 after 300 iterations
-        # (P60L3, 10-23, every stall since 2750 s). Instead: exactly nranks segments of whole
-        # columns with the smallest heaviest segment, imposed as the split mode does (weight 1 on
-        # the last quadrant of every segment). The imbalance is bounded by the heaviest column.
+        # The prefix rule would leave a rank empty. Group whole columns into
+        # contiguous segments that minimize the maximum load across ranks.
         get(ENV, "JEXPRESSO_COLPART_CHAINS", "1") == "1" || return _fallback(msg)
         order = sortperm(lo)
         wc = [tot[c] for c in order]; nq = [totn[c] for c in order]

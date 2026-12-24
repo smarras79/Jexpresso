@@ -100,14 +100,8 @@ using CUDA.CUSPARSE: CuSparseMatrixCSR
 #---------------------------------------------------------------------------------------
 const FG_TIME        = Ref(get(ENV, "JEXPRESSO_FILTER_GPU_TIME", "0") == "1")
 const FG_TIME_EVERY  = Ref(parse(Int, get(ENV, "JEXPRESSO_FILTER_GPU_TIME_EVERY", "50")))
-# The device NCC gather/scatter has no kernels of its own: it applies the shared SchurNCMats
-# maps (the ones the Schur sweeps use) as device CSR matmuls, and has been checked against the
-# host filter on an AMR mesh that carries hanging facets (NCCHECK_FIX3: 28 local-local facets
-# per rank, 497-505 hanging rows, worst relative deviation 1.14e-15, worst absolute 3.49e-10
-# on eq 5 where rho*hl ~ 3e5 -- i.e. agreement at rounding, not bitwise; see the header).
-# The default is still to keep such meshes on the *host* filter entirely
-# (JEXPRESSO_FILTER_GPU_NCC=0); when the maps cannot be built the whole device filter steps
-# aside (the fallback in _fg_supported), because a partially applied NCC would be silently
+# Nonconforming meshes use the host filter unless JEXPRESSO_FILTER_GPU_NCC=1
+# and the shared Schur maps are available. Applying only part of a constraint would be
 # wrong rather than merely slow.
 const FG_NCC         = Ref(get(ENV, "JEXPRESSO_FILTER_GPU_NCC", "0") == "1")
 const FG_DSS         = Ref(get(ENV, "JEXPRESSO_FILTER_GPU_DSS", "1") == "1")
@@ -476,14 +470,8 @@ end
 
 const FILT_GPU = Ref{Any}(nothing)
 
-# Drop the previous mesh's filter state and hand its device memory back BEFORE the new
-# generation is allocated, the way _schur_gpu_data does for the Schur arrays.  Without it the
-# old FiltGPU is still referenced (by FILT_GPU[] and by the caller's local) while _fg_setup!
-# allocates the new one, so BOTH generations are resident through the rebuild.  On the 60x60 km
-# L2 case that doubles the filter's footprint at exactly the moment the mesh triples, and the
-# new allocations are what failed ("Out of GPU memory ... 41.389 MiB" inside _fg_setup!, remesh
-# at t=200, 10 ranks per GPU).  The caller must drop its own reference first -- see the two
-# `G = nothing` lines at the call sites -- or the collection cannot free anything.
+# Callers must drop their local reference first so the old filter's device
+# memory can be reclaimed before allocating the new mesh's filter.
 function _fg_drop_state!()
     FILT_GPU[] === nothing && return nothing
     FILT_GPU[] = nothing
@@ -612,13 +600,8 @@ function _fg_stage(n::Int)
 end
 
 #---------------------------------------------------------------------------------------
-# AMR (non-conforming) maps
-#
-# There is no NCC math in this file.  The gather is the Schur sweeps' `BoutO` / `Bout_gO`
-# (DSS_rhs! + DSS_nc_gather_rhs! on the element array, schur_kernel.jl) and the scatter is
-# the Schur sweeps' `S` / `Sg` plus `ncf_orphan_scatter!`'s plan -- exactly the objects
-# `_ncm_scatter!` and `_gpu_scatter!` use.  This function only converts them to device CSR
-# and builds the small host maps (received rows -> local points).
+# Convert the shared Schur gather and scatter maps to device CSR.
+# Map received rows to local points on the host.
 #---------------------------------------------------------------------------------------
 function _fg_ncm_setup!(G::FiltGPU, params)
     m    = params.mesh
@@ -627,10 +610,7 @@ function _fg_ncm_setup!(G::FiltGPU, params)
     npg  = length(m.non_conforming_facets_parents_ghost)
     ncg  = length(m.non_conforming_facets_children_ghost)
     G.nfac = nfac; G.npg = npg; G.ncg = ncg
-    # Collective: whether ANY rank carries an NC facet of ANY kind.  The three lists are per
-    # rank and mutually exclusive (a facet is local-local, child-of-ghost-parent or
-    # ghost-child-of-local-parent), so a rank can have nfac = 0 and still take part in the
-    # exchanges.  Every rank must take the same branch: the exchanges are collective.
+    # Ranks without local hanging faces must also join the collective exchanges.
     G.hasnc = MPI.Allreduce(nfac + npg + ncg, MPI.MAX, G.comm) > 0
     G.hasnc || return nothing                # conforming mesh everywhere: nothing AMR to do
 

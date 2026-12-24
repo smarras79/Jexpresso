@@ -206,15 +206,9 @@ function _schur_div_elements!(rel, vx, vy, vz, wall, wallx, wally,
     return nothing
 end
 
-#-----------------------------------------------------------------------------
-# Element-contiguous geometry (default; JEXPRESSO_SCHUR_ELT=0 = the sweeps above).
-# Jexpresso's metric arrays are [iel,i,j,k]: one element's 125 x 10 reads land on
-# 1250 different cache lines, and the sweeps above were L2-bound (~11 us per
-# element on a level-3 box). Gm[1:9,i,j,k,iel] = w*J * (dxi/dx, deta/dx, dzeta/dx,
-# dxi/dy, ..., dzeta/dz) and the permuted connectivity are cached per mesh (identity
-# of Je and connijk). Equal to the sweeps above up to rounding (w*J is folded into
-# the metric before the contraction).
-#-----------------------------------------------------------------------------
+# Cache connectivity and weighted metrics per mesh in element order.
+# Gm[i,j,k,1:9,iel] groups the ξ, η, ζ derivatives by x, y, z.
+# JEXPRESSO_SCHUR_ELT=0 uses the original sweeps, which may round differently.
 mutable struct SchurGeomCache
     conn::Any; je::Any; fp::TFloat
     Gm::Array{TFloat, 5}          # [i,j,k,f,iel]: w*J * metric component f
@@ -439,14 +433,9 @@ end
 const SCHUR_NC_W   = Dict{Int, Matrix{TFloat}}()
 const SCHUR_NC_QEL = Dict{Int, Array{TFloat, 5}}()
 const SCHUR_NC_QT  = Dict{Int, Matrix{TFloat}}()
-#
-# Fast form (default; JEXPRESSO_SCHUR_NC_FAST=0 = conformity4ncf_q! itself): the same
-# operations, but the mass-weighted element loop over ALL elements is replaced by
-# q_tmp = Mloc .* q (Mloc = the rank's assembled sum of w*J, cached per mesh) and the
-# element values are formed only for the child elements the nc gather reads. Equal to
-# conformity4ncf_q! up to rounding (sum_e(w_e q) vs (sum_e w_e) q); it was 55 ms per
-# call on a level-3 box (4k elements per rank), ~20% of the step.
-# cheap fingerprint of a mesh's geometry, so an in-place rebuild cannot reuse a stale cache
+# The fast projection uses the local mass Mloc .* q and visits only child elements.
+# JEXPRESSO_SCHUR_NC_FAST=0 selects the reference path unless JEXPRESSO_SCHUR_NC_MODE is set.
+# Sample geometry and connectivity to detect in-place changes to the mesh.
 _schur_mesh_fp(conn, Je) = sum(Float64, @view(Je[:, 1, 1, 1])) + sum(Float64, @view(conn[:, 1, 1, 1])) +
                            sum(Float64, @view(conn[:, end, end, end]))
 
@@ -579,25 +568,9 @@ function _schur_nc_project_fast!(W, nq::Int, params, op)
 end
 
 #=============================================================================
- SchurNCMats -- the AMR non-conforming maps of the Schur sweeps as sparse matrices.
-
- The gather (child-face values -> parent nodes, DSS_nc_gather_rhs!), the DSS and the
- scatter (hanging nodes <- interpolated parents, DSS_nc_scatter_rhs!) are linear maps
- fixed by the mesh, so they are assembled once per mesh:
-
-   Bin    npoin  x npoin  Mloc + gather, on NODAL input  (conformity4ncf_q!'s pre-mass)
-   Bin_g  nslot_p x npoin gather to parents on another rank (send buffer)
-   Bout   npoin  x nE     DSS + gather, on ELEMENT input (rel[iel,i,j,k], nE = nelem*ngl^3)
-   Bout_g nslot_p x nE
-   S      hanging rows, each a combination of the PRE-scatter values
-   Sg     nslot_c x npoin children on another rank (send buffer), pre-scatter values
-
- The scatter is built by running its loop symbolically (one sparse row per node it
- writes), so the order of the facets, which matters when a parent node of one facet
- hangs on another, is kept exactly. The MPI exchanges are the original ones
- (send_and_receive! on cache_ghost_p / cache_ghost_c, assemble_mpi!), called the same
- number of times in the same order. Equal to the loops up to rounding.
- The same matrices are what a GPU port runs as CSR SpMV.
+ Bin gathers mass-weighted nodal data and Bout assembles element contributions.
+ Bin_g and Bout_g send rows to remote parents. S and Sg interpolate the original values
+ to local and remote children in facet order so nested hanging nodes compose correctly.
 =============================================================================#
 mutable struct SchurNCMats
     conn::Any; je::Any; ncf::Any; ncpg::Any; nccg::Any   # identity keys (===), held alive
@@ -664,11 +637,8 @@ function _schur_ncmats_build(params)
     nccg = mesh.non_conforming_facets_children_ghost
     Mloc = _schur_mloc!(zeros(TFloat, npoin), conn, Je, ω, nelem, ngl)
 
-    # ---- gather (local and to ghost parents), shared `seen` as in DSS_nc_gather_rhs!
-    # the gather plan of DSS_nc_gather_mass! (each (cell, node) once; edge-only cells, see
-    # ncf_gather_plan in Projection.jl), so that the matrices are the rhs gather exactly
-    # (full arguments: on a mesh that was never adapted -- DBG_P4EST without refinement -- no
-    # DSS_nc_gather_mass! has cached a plan, so it is built here; with no nc facets it is empty)
+    # Share the mass and RHS gather plan so each cell-node pair contributes once.
+    # Pass connectivity to build the plan if the mesh has never been adapted.
     plan  = ncf_gather_plan(ncf, ncpg, mesh.IPc_list, mesh.IPp_list, mesh.IPc_list_pg,
                             mesh.ip2gip, mesh.pgip_ghost, ngl,
                             conn, mesh.gip2owner, mesh.pgip_owner, interp; gip2ip = mesh.gip2ip)
