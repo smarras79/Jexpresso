@@ -91,6 +91,35 @@ function precompile_warmup_enabled(inputs)
     return get(inputs, :lprecompile_warmup, true) == true
 end
 
+# A warm-up `solve` that threw (err = (exception, backtrace), or nothing).
+# It is reported OUTSIDE the NullLogger the warm-up runs under (inside it the
+# warning was swallowed, so a failure left no trace at all), by every rank it
+# happened on.
+#
+# With more than one rank it must not be stepped over: the solve exchanges
+# halos and Allreduces in every RHS call, so a rank that throws leaves the
+# others waiting in a collective it never joins, and the MPI.Barrier after
+# the warm-up never completes: a hang with an empty error log (seen: a
+# 256-rank MHD run sat at "# Precompile warm-up" for an hour). The run is
+# aborted instead, with the error. A single rank continues uncompiled.
+function _warmup_failure!(err, label, rank, comm)
+    err === nothing && return nothing
+    e, bt = err
+    println(stderr, "\n # rank ", rank, ": ", label, " failed:\n",
+            sprint(showerror, e, bt; context = :limit => true))
+    flush(stderr)
+    if MPI.Comm_size(comm) > 1
+        println(stderr, " # rank ", rank, ": aborting all ranks (the others would wait forever in ",
+                "a collective of the solve). The same error would stop the run itself; to ",
+                "see it there, disable the warm-up: JEXPRESSO_PRECOMPILE_WARMUP=0 or ",
+                ":lprecompile_warmup => false.")
+        flush(stderr)
+        MPI.Abort(comm, 1)
+    end
+    rank == 0 && @warn string(label, " failed; continuing without it") exception = e
+    return nothing
+end
+
 """
     precompile_pass_enabled(inputs) -> Bool
 
@@ -226,6 +255,7 @@ function precompile_warmup_run!(inputs, params, u,
     dsgs_qn_snapshot   = copy(params.dsgs_qn)
     dsgs_qnm1_snapshot = copy(params.dsgs_qnm1)
     dsgs_qnm2_snapshot = copy(params.dsgs_qnm2)
+    dsgs_qhist_snapshot = [copy(a) for a in params.dsgs_qhist]   # qⁿ⁻³ … for :dsgs_bdf_order > 2
     dsgs_thist_snapshot = params.dsgs_thist[]
     # nhist counts the step-cadenced rotations and gates the startup hold
     # (rhs.jl, _dsgs_hold_steps). It was NOT restored, so the warm-up silently
@@ -258,6 +288,7 @@ function precompile_warmup_run!(inputs, params, u,
     # Silence all log output during the warm-up step. Also silences the
     # SciMLBase "Using arrays or dicts..." warning so it doesn't appear
     # twice (warm-up + real solve).
+    warmup_err = Ref{Any}(nothing)
     with_logger(NullLogger()) do
         try
             solve(warmup_prob,
@@ -268,12 +299,10 @@ function precompile_warmup_run!(inputs, params, u,
                   save_end = false,
                   adaptive = false)
         catch e
-            # Warm-up failure must not prevent the real run. Surface a
-            # one-line warning on rank 0 and continue uncompiled - the
-            # real solve will JIT on its first step as before.
-            rank == 0 && @warn "precompile warm-up failed; continuing without it" exception=e
+            warmup_err[] = (e, catch_backtrace())
         end
     end
+    _warmup_failure!(warmup_err[], "precompile warm-up", rank, comm)
 
     # Restore u and the qnm1/qnm2 history slots so the real solve sees
     # the same initial condition the caller passed in.
@@ -283,6 +312,7 @@ function precompile_warmup_run!(inputs, params, u,
     params.dsgs_qn   .= dsgs_qn_snapshot
     params.dsgs_qnm1 .= dsgs_qnm1_snapshot
     params.dsgs_qnm2 .= dsgs_qnm2_snapshot
+    foreach((a, b) -> (a .= b), params.dsgs_qhist, dsgs_qhist_snapshot)
     params.dsgs_thist[] = dsgs_thist_snapshot
 
     # The VTK write path is JIT-compiled on first use by the IC write in
@@ -377,6 +407,41 @@ restart_times(spec)         = flatten_times(spec)
 restart_due(t, period::Number, ::Nothing)       = period != 0.0 && rem(t, period) < 1e-3
 restart_due(t, _,              times::Vector{Float64}) = any(==(t), times)
 
+# Discrete totals Σ_K Σ_ijk ω_i ω_j ω_k J q of the :conservation_slots over all elements and ranks.
+function conservation_totals!(tot::Vector{Float64}, u, params)
+    _conservation_sum!(tot, u, params.inputs[:conservation_slots], params.mesh.connijk, params.ω, params.metrics.Je,
+                       Int(params.mesh.npoin), Int(params.mesh.nelem), Int(params.mesh.ngl))
+    MPI.Allreduce!(tot, MPI.SUM, get_mpi_comm())
+    return tot
+end
+
+function _conservation_sum!(tot::Vector{Float64}, u::AbstractVector{T}, slots::Vector{Int},
+                            connijk::AbstractArray{<:Integer,4}, ω::AbstractVector{T}, Je::AbstractArray{T},
+                            np::Int, nelem::Int, ngl::Int) where {T<:AbstractFloat}
+    nj = min(size(connijk, 3), ngl); nk = min(size(connijk, 4), ngl)
+    @inbounds for n in eachindex(slots)
+        off = (slots[n] - 1)*np
+        s = 0.0; c = 0.0                     # Neumaier-compensated sum: round-off of the sum stays O(eps)
+        for ie = 1:nelem, k = 1:nk, j = 1:nj, i = 1:ngl
+            x = Float64(ω[i]*(nj > 1 ? ω[j] : one(T))*(nk > 1 ? ω[k] : one(T))*Je[ie,i,j,k]*u[off + connijk[ie,i,j,k]])
+            t = s + x
+            c += abs(s) >= abs(x) ? (s - t) + x : (x - t) + s
+            s = t
+        end
+        tot[n] = s + c
+    end
+    return tot
+end
+
+function _conservation_write(io::IOStream, t::Real, n::Integer, tot::Vector{Float64})
+    @printf(io, "%.17e %d", t, n)
+    for x in tot
+        @printf(io, " %.17e", x)
+    end
+    println(io)
+    flush(io)
+end
+
 function time_loop!(inputs, params, u, args...)
 
     comm = get_mpi_comm()
@@ -453,14 +518,13 @@ function time_loop!(inputs, params, u, args...)
     # IC write must never interact with that. It also doubles as the JIT
     # warm-up of the write_output/write_vtk path.
     #
-    # File number: the slot of tinit in dosetimes (1 for a t=0 start). The
-    # diagnostic callback never fires at the initial time, so this slot is
-    # otherwise unused and the sequence is contiguous: iter_1 (IC), iter_2
-    # (first diagnostic hit), ...
+    # File number: the slot of tinit in dosetimes (iter_k is always dosetimes[k],
+    # which VTK restart relies on). When tinit is not in dosetimes the IC is
+    # iter_0; it used to be iter_1, overwritten by the first diagnostic.
     #
     # When skipped, say so and why — never silently.
     #------------------------------------------------------------------------
-    idx = something(findfirst(x -> x == inputs[:tinit], dosetimes), 1)
+    idx = something(findfirst(x -> x == inputs[:tinit], dosetimes), 0)
     if !lwrite_init
         println_rank(" # Skipping initial-condition write (restart run)"; msg_rank = rank)
     elseif get(inputs, :lwrite_initial, true) != true
@@ -696,7 +760,8 @@ function time_loop!(inputs, params, u, args...)
             # if inputs[:ladapt] == false
 
                 ad_lvl_max = MPI.Allreduce(maximum(prob.p.mesh.ad_lvl; init=0), MPI.MAX, comm)
-                dt         = Float32(inputs[:Δt]/amr_dt_divisor(inputs, ad_lvl_max))
+                dt         = Float32(_DT_NOW[] > 0.0 ? _DT_NOW[] : inputs[:Δt]/amr_dt_divisor(inputs, ad_lvl_max))
+                _DT_NOW[] > 0.0 && println_rank(@sprintf(" #  Δt (following CFL %.3g): %.6e", Float64(inputs[:cfl_dt]), _DT_NOW[]); msg_rank = rank)
                 computeCFL(integrator.p.mesh.npoin, integrator.p.qp.neqs,
                         integrator.p.mp, integrator.p.uaux[:,end], Float32(dt),
                         integrator.p.mesh.Δeffective_s,
@@ -1102,8 +1167,89 @@ function time_loop!(inputs, params, u, args...)
             DiscreteCallback(wall_watch_condition, wall_watch_affect!; save_positions=(false,false)) :
             nothing
 
+        # :conservation_every => n > 0: totals every n steps to <output_dir>/<:conservation_file>
+        # (rank 0; conservation.dat unless the case names it).
+        # The file is opened only after the warm-up step below, which calls this callback too.
+        ncons    = Int(inputs[:conservation_every])
+        cons_tot = zeros(Float64, length(inputs[:conservation_slots]))
+        cons_io  = Ref{Union{IOStream,Nothing}}(nothing)
+        function cons_affect!(integrator)
+            conservation_totals!(cons_tot, integrator.u, params)
+            (rank == 0 && cons_io[] !== nothing) && _conservation_write(cons_io[], integrator.t, integrator.iter, cons_tot)
+        end
+        cb_cons = ncons > 0 ?
+            DiscreteCallback((u, t, integrator) -> integrator.iter % ncons == 0, cons_affect!; save_positions = (false, false)) :
+            nothing
+
+        # :cfl_dt => CFL > 0: a step that follows the fastest wave. Every :cfl_dt_every steps (10), and once
+        # when the integration starts, Δt = CFL/r with r the largest (|u| + c_f)/Δx_i over all ranks and c_h/Δx_min
+        # (cfl_rate, soundSpeed.jl), set with set_proposed_dt! on the fixed-step integrator (as Trixi.jl's
+        # StepsizeCallback does): it shrinks at once and grows by at most :cfl_dt_growth (1.1) per update. The
+        # DynSGS reads that step (rhs.jl, _dt_now: its history gate, stencil and stability cap). Off by default.
+        cfl_target = Float64(get(inputs, :cfl_dt, 0.0))
+        _DT_NOW[]  = 0.0
+        cb_cfldt   = nothing
+        if cfl_target > 0.0
+            get(inputs, :ode_adaptive_solver, false) == true &&
+                error(" :cfl_dt sets the step of a fixed-step integration (:ode_adaptive_solver => false).")
+            ad_lvl_cfl = MPI.Allreduce(maximum(prob.p.mesh.ad_lvl; init=0), MPI.MAX, comm)
+            ad_lvl_cfl == 0 || error(" :cfl_dt is not implemented with AMR levels.")
+            ncfl    = max(Int(get(inputs, :cfl_dt_every, 10)), 1)
+            gcfl    = Float64(get(inputs, :cfl_dt_growth, 1.1))
+            # :cfl_dt_min: a step below it means a wave no plasma of the model has (a near vacuum under a
+            # strong field, or a blow-up the shrinking step only slows down): the run stops there, saying
+            # where, instead of crawling on (0: never)
+            dtmin   = Float64(get(inputs, :cfl_dt_min, 0.0))
+            Δnode_c = Ref{Any}(nothing)
+            function cfl_dt_affect!(integrator)
+                Δnode_c[] === nothing && (Δnode_c[] = nodal_length_scale(integrator.p.mesh, integrator.p.SD))
+                r = cfl_rate(integrator.p.mesh.npoin, integrator.p.qp.neqs, integrator.p.mp,
+                             integrator.p.uaux[:,end], integrator, integrator.p.SD, Δnode_c[])
+                dtn = (isfinite(r) && r > 0.0) ? cfl_target/r : Float64(inputs[:Δt])
+                dto = _DT_NOW[]
+                dto > 0.0 && (dtn = min(dtn, gcfl*dto))
+                if dtmin > 0.0 && !(dtn >= dtmin)
+                    msg = @sprintf(" # STOP at t = %.6g: the step that follows the CFL number %g is %.3e, below :cfl_dt_min = %.3e.",
+                                   integrator.t, cfl_target, dtn, dtmin)
+                    if positivity_is_mhd(integrator.p, Int(integrator.p.qp.neqs))
+                        fn  = fastest_node_mhd(integrator.p.mesh.npoin, integrator, Δnode_c[])
+                        msg *= @sprintf("\n #   The fastest wave is at (x, y) = (%.4g, %.4g), rank %d: |u| = %.4e, c_f = %.4e, ρ = %.4e, |B| = %.4e.",
+                                        fn[6], fn[7], Int(fn[9]), fn[2], fn[3], fn[4], fn[5])
+                    end
+                    msg *= "\n #   The snapshots written so far are kept; a restart from one of them can lower :cfl_dt_min (0: no limit)."
+                    println_rank(msg; msg_rank = MPI.Comm_rank(get_mpi_comm()))
+                    terminate!(integrator)
+                    return nothing
+                end
+                _DT_NOW[] = dtn
+                set_proposed_dt!(integrator, dtn)
+                u_modified!(integrator, false)
+            end
+            cb_cfldt = DiscreteCallback((u, t, integrator) -> integrator.iter % ncfl == 0, cfl_dt_affect!;
+                                      initialize = (c, u, t, integrator) -> cfl_dt_affect!(integrator),
+                                      save_positions = (false, false))
+        end
+
+        # :dsgs_stages — the right-hand side is told where every step starts (rhs.jl,
+        # _visc_lag_step!): the stage times alone do not say, since a step is shortened to land on
+        # an output time. Nothing is added to the callback set unless the option is on.
+        cb_visclag = nothing
+        if get(inputs, :dsgs_stages, nothing) !== nothing && get(inputs, :lvisc, false) == true
+            OrdinaryDiffEq.isfsal(inputs[:ode_solver]) &&
+                error(" :dsgs_stages needs a Runge-Kutta scheme that evaluates the right-hand side at the start of every step (", nameof(typeof(inputs[:ode_solver])), " reuses the last stage of the step before).")
+            get(inputs, :ode_adaptive_solver, false) == true &&
+                error(" :dsgs_stages needs a fixed time step (:ode_adaptive_solver => false).")
+            cb_visclag = DiscreteCallback((u, t, integrator) -> true,
+                                          integrator -> (_visc_lag_step!(integrator.p, integrator.t); u_modified!(integrator, false));
+                                          initialize = (c, u, t, integrator) -> _visc_lag_step!(integrator.p, t),
+                                          save_positions = (false, false))
+        end
+
         _cbs = Any[cb, cb_restart, cb_les_stat, cb_les_online]
         lfilter                               && pushfirst!(_cbs, cb_filter)
+        cb_visclag !== nothing                 && pushfirst!(_cbs, cb_visclag)
+        # (first: the step that the next one takes is set before :dsgs_stages stamps its start)
+        cb_cfldt !== nothing                   && pushfirst!(_cbs, cb_cfldt)
         cb_pod !== nothing                     && push!(_cbs, cb_pod)
         qn_prof_dt > 0                         && push!(_cbs, cb_qn_prof)
         lcrash_guard                           && push!(_cbs, cb_guard)
@@ -1112,6 +1258,7 @@ function time_loop!(inputs, params, u, args...)
         cb_heartbeat !== nothing               && push!(_cbs, cb_heartbeat)
         cb_cfl !== nothing                     && push!(_cbs, cb_cfl)
         cb_ww !== nothing                      && push!(_cbs, cb_ww)
+        cb_cons !== nothing                    && push!(_cbs, cb_cons)
         callbacks_main = CallbackSet(_cbs...)
 
         # The `saveat` grid is built ONCE and shared by the pre-compilation
@@ -1152,119 +1299,9 @@ function time_loop!(inputs, params, u, args...)
             Float64(inputs[:tend])
         end
 
-        #
-        # Skipped entirely under the pre-compilation pass: that pass compiles
-        # the identical prob/callbacks_main specialisation and, unlike this
-        # warm-up, keeps the step instead of restoring the IC.
-        if !_precompile_pass && precompile_warmup_enabled(inputs)
-            rank == 0 && (print(YELLOW_FG(" # Integrator warm-up with real callbacks (PATIENCE: ONLY DONE ON 1st RUN!) ......... ")); flush(stdout))
-            _t_wm = time_ns()
-            u_snap    = copy(u)
-            qnm1_snap = copy(params.qp.qnm1)
-            qnm2_snap = copy(params.qp.qnm2)
-            dsgs_qn_snap   = copy(params.dsgs_qn)
-            dsgs_qnm1_snap = copy(params.dsgs_qnm1)
-            dsgs_qnm2_snap = copy(params.dsgs_qnm2)
-            dsgs_thist_snap = params.dsgs_thist[]
-            # The output and restart callbacks are off for this step
-            # (in_warmup). If another callback ends up writing during the
-            # warmup, redirect that output to a per-rank tempdir.
-            # When `inputs` is a NamedTuple (rare; user_inputs flag
-            # :use_named_tuples) we can't mutate it — that's fine, only
-            # a few cases hit the affect!() inside this single step,
-            # and the temp redirect is best-effort anyway.
-            warm_outdir  = mktempdir(; prefix = "jexpresso_intwarmup_")
-            saved_outdir = inputs isa Dict ? inputs[:output_dir] : nothing
-            inputs isa Dict && (inputs[:output_dir] = warm_outdir)
-            t0_w = params.tspan[1]
-            Δt_w = Float32(inputs[:Δt])
-            # PERF: build the warmup problem with `remake(prob, …)` so it
-            # has the IDENTICAL Julia type as `prob` — same `tspan`
-            # container type (Vector vs Tuple was the previous mismatch),
-            # same `u0` field type, same params type. SciML specialises
-            # the integrator on the prob type + kwarg types, so any
-            # type-level difference (even Vector vs Tuple for tspan) makes
-            # the real solve recompile from scratch despite the warmup.
-            warmup_prob = remake(prob; tspan = [t0_w, t0_w + Δt_w])
-            # PERF: kwargs also match the real `solve(...)` exactly. The
-            # only deviation is `tstops = [t0_w + Δt_w]` (just one point)
-            # to keep the warmup cheap.
-            warm_saveat = range(t0_w, t0_w + Δt_w, length = inputs[:ndiagnostics_outputs])
-            in_warmup[] = true
-            with_logger(NullLogger()) do
-                try
-                    solve(warmup_prob,
-                          inputs[:ode_solver], dt = dt,
-                          callback = callbacks_main,
-                          tstops = [t0_w + Δt_w],
-                          save_everystep = false,
-                          adaptive = inputs[:ode_adaptive_solver],
-                          saveat = warm_saveat,
-                          internalnorm = mpi_internalnorm)
-                catch e
-                    rank == 0 && @warn "integrator warm-up failed; continuing without it" exception=e
-                end
-            end
-            in_warmup[] = false
-            u .= u_snap
-            params.qp.qnm1 .= qnm1_snap
-            params.qp.qnm2 .= qnm2_snap
-            params.dsgs_qn   .= dsgs_qn_snap
-            params.dsgs_qnm1 .= dsgs_qnm1_snap
-            params.dsgs_qnm2 .= dsgs_qnm2_snap
-            params.dsgs_thist[] = dsgs_thist_snap
-            inputs isa Dict && saved_outdir !== nothing && (inputs[:output_dir] = saved_outdir)
-            try; rm(warm_outdir; recursive = true, force = true); catch; end
-            # Reset the heartbeat counter and its wall clock so the real
-            # solve gets its own first-5-steps detail and its own timing
-            # baseline (the warmup just consumed one step's worth of both).
-            reset_heartbeat!()
-            MPI.Barrier(comm)
-            # Say when the warm-up is over. Without this the run prints
-            # nothing between the "PATIENCE" line above and the first
-            # diagnostic output — the step heartbeat is off by default — so
-            # a long first step, a many-rank JIT or simply a small Δt makes a
-            # perfectly healthy solve look hung.
-            if rank == 0
-                print(YELLOW_FG(@sprintf("DONE (%.2f s)\n", (time_ns() - _t_wm) / 1e9)))
-                @printf(" # Time loop running: next output at t = %.6g (%d steps of Δt = %g). Per-step progress: JEXPRESSO_STEP_HEARTBEAT=1\n",
-                        _next_out_t, max(1, ceil(Int, (_next_out_t - params.tspan[1])/Float64(inputs[:Δt]))), Float64(inputs[:Δt]))
-                flush(stdout)
-            end
-        end
-
-        #
-        # POD: the first snapshot, taken HERE rather than in the callback,
-        # because a callback only runs after a step and the initial condition is
-        # part of the sample. After the warm-up, and after a reset, because the
-        # warm-up above runs a throw-away step with the REAL callback set — so
-        # without the reset the first snapshot would be the warm-up's and the
-        # sampling clock would already have advanced an interval.
-        #
-        # `pod_due` is what decides whether the initial time is sampled at all:
-        # a deck whose POD window starts later than :tinit — to leave a transient
-        # out of the decomposition — is not due yet and records nothing.
-        #
-        if pod_rec !== nothing
-            pod_reset!(pod_rec)
-            pod_due(pod_rec, inputs[:tinit], inputs[:Δt]) &&
-                pod_record_flat!(pod_rec, u, inputs[:tinit], params)
-        end
-
-        if alloc_summary_enabled(inputs)
-            rank == 0 && println(" # Simulation timing and allocations (steady state; compile warm-up excluded):")
-        end
-
-        # Silence SciMLBase's per-call "Using arrays or dicts to store
-        # parameters of different types can hurt performance" warning on
-        # non-root ranks - the warning is identical from every rank so
-        # printing it nparts times is pure noise.  Root rank still sees
-        # the warning once, which is the right amount.
-        solve_logger = rank == 0 ? current_logger() : NullLogger()
-
         # Instability check that is COLLECTIVE. OrdinaryDiffEq's default
         # unstable_check is rank-local: a rank whose state goes non-finite
-        # aborts its own solve (its warning silenced by the NullLogger above)
+        # aborts its own solve (its warning silenced by the NullLogger below)
         # and proceeds to the barrier below, while every other rank keeps
         # integrating and blocks forever in the next halo exchange — the run
         # looks hung right after its last output. Every rank now reports its
@@ -1311,6 +1348,157 @@ function time_loop!(inputs, params, u, args...)
             end
             return MPI.Allreduce(bad, MPI.LOR, comm)
         end
+
+        #
+        # Skipped entirely under the pre-compilation pass: that pass compiles
+        # the identical prob/callbacks_main specialisation and, unlike this
+        # warm-up, keeps the step instead of restoring the IC.
+        if !_precompile_pass && precompile_warmup_enabled(inputs)
+            rank == 0 && (print(YELLOW_FG(" # Integrator warm-up with real callbacks (PATIENCE: ONLY DONE ON 1st RUN!) ......... ")); flush(stdout))
+            _t_wm = time_ns()
+            u_snap    = copy(u)
+            qnm1_snap = copy(params.qp.qnm1)
+            qnm2_snap = copy(params.qp.qnm2)
+            dsgs_qn_snap   = copy(params.dsgs_qn)
+            dsgs_qnm1_snap = copy(params.dsgs_qnm1)
+            dsgs_qnm2_snap = copy(params.dsgs_qnm2)
+            dsgs_qhist_snap = [copy(a) for a in params.dsgs_qhist]
+            dsgs_thist_snap = params.dsgs_thist[]
+            dsgs_nhist_snap = params.dsgs_nhist[]
+            # The output and restart callbacks are off for this step
+            # (in_warmup). If another callback ends up writing during the
+            # warmup, redirect that output to a per-rank tempdir.
+            # When `inputs` is a NamedTuple (rare; user_inputs flag
+            # :use_named_tuples) we can't mutate it — that's fine, only
+            # a few cases hit the affect!() inside this single step,
+            # and the temp redirect is best-effort anyway.
+            warm_outdir  = mktempdir(; prefix = "jexpresso_intwarmup_")
+            saved_outdir = inputs isa Dict ? inputs[:output_dir] : nothing
+            inputs isa Dict && (inputs[:output_dir] = warm_outdir)
+            t0_w = params.tspan[1]
+            Δt_w = Float32(inputs[:Δt])
+            # PERF: build the warmup problem with `remake(prob, …)` so it
+            # has the IDENTICAL Julia type as `prob` — same `tspan`
+            # container type (Vector vs Tuple was the previous mismatch),
+            # same `u0` field type, same params type. SciML specialises
+            # the integrator on the prob type + kwarg types, so any
+            # type-level difference (even Vector vs Tuple for tspan) makes
+            # the real solve recompile from scratch despite the warmup.
+            warmup_prob = remake(prob; tspan = [t0_w, t0_w + Δt_w])
+            # PERF: kwargs also match the real `solve(...)` exactly. The
+            # only deviation is `tstops = [t0_w + Δt_w]` (just one point)
+            # to keep the warmup cheap.
+            warm_saveat = range(t0_w, t0_w + Δt_w, length = inputs[:ndiagnostics_outputs])
+            in_warmup[] = true
+            # COUPLED RUNS: the warm-up step must not talk to Alya. Alya posts
+            # exactly one receive per step of its own time loop, so an exchange
+            # fired here is one message more than it will ever receive: every
+            # later step then reaches Alya one step late, and the run's last
+            # send has no receive at all — dropped while it is small enough to
+            # go eagerly, a hang in Waitall (Alya already in its final barrier)
+            # once it is not. The callback stays in the set, so the integrator
+            # is still specialised on the real CallbackSet type.
+            is_coupled && coupling !== nothing && (coupling.exchange_enabled = false)
+            warm_err = Ref{Any}(nothing)
+            with_logger(NullLogger()) do
+                try
+                    solve(warmup_prob,
+                          inputs[:ode_solver], dt = dt,
+                          callback = callbacks_main,
+                          tstops = [t0_w + Δt_w],
+                          save_everystep = false,
+                          adaptive = inputs[:ode_adaptive_solver],
+                          unstable_check = mpi_unstable_check,   # same type as the real solve: no recompile
+                          saveat = warm_saveat,
+                          internalnorm = mpi_internalnorm)
+                catch e
+                    warm_err[] = (e, catch_backtrace())
+                end
+            end
+            in_warmup[] = false
+            _warmup_failure!(warm_err[], "integrator warm-up", rank, comm)
+            is_coupled && coupling !== nothing && (coupling.exchange_enabled = true)
+            u .= u_snap
+            params.qp.qnm1 .= qnm1_snap
+            params.qp.qnm2 .= qnm2_snap
+            params.dsgs_qn   .= dsgs_qn_snap
+            params.dsgs_qnm1 .= dsgs_qnm1_snap
+            params.dsgs_qnm2 .= dsgs_qnm2_snap
+            foreach((a, b) -> (a .= b), params.dsgs_qhist, dsgs_qhist_snap)
+            params.dsgs_thist[] = dsgs_thist_snap
+            params.dsgs_nhist[] = dsgs_nhist_snap
+            inputs isa Dict && saved_outdir !== nothing && (inputs[:output_dir] = saved_outdir)
+            try; rm(warm_outdir; recursive = true, force = true); catch; end
+            # Reset the heartbeat counter and its wall clock so the real
+            # solve gets its own first-5-steps detail and its own timing
+            # baseline (the warmup just consumed one step's worth of both).
+            reset_heartbeat!()
+            MPI.Barrier(comm)
+            # Say when the warm-up is over. Without this the run prints
+            # nothing between the "PATIENCE" line above and the first
+            # diagnostic output — the step heartbeat is off by default — so
+            # a long first step, a many-rank JIT or simply a small Δt makes a
+            # perfectly healthy solve look hung.
+            if rank == 0
+                print(YELLOW_FG(@sprintf("DONE (%.2f s)\n", (time_ns() - _t_wm) / 1e9)))
+                # State the heartbeat as it IS: the old fixed text ":lstep_heartbeat => true"
+                # was read as "the heartbeat is on" by decks that had it off.
+                # (:cfl_dt: the step that the warm-up's first update chose, which the run starts from)
+                _dt_msg = _DT_NOW[] > 0.0 ? _DT_NOW[] : Float64(inputs[:Δt])
+                @printf(" # Time loop running: next output at t = %.6g (%d steps of Δt = %g%s). %s\n",
+                        _next_out_t, max(1, ceil(Int, (_next_out_t - params.tspan[1])/_dt_msg)), _dt_msg,
+                        _DT_NOW[] > 0.0 ? @sprintf(", following the CFL number %g", cfl_target) : "",
+                        cb_heartbeat === nothing ?
+                            "Step heartbeat OFF: nothing is printed until then (set :lstep_heartbeat => true for a line every 100 steps)" :
+                            "Step heartbeat ON: a line at steps 1-5, then every 100 steps")
+                flush(stdout)
+            end
+        end
+
+        #
+        # POD: the first snapshot, taken HERE rather than in the callback,
+        # because a callback only runs after a step and the initial condition is
+        # part of the sample. After the warm-up, and after a reset, because the
+        # warm-up above runs a throw-away step with the REAL callback set — so
+        # without the reset the first snapshot would be the warm-up's and the
+        # sampling clock would already have advanced an interval.
+        #
+        # `pod_due` is what decides whether the initial time is sampled at all:
+        # a deck whose POD window starts later than :tinit — to leave a transient
+        # out of the decomposition — is not due yet and records nothing.
+        #
+        if pod_rec !== nothing
+            pod_reset!(pod_rec)
+            pod_due(pod_rec, inputs[:tinit], inputs[:Δt]) &&
+                pod_record_flat!(pod_rec, u, inputs[:tinit], params)
+        end
+
+        if ncons > 0
+            conservation_totals!(cons_tot, u, params)
+            if rank == 0
+                cname = inputs[:conservation_file] isa Function ? string(inputs[:conservation_file](inputs)) :
+                                                                   string(inputs[:conservation_file])
+                cons_io[] = open(joinpath(inputs[:output_dir], cname), "w")
+                println(cons_io[], "# t step ", join(string.(params.qp.qvars[inputs[:conservation_slots]]), " "))
+                println(cons_io[], "# totals sum_K sum_ij w_i w_j J_ij q_ij over all elements and ranks (= sum_I M_I q_I)")
+                _conservation_write(cons_io[], params.tspan[1], 0, cons_tot)
+            end
+        end
+
+        if alloc_summary_enabled(inputs)
+            rank == 0 && println(" # Simulation timing and allocations (steady state; compile warm-up excluded):")
+        end
+
+        # Silence SciMLBase's per-call "Using arrays or dicts to store
+        # parameters of different types can hurt performance" warning on
+        # non-root ranks - the warning is identical from every rank so
+        # printing it nparts times is pure noise.  Root rank still sees
+        # the warning once, which is the right amount.
+        solve_logger = rank == 0 ? current_logger() : NullLogger()
+
+        # The DSGS running maxima (SGS.jl, _DSGS_RUN_STATS) cover this solve
+        # only: not the warm-up step, nor an earlier run of the same session.
+        dsgs_run_stats_reset!()
 
         # The production solve, as ONE call. `solve(prob, alg; kw...)` is by
         # definition `solve!(init(prob, alg; kw...))`, which is what the
@@ -1461,6 +1649,26 @@ function time_loop!(inputs, params, u, args...)
                     solve!(integrator)
                 end
             end
+        end
+        cons_io[] === nothing || close(cons_io[])
+        _DT_NOW[] = 0.0     # (:cfl_dt: a later run of the same session starts from its own Δt)
+
+        # What DSGS did over the whole run (recorded by the DSGS_MHD kernels):
+        # the largest normalized residual before the cutoff, and the largest
+        # coefficient. μ = 0 with r below :dsgs_cutoff means the cutoff, not
+        # the residual, kept the model off.
+        if get(inputs, :lvisc, false) == true && params.VT == DSGS_MHD()
+            st = dsgs_run_stats(comm)
+            rank == 0 && @printf(" # DSGS over the run: max normalized residual r = %.3e (cutoff %.1e), max μ = %.3e\n",
+                                 st[1], Float64(get(inputs, :dsgs_cutoff, 0.0)), st[2])
+        end
+
+        # One exchange per step is the whole contract with Alya, which receives
+        # exactly its own step count ("Steps:" in its startup output). A
+        # different number here means the two time loops disagree.
+        if is_coupled && coupling !== nothing && rank == 0
+            println(" # Coupling: ", coupling.nexchange, " exchanges sent to Alya")
+            flush(stdout)
         end
 
         # End-of-simulation per-function timing & allocation summary.

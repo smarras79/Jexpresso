@@ -9,6 +9,12 @@ LocalPreferences.toml
 *.code-workspace
 jexpresso_mpi_stack.txt
 
+# Alya proxy: the binary AlyaProxy/compilef90.sh builds is linked against the
+# local MPI, so it is never shared; the coupled run writes its VTS files into
+# the directory it is launched from.
+AlyaProxy/Alya.x
+alya_grid_*.vts
+
 # meshes/ is the link to the Jexpresso/JexpressoMeshes repository — local to
 # each developer, never part of this repository. It therefore does not exist
 # on a CI runner: a case that CI runs must keep its mesh inside this repo,
@@ -35,6 +41,17 @@ logs/
 # to append instead), so tracking them makes every run dirty the tree.
 problems/*/smoothVortex/errors/
 problems/*/smoothVortex/errors.prev/
+# ... and of the Alfvén-wave sweeps (tools/alfven_wave_scan.sh; AW_KEEP=1 appends)
+problems/*/alfvenWaveBabbarRanocha2026/errors/
+__pycache__/
+
+# written by tools/lk10_report.sh (problems/MHD/fluxEmergenceLeake2010): a diagnostic report to send, and its tables
+lk10_report_*.txt
+lk10_report_files/
+
+# per-level copies of a case and the job scripts made by tools/mhd_submit_levels.sh
+problems/MHD/*_lvl[0-9]*/
+slurm_mhd/
 
 # Written by the 1-rank run of test/hevi/test_rank_independence.jl and read by
 # the multi-rank run that compares against it. Regenerated, and machine- and

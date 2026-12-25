@@ -43,10 +43,22 @@
 #
 # SV_CUTOFF=<x> and SV_HOLD=<n> pass the DynSGS smoothness cutoff and the
 # startup hold (the number of steps at the beginning of a run over which the
-# viscosity is held off, default 2) down to the deck. Either one makes the run
-# a different experiment, so its records are tagged dsgs_cut / dsgs_hold and
-# appear as their own curve beside the default DynSGS one instead of
+# viscosity is held off, default 2) down to the deck. The MHD deck runs the
+# cutoff 1e-3 by default and the Euler one none; a cutoff other than the
+# deck's, or another hold, makes the run a different experiment, so its records
+# are tagged dsgs_nocut (SV_CUTOFF=0 on the MHD vortex), dsgs_cut or dsgs_hold
+# and appear as their own curve beside the default DynSGS one instead of
 # overwriting it.
+#
+# SV_BDF=<k> is the order of the backward difference the DynSGS residual
+# sensor takes the time derivative with (:dsgs_bdf_order, default 2). The
+# sensor's floor on a smooth, resolved solution is the truncation error of
+# that difference, -dt^k/(k+1) d^(k+1)q/dt^(k+1), so nu ~ h^2 dt^k; with BDF2
+# that caps DynSGS near order 4 from N = 5 on. Its records are the BDF2 tag
+# plus "_bdf<k>" (dsgs_nocut_bdf5), a curve of their own:
+#
+#   SV_KEEP=1 SV_VISC=dsgs SV_CUTOFF=0 SV_BDF=5 SV_NP=1 SV_JOBS=4 \
+#       SV_NOPS="4 5 6 7" tools/smooth_vortex_mpi_scan.sh
 #
 # THE ERROR STORE IS CLEARED FIRST (SV_KEEP=1 to add to it instead): every run
 # redraws the figures from the whole store, so a leftover sweep would appear
@@ -65,6 +77,9 @@ if [ "${SV_PREFIX:-}" != "" ]; then PFX=$SV_PREFIX
 elif [ "$EQNS" = "CompEuler" ];  then PFX=EV
 else                                  PFX=SV
 fi
+# The cutoff each deck runs by default (SV_CUTOFF_DEFAULT in the MHD deck; the
+# Euler deck has none), whose records are plain "dsgs". Keep in step with them.
+case "$EQNS" in MHD) CUT_DEFAULT=1e-3 ;; *) CUT_DEFAULT=0 ;; esac
 
 NOPS=${SV_NOPS:-"1 2 3 4"}
 NELX=${SV_NELX:-"4 8 16 32"}
@@ -73,7 +88,21 @@ NP=${SV_NP:-4}
 JOBS=${SV_JOBS:-1}
 SOLVER=${SV_SOLVER:-ck54}
 TEND=${SV_TEND:-1.0}
-JULIA=${JULIA:-julia}
+# JULIA: as given, or else the first that starts of the macOS app's julia and
+# the julia on the PATH. On a Mac the one on the PATH can be a juliaup launcher
+# with no default channel, which fails every call ("failed to figure out which
+# juliaup channel to use"). Whichever it is, the runs then call the binary
+# itself, not a launcher in front of it: several launchers started at once can
+# also fail on juliaup's lock.
+if [ -z "${JULIA:-}" ]; then
+    for j in /Applications/Julia-1.11.app/Contents/Resources/julia/bin/julia "$(command -v julia 2>/dev/null)"; do
+        [ -n "$j" ] && "$j" --version >/dev/null 2>&1 && { JULIA=$j; break; }
+    done
+fi
+JULIA_IN=${JULIA:-julia}
+JULIA=$("$JULIA_IN" --startup-file=no -e 'print(joinpath(Sys.BINDIR, Base.julia_exename()))' 2>/dev/null) || {
+    echo "=== $JULIA_IN does not start: set JULIA=/path/to/julia (or run 'juliaup default 1.11')"; exit 1; }
+export JULIA
 MPIEXEC=${MPIEXEC:-mpiexec}
 PLOT_NOPS=${SV_PLOT_NOPS:-}
 # The box WIDTH. The default 20 is [-10,10]^2, the box Dao & Nazarov run this
@@ -89,7 +118,7 @@ if [ "${SV_DT:-}" = "auto" ] || [ "${SV_DT:-}" = "percase" ]; then
     # Δt PER CASE, from the deck's own CFL rule (DT_REF*64/(nelx*nop)): the
     # step is refined WITH the mesh instead of being held fixed for the whole
     # sweep. That is the study to run when the residual viscosity is on: nu
-    # is C_R h^2 R, and at a fixed step R stops falling once it reaches the
+    # is C_1 h^2 R, and at a fixed step R stops falling once it reaches the
     # time-discretization error, so nu stalls and every RV curve eventually
     # bends to slope h^2. A step that shrinks with h keeps that floor falling.
     DT=percase
@@ -136,7 +165,7 @@ if [ "$NP" -gt 1 ] && [ "${SV_SKIP_LAUNCHER_CHECK:-0}" != "1" ]; then
 fi
 
 echo "=== $CASE: nops [$NOPS] x nelx [$NELX] x [$VISCS] on the [-$(awk -v l="$LBOX" 'BEGIN{printf "%g", l/2}'), $(awk -v l="$LBOX" 'BEGIN{printf "%g", l/2}')]^2 box"
-echo "=== $NP rank(s) per case, $JOBS case(s) at a time, dt = $([ "$DT" = percase ] && echo "per case (the deck's CFL rule)" || echo "$DT"), solver $SOLVER, tend $TEND"
+echo "=== $NP rank(s) per case, $JOBS case(s) at a time, dt = $([ "$DT" = percase ] && echo "per case (the deck's CFL rule)" || echo "$DT"), solver $SOLVER, tend $TEND, sensor BDF${SV_BDF:-2}"
 
 run_one() {   # $1 visc  $2 nop  $3 nelx
     log="logs/${CNAME}_${1}_nop$2_nelx$3.log"
@@ -147,7 +176,7 @@ run_one() {   # $1 visc  $2 nop  $3 nelx
     # clock, costs only the cases that were in flight, not the whole run.
     if [ "${SV_KEEP:-0}" = "1" ] && [ "${SV_REDO:-0}" != "1" ]; then
         _e=$(err_file "$2" "$3" "$(_tag_of "$1")")
-        if [ -f "$_e" ]; then
+        if _have_record "$_e" "$1"; then
             echo "--- have visc $1, nop $2, ${3}x${3} already: $(tail -n 1 "$_e")"
             return 0
         fi
@@ -162,6 +191,7 @@ run_one() {   # $1 visc  $2 nop  $3 nelx
         JEXPRESSO_${PFX}_L="$LBOX" \
         ${SV_CUTOFF:+JEXPRESSO_${PFX}_CUTOFF="$SV_CUTOFF"} \
         ${SV_HOLD:+JEXPRESSO_${PFX}_HOLD="$SV_HOLD"} \
+        ${SV_BDF:+JEXPRESSO_${PFX}_BDF="$SV_BDF"} \
         ${PLOT_NOPS:+JEXPRESSO_${PFX}_PLOT_NOPS="$PLOT_NOPS"} \
         $launcher "$JULIA" --project=. src/Jexpresso.jl "$EQNS" "$CNAME" \
         > "$log" 2>&1
@@ -183,15 +213,38 @@ run_one() {   # $1 visc  $2 nop  $3 nelx
 # Where a case stores its error. The Euler deck tags the record with the vortex
 # strength (nop4_nelx8_b1_dsgs.dat), the MHD deck does not (nop4_nelx8_dsgs.dat),
 # so match either and report the plain name when nothing is there yet.
-# What the deck will call this run's record: a run with the smoothness cutoff
-# on is its own experiment and stores its own curve (SV_CUTOFF > 0), and so is
-# one with a startup hold other than the default 2 steps (SV_HOLD). The order
-# of the tests here MUST match _sv_tag in the deck's user_plot.jl, or the
-# resume check below looks for a file the run will not write.
+# What the deck will call this run's record: a run with a smoothness cutoff
+# other than the deck's is its own experiment and stores its own curve
+# (dsgs_nocut without one, dsgs_cut with another value), and so is one with a
+# startup hold other than the default 2 steps (SV_HOLD). The order of the tests
+# here MUST match _sv_tag in the deck's user_plot.jl, or the resume check below
+# looks for a file the run will not write.
 _tag_of() {
     [ "$1" = none ] && { echo galerkin; return 0; }
-    case "${SV_CUTOFF:-0}" in 0|0.0|"") ;; *) echo dsgs_cut; return 0 ;; esac
+    echo "$(_base_tag_of)$(_bdf_suffix)"
+}
+_base_tag_of() {
+    case $(awk -v c="${SV_CUTOFF:-$CUT_DEFAULT}" -v d="$CUT_DEFAULT" \
+               'BEGIN { c += 0; d += 0; print (c == d ? "deck" : (c == 0 ? "nocut" : "cut")) }') in
+        nocut) echo dsgs_nocut; return 0 ;;
+        cut)   echo dsgs_cut;   return 0 ;;
+    esac
     case "${SV_HOLD:-2}" in 2|"") echo dsgs ;; *) echo dsgs_hold ;; esac
+}
+# A sensor with a backward difference of order k != 2 (SV_BDF) adds "_bdf<k>"
+# to the DynSGS tag, as _conv_bdf_suffix does in the decks' plotting code.
+_bdf_suffix() { case "${SV_BDF:-2}" in 2|"") ;; *) printf '_bdf%s' "$SV_BDF" ;; esac; }
+
+# Does the stored record answer for this case? A Galerkin one does; a DynSGS one
+# only if it was run with the cutoff asked for now, which its tag alone does not
+# say: before the records carried their cutoff (a cutoff= key, 20 Oct 2026) the
+# MHD deck ran without it and called that run "dsgs", the name its run with the
+# cutoff has now. A record without the key is therefore run again.
+_have_record() {   # $1 record file, $2 visc
+    [ -f "$1" ] || return 1
+    [ "$2" = none ] && return 0
+    _rc=$(sed -n 's/.* cutoff=\([^ ]*\).*/\1/p' "$1" | head -n 1)
+    [ -n "$_rc" ] && awk -v a="$_rc" -v b="${SV_CUTOFF:-$CUT_DEFAULT}" 'BEGIN { exit !(a + 0 == b + 0) }'
 }
 
 err_file() {
@@ -238,7 +291,7 @@ for V in $VISCS; do
 done
 echo "=== $n_have of $n_want cases stored an error"
 echo "=== done. The figures of the last run hold the whole sweep:"
-echo "    \$PWD/output/$CASE/output/convergence_{dsgs,galerkin}[_<subset>]-it<n>.png"
+echo "    \$PWD/output/$CASE/output/convergence[_nop<subset>][_L1|_L2|_Linf]-it<n>.png"
 echo "    (a case writes them only when it REACHES ITS FINAL TIME, so nothing"
 echo "     appears until the first case completes; watch logs/sv_*.log meanwhile)"
 echo "    (replot any subset without rerunning:"

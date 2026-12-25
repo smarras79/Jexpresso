@@ -25,7 +25,7 @@ function user_inputs()
         #---------------------------------------------------------------------------
         :lvisc                => true,
         :visc_model           => DSGS(),  # residual-based; cleaner than SMAG + modal filter (no spurious cloud aloft)
-        :dsgs_CR              => 0.1,     # residual coefficient; the default 1 damped the plume out (12x12x16)
+        :dsgs_C1              => 0.1,     # residual coefficient; the default 1 damped the plume out (12x12x16)
         :μ                    => [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],   # as BOMEX
         :lmoist               => true,   # activates SAM microphysics + RT flux injection
         :lprecip              => true,   # deep convection can produce ice and precipitation

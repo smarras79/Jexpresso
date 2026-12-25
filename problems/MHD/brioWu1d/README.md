@@ -66,8 +66,10 @@ back to the generic panels of the 1D plotter.
 
 ### Comparing polynomial orders, and the convergence history
 
-At the final time a run stores its density profile in
-`curves/nop<N>_dof<M>_<form>.dat` in this case directory, and the figures are
+At the final time a run stores its density profile and its DynSGS
+coefficient $\nu$ in `curves/nop<N>_dof<M>_<form>.dat` in this case directory
+(`curves/<store>/` when `JEXPRESSO_BW_STORE` names one: the scan keeps one per
+$C_{min}$, `curves/Cmin0.06/`, `curves/Cmin0.03/`, …), and the figures are
 drawn from **every** curve stored there whose `<form>` — the coefficient form
 and the length-scale convention, the two things that make one run a different
 method from another — matches the run drawing them. A sweep over orders and
@@ -75,20 +77,38 @@ resolutions therefore builds the whole comparison and each run replaces only
 its own (order, DOFs) point:
 
 ```bash
-tools/brio_wu_order_scan.sh          # orders 4-7 at 150, 300, 600, 1200 DOFs
+BW_JOBS=4 tools/brio_wu_order_scan.sh                    # orders 4-7 at 600 and 1200 DOFs, C_min = 0.06
+BW_JOBS=4 BW_DOFS=600 tools/brio_wu_order_scan.sh        # the paper's 600 DOFs alone
+BW_DOFS="150 300 600 1200" tools/brio_wu_order_scan.sh   # also 150 and 300: the convergence figure
+JULIA=/path/to/julia tools/brio_wu_order_scan.sh         # default: the macOS app's julia, else the PATH's
+julia --project=. tools/brio_wu_plot.jl --store=Cmin0.06 # the figures again, from the store alone
 ```
 
-**The scan clears the store before it starts** (`BW_KEEP=1` to accumulate
-instead, to finish a partial sweep). Since the figure is redrawn from the
-whole store at every run, a leftover sweep would otherwise appear on the
-comparison from its very first run — with orders that this comparison has not
-computed yet. A run that finds curves of another method in the store says so
-on stdout and leaves them off the figure.
+**Every value of `BW_CMIN` is a sweep of its own**: its runs store their
+curves in `curves/Cmin<C_min>/`, and when the last of them is done the scan
+draws every figure of that sweep in
+`output/MHD/brioWu1d/output/Cmin<C_min>/`. With `BW_HSCALE` or `BW_NODAL`
+set, both names carry it too (`Cmin0.06_nop`), so different methods never
+share a figure. `BW_JOBS=n` runs up to $n$ orders at once, one Julia session
+per order (each compiles the case once, then runs its resolutions); the log
+of order $N$ goes to `output/MHD/brioWu1d/scan-Cmin<C_min>-nop<N>.log`.
+
+**Each sweep starts from an empty store**: the curves and the figures of the
+same $C_{min}$ from an earlier sweep are deleted first (`BW_KEEP=1` keeps
+them, to finish a partial sweep), so a leftover curve can never appear on
+the comparison. Inside a sweep the runs only store their curves
+(`JEXPRESSO_BW_DRAWSTORE=0`); a run started by hand redraws the comparison
+from the whole store itself, and says so when the store holds curves of
+another method, which it leaves off the figure.
 
 | figure | contents |
 |---|---|
+| `rho_By_dof<M>-it<n>.svg` | **the comparison figure, one per resolution**, in the layout of the Brio–Wu figure of Dao, Nazarov & Tomas ([arXiv:2310.18467](https://arxiv.org/abs/2310.18467), Figs. 1–2): **left** $\rho$, **right** $B_y$, of every order at $M$ DOFs against the reference, $\rho$ with the four zoom boxes of the density figure, $B_y$ with their three: the top of the compound wave ($x \in [0.416, 0.476]$, upper left), the plateau up to the slow shock ($[0.56, 0.65]$, lower left) and the right fast rarefaction ($[0.763, 0.913]$, right), and a fourth, which theirs leave out, at the foot of the slow shock ($[0.632, 0.698]$, upper right), where an undershoot below the plateau shows. The legend is at the top right of the $\rho$ panel |
+| `rho_By-it<n>.svg` | the same for the finest resolution in the store |
+| `nu_dof<M>-it<n>.svg`, `nu-it<n>.svg`, `nu_all-it<n>.svg` | **the DynSGS coefficient $\nu$ alone**, of the same curves (the $\rho u$ slot, which in this deck's conserved form is the one $\nu$ of every equation; per element, so a staircase through the nodes). Linear axis, or $\log_{10}$ when $\nu$ spans more than two decades ($C_{min}=0$); `nu_all` holds every order at every resolution (colour the order, line type the resolution) and falls into one band per resolution ($\nu \propto \Delta \propto 1/\#\mathrm{DOFs}$). $\rho$ and $B_y$ get no such figure: with every resolution in one $B_y$ panel there are too many curves to tell which one overshoots |
 | `density_dof<M>-it<n>.svg` | **one file per resolution**: every order that ran at $M$ degrees of freedom, against the reference, with the four zoom boxes. A sweep over 150, 300, 600 and 1200 DOFs leaves `density_dof150-it<n>.svg`, `density_dof300-it<n>.svg`, … side by side |
 | `density-it<n>.svg` | the same figure for the finest resolution in the store, under the plain name |
+| `density_nu_dof<M>-it<n>.svg`, `density_nu-it<n>.svg`, `density_nu_all-it<n>.svg` | the earlier layout, $\rho$ and $\nu$ side by side, in place of the $\rho$–$B_y$ figures: `JEXPRESSO_BW_RIGHT=nu`, or `--right=nu` for `tools/brio_wu_plot.jl`; also what a store from a sweep run before $B_y$ was stored gets |
 | `convergence-it<n>.svg` | the layout of the paper's Fig. 1: the relative $L^1$, $L^2$ and $L^\infty$ error of $\rho$ against $1/\#\mathrm{DOFs}$ on log-log axes, one line per order, with slope guides and the measured rate in each legend entry |
 | `convergence_smooth-it<n>.svg` | the same, restricted to $x \in (0.33, 0.41)$ inside the fast rarefaction — the one smooth, non-constant part of this solution |
 
@@ -112,9 +132,8 @@ Overrides, all optional, so a sweep needs no file edits:
 | `JEXPRESSO_BW_DOFS` | 600 | degrees of freedom; sets the element count as DOFs/nop |
 | `JEXPRESSO_BW_NELX` | — | element count, overriding `JEXPRESSO_BW_DOFS` |
 | `JEXPRESSO_BW_DT` | — | time step, overriding the rule below |
-| `JEXPRESSO_BW_CMIN` | 0.06 | the DynSGS background floor `:dsgs_Cmin` |
-| `JEXPRESSO_BW_HSCALE` | `nop` | the DynSGS length scale: `nop` is the paper's $\Delta_K/k$, `ngl` the kernels' own $\Delta_K/(k+1)$ |
-| `JEXPRESSO_BW_NODAL` | 0 | 1 for the nodal coefficient (`:ldsgs_nodal`, their eq. 4.10) |
+
+The DynSGS settings — `:dsgs_Cmin` (0.06), `:dsgs_C1` (1), `:dsgs_cutoff` (0), `:dsgs_hold_steps` (2), `:dsgs_freeze_stage` (true), `:ldsgs_nodal` (false) and the length-scale convention `:bw_hscale` (`"ngl"`, the paper's $h_e/(N+1)$; `"nop"`, Dao & Nazarov's $\Delta_K/k$) — are literal entries of `user_inputs.jl`; edit them there. The environment variables that used to override them (`JEXPRESSO_BW_CMIN`, `_C1`, `_CUTOFF`, `_HOLD`, `_FREEZE`, `_NODAL`, `_HSCALE`) are refused, and so are the scan's `BW_CMIN`, `BW_CUTOFF`, `BW_C1`, `BW_HSCALE`, `BW_NODAL`: the scan runs the deck's settings and names its store after them (`Cmin0.06`, `Cmin0.03_cut1e-3`, …). To compare C_min values, run the scan once per value of `:dsgs_Cmin`.
 
 At a fixed DOF count the orders run at equal cost: 150, 120, 100 and 86
 elements for $N = 4, 5, 6, 7$ at 600 DOFs, i.e. 601, 601, 601 and 603 points.
@@ -125,10 +144,17 @@ $1.15\times10^{-3}$ at $N = 4$ to $7.5\times10^{-4}$ at $N = 7$, so the Courant
 number against the fast speed of the right state runs from 0.16 to 0.25 and
 the parabolic number stays below 0.25.
 
-The last run of a sweep rewrites every one of these figures from the whole
-store, so its output directory holds the complete comparison: one density
-figure per resolution and the two convergence histories.
-`rm -r problems/MHD/brioWu1d/curves` starts a fresh one; the store is
+A sweep's directory therefore holds its complete comparison: one density
+figure, one $\rho$–$B_y$ figure and one $\nu$ figure per resolution, the
+$\nu$ of every resolution together, and the two convergence histories.
+`tools/brio_wu_plot.jl` draws the same from a store alone (`--store=Cmin0.03`
+for the sweep at $C_{min} = 0.03$, `4,7` for a subset of the orders,
+`--dofs=600` for one resolution, `--fmt=pdf`, `--out=dir`); the scan calls it
+at the end of each sweep. Curves stored before the coefficient or $B_y$ was
+are drawn on the density figures and left off the figures that need them
+(rerun them); a store with no $B_y$ at all, from a sweep run before it was
+stored, gets the $\rho$–$\nu$ figures in place of the $\rho$–$B_y$ ones.
+`rm -r problems/MHD/brioWu1d/curves` clears every store; it is
 git-ignored. Curves whose stored final time differs from the current one are
 ignored, so changing `:tend` cannot silently mix solutions from different
 times.
@@ -152,10 +178,10 @@ $$
 \frac{\Delta_K}{k} = \frac{L}{\#\mathrm{DOFs}} ,
 $$
 
-so the paper's convention is the same for every order while the kernels' grows
+so Dao & Nazarov's convention is the same for every order while the kernels' grows
 with $k$ (0.8 of it at $k=4$, 0.875 at $k=7$). That factor varies by 75 % over
 $k = 1\ldots7$, it is monotone in $k$, and it enters the cap and the floor
-linearly and the residual viscosity $C_R\Delta^2\mathcal{R}$ quadratically. On
+linearly and the residual viscosity $C_1\Delta^2\mathcal{R}$ quadratically. On
 a solution made of jumps, where the artificial viscosity and not the
 polynomial order sets the error, it is the whole comparison. Measured here on
 the nodal coefficient at 601 DOFs, relative $L^1$ error of $\rho$:
@@ -171,21 +197,24 @@ $3.3$–$3.5\times10^{-3}$ for orders 2-7) — which is the statement of the
 paper's Fig. 2, that $\mathbb{P}_3$ captures the compound structure more
 accurately than $\mathbb{P}_1$ at equal degrees of freedom.
 
-**This case therefore runs $\Delta_K/k$ by default** (`JEXPRESSO_BW_HSCALE=ngl`
-for the other). It is a *deck-level* switch: `user_inputs.jl` folds the factor
-into this case's own coefficients — $C_{max}$ and $C_{min}$ by $(k+1)/k$,
-$C_R$ by $((k+1)/k)^2$, which is algebraically identical to changing $\Delta$ —
-and no kernel is touched. Every other case (`orszagTangBormanis2024`,
-`sod1d`, `thetaTracers`, the forward-facing step, the rising bubble) keeps
-$\Delta_K/(k+1)$ and is bit-for-bit unaffected. Two things to know before
-making it general: $\Delta_K/k$ is $(k+1)/k$ *larger*, so the absolute error
-level rises (at order 4, $5.6\to7.1\times10^{-3}$ over the whole tube), and it
-was the larger scale that pushed the rising bubble past the explicit viscous
-stability limit at start-up, which is why the kernels moved to $(k+1)$ in the
-first place. Making it a real `:dsgs_hscale` input, read by the kernels so
-every case can choose, is the clean way to settle that.
+**This case runs $\Delta_K/(k+1) = h_e/(N+1)$ by default**, the kernels' own
+and the $\Delta_e$ of eq. (15) of the DynSGS-MHD paper, so that $C_1 = 1$,
+$C_{max} = 0.5$ and $C_{min} = 0.06$ mean here what they mean in the paper and
+in every other case. Until October 2026 the default was Dao & Nazarov's
+$\Delta_K/k$, for the order comparison above; `:bw_hscale => "nop"`
+in `user_inputs.jl` still gives it. That is a *deck-level* switch:
+`user_inputs.jl` folds the factor into this case's own coefficients —
+$C_{max}$ and $C_{min}$ by $(k+1)/k$, $C_1$ by $((k+1)/k)^2$, which is
+algebraically identical to changing $\Delta$ — and no kernel is touched. Two
+things follow from the default. At equal DOFs the higher orders get the larger
+viscosity (orders 4 to 7: 9 % more floor and cap, 20 % more residual
+viscosity), the penalty the table measures. And the absolute level is lower
+than with $\Delta_K/k$, which is $(k+1)/k$ *larger* (at order 4,
+$7.1\to5.6\times10^{-3}$ over the whole tube); that larger scale is also what
+pushed the rising bubble past the explicit viscous stability limit at
+start-up, which is why the kernels use $(k+1)$.
 
-`JEXPRESSO_BW_CMIN=0` removes the part of the viscosity that is independent of
+`:dsgs_Cmin => 0.0` removes the part of the viscosity that is independent of
 the solution altogether.
 
 ## What is implemented
@@ -202,8 +231,8 @@ the solution altogether.
   once the $C_{min}$ floor is on (see below): at every node
   the element-wise residual (DSGS.md §1.2) averaged at the node, normalized by their eq. 4.7 with
   $C_l = 0.4$ (`:dsgs_Cl`), the maximum over the equations (eq. 4.8), and
-  $\nu_i = \min(C_{max}h_i\lambda_i, C_R h_i^2 R_i)$ with the fast
-  magnetosonic speed, $h_i = \Delta x/(k+1)$ (the element form's $\Delta$), $C_{max} = 0.5$ (`:dsgs_Cmax`), $C_R = 1$ (`:dsgs_CR`)
+  $\nu_i = \min(C_{max}h_i\lambda_i, C_1 h_i^2 R_i)$ with the fast
+  magnetosonic speed, $h_i = \Delta x/(k+1)$ (the element form's $\Delta$), $C_{max} = 0.5$ (`:dsgs_Cmax`), $C_1 = 1$ (`:dsgs_C1`)
   (eq. 4.10); $\nu$ is a continuous field the element loop interpolates,
   so the diffusive flux has no jump at element interfaces. Applied in the
   **conserved form**, $\nabla\cdot(\nu\nabla q)$ on every slot (`user_primitives.jl`),
@@ -248,8 +277,8 @@ post-shock oscillations — into the plateau; they are present at
 $\mathbb{P}_3$ (200 elements, the paper's 600-DOF layout) and $\mathbb{P}_4$,
 and with the element and the nodal coefficient alike, so neither the order
 nor the continuity of $\nu$ is their cause. The residual viscosity cannot
-remove them: $\nu = C_R h^2 R$ and the residual of a ripple is its
-amplitude over $h$, so $\nu \sim C_R h\,\times$ amplitude, far below the
+remove them: $\nu = C_1 h^2 R$ and the residual of a ripple is its
+amplitude over $h$, so $\nu \sim C_1 h\,\times$ amplitude, far below the
 first-order cap for a $0.5\,\%$ ripple. The case therefore runs with
 `:dsgs_Cmin => 0.06`, a floor of 6 % of the first-order viscosity
 $C_{max}h(|u| + c_f)$: it damps an element-scale mode at a rate
@@ -258,6 +287,12 @@ $\sqrt{2\nu t} \approx 0.006$ over the run, less than one element; with
 0.03 the ripples remain, with 0.06 none (measured), at the price of a
 contact about one node wider; 0.03 leaves a faint trace of them (±0.1 %)
 with sharper shocks, 0 gives the sharpest shocks with the ripples in full.
+Those were measured on Dao & Nazarov's $\Delta_K/k$. On the default
+$h_e/(N+1)$ the same 0.06 is an effective 0.048–0.053 on $\Delta_K/k$
+($N = 4$–7), and re-measured at 600 DOFs nothing is visible at the figure's
+scale: between $x = 0.425$ and $0.455$ successive extrema of $\rho$ differ by
+at most 0.4 % on either length (dip at the foot of the compound wave
+included), with a few more small extrema at $N = 4, 5$ on $h_e/(N+1)$.
 (With the residual and the time stencil of the runs before September 2026,
 DSGS.md §1.2 and §4.4, 0.03 was enough: the old sensor over-fired on the
 moving waves and supplied the rest of the damping itself;
@@ -281,10 +316,56 @@ of time stepping. At $t = 0.1$ (`density-it5.svg`; the per-variable figures with
   $\approx 0.82$; the contact and the slow shock are 2–3 nodes wide, the
   paper's zoom boxes show the same smearing for its $\mathbb{P}_3$ solution;
   $p$, $B_y$, $u$, $v$ follow the reference to plotting accuracy;
-- the DynSGS coefficient (`mu_dsgs-it5.svg`) is at its floor,
-  $\approx 1\times10^{-4}$, in the smooth regions, $2$–$4\times10^{-4}$ at the
-  compound wave and the contact and $1\times10^{-3}$ at the slow shock, a
-  third of its cap $C_{max}h(|u| + c_f) \approx 3\times10^{-3}$.
+- the DynSGS coefficient (`mu_dsgs-it5.svg`, and `nu-it5.svg`) is on its floor $C_{min}\Delta_e(|u| + c_f)$
+  everywhere, at 600 DOFs and $N = 4$–7: $1.4$–$1.6\times10^{-4}$ on the left
+  state, $2.9$–$3.2\times10^{-4}$ on the right one and at most
+  $3.4$–$3.8\times10^{-4}$ behind the slow shock, the higher orders a little
+  higher (the equal-DOF penalty of $h_e/(N+1)$ above). The residual part never
+  exceeds it: with the floor off (`:dsgs_Cmin => 0.0`) it peaks at the
+  compound wave and at the slow shock at about the floor's size and falls to
+  $10^{-5}$–$10^{-6}$ elsewhere (measured on $\Delta_K/k$);
+- the relative $L^1$ error of $\rho$ over the tube is $6.1$, $6.6$, $6.7$ and
+  $7.0\times10^{-3}$ for $N = 4$–7; on $\Delta_K/k$ it was $7.6$–$8.0\times10^{-3}$,
+  and $2.7$–$3.7\times10^{-3}$ there with the floor off;
+- the smoothness cutoff $10^{-3}$ of the smooth accuracy tests changes nothing
+  here (Nov 2026: $N = 4$–7 at 600 and 1200 DOFs, `BW_CMIN="0.06 0"
+  BW_CUTOFF="0 1e-3"`). With the floor, $\rho$ moves by at most $4\times10^{-8}$
+  and the $L^1$ errors agree to every printed digit; with the floor off, $\rho$
+  moves by at most $6\times10^{-6}$ and they agree to four digits or better. The
+  normalized residual never comes near the cutoff: at $t = 0.1$, $r$ is
+  0.2–0.9 in the quietest part of the tube (near its ends) and
+  $1$–$5\times10^{2}$ at the shocks, and its maximum over a run is
+  $7\times10^{2}$–$2\times10^{4}$. So the cutoff never sets $\nu$ to zero; it
+  lowers it by at most 0.6%, and by $10^{-5}$ (relative) at the shocks;
+- at the slow shock ($x \approx 0.647$) $B_y$ and $\rho$ both overshoot by
+  0.3–7 % of their jump ($N = 4$–7, 600 and 1200 DOFs, Nov 2026); the zoom
+  box of $B_y$ only shows it more, being 0.1 tall against a jump of 0.37. One
+  $\nu$ acts on every equation, and at $t = 0.1$ it is the floor there: the
+  residual part stays below it, so $\nu$ is about 12 % of the first-order cap
+  $C_{max}\Delta(|u| + c_f)$, enough to hold the shock to two nodes but not to
+  make it monotone. (With the floor off, the residual part alone reaches about
+  the same size, 15 % of the cap: spreading the shock lowers its residual,
+  which lowers $\nu$.) `:dsgs_Cmin => 0.12` brings the overshoots under
+  1 % (0.25–0.9 % at $N = 5, 6$), at the price of a slow shock 3.3 nodes wide
+  instead of 2 and a contact 40 % wider; the nodal coefficient changes
+  nothing there;
+- a larger residual coefficient $C_1$ (`:dsgs_C1`, Nov 2026; $N = 4$–7,
+  600 and 1200 DOFs) acts where the residual is large, but it is
+  self-limiting: the stronger $\nu$ widens the shock, which lowers its
+  residual, so $C_1 = 4$ raises $\nu$ at the slow shock only from 12 % to
+  13–29 % of the cap, and $C_1 = 8$ to at most 46 %. At $C_1 = 4$ the
+  overshoots at the slow shock about halve ($B_y$ 0.3–2.1 %, $\rho$ 0.4–2.6 %,
+  against 0.8–5.1 and 0.6–6.8 %), the slow shock is 2.4–3 nodes wide instead of
+  2, the contact keeps its width, and the $L^1$ error grows by about 10 %. But
+  the ripples behind the compound wave double (successive extrema up to 0.74 %
+  against 0.40 % at 600 DOFs): the stronger $\nu$ at that slowly moving shock
+  radiates more of them. $C_1 = 8$ gains nothing more at the slow shock and
+  widens everything. With $C_{min} = 0.03$ and $C_1 = 4$ the contact is
+  sharper than the deck's (10.5–13 nodes against 13–14 at 600 DOFs) with the
+  same halved overshoots, and the ripples are 0.6–0.8 %. Only the uniform floor
+  ($C_{min} = 0.12$) removes both the overshoots and the ripples (none on the
+  plateau), at the price of the contact. The deck keeps $C_1 = 1$,
+  $C_{min} = 0.06$.
 
 ## Files
 
