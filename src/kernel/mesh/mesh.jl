@@ -2147,7 +2147,8 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
             if rank == 0
                 _cc = get_cell_coordinates(Triangulation(gmodel))
                 _nc = length(_cc)
-                if _nc > 1
+                # (3D only: a 2D mesh has no z level, and its points no third component)
+                if _nc > 1 && length(first(first(_cc))) == 3
                     _cz = [sum(pt[3] for pt in c) / length(c) for c in _cc]
                     _same = 0
                     for i in 2:_nc
