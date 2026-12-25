@@ -174,6 +174,10 @@ Base.@kwdef mutable struct St_mesh{TInt, TFloat, backend}
     # it as Δelem::AbstractVector{TT} with Δ = Δelem[ie]/ngl. The TInt default
     # was the odd one out — Δelem_s/Δelem_l next to it are already 0.0.
     Δelem                = KernelAbstractions.zeros(backend, TFloat, 0)
+    # Δelem_geo is the geometric mean of the coordinate spans.
+    # Δelem_filter stores the selected SGS length before division by nop.
+    Δelem_geo            = KernelAbstractions.zeros(backend, TFloat, 0)
+    Δelem_filter         = KernelAbstractions.zeros(backend, TFloat, 0)
     Δelem_s              = 0.0
     Δelem_l              = 0.0
     Δeffective_s         = 0.0

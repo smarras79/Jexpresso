@@ -121,7 +121,9 @@ function _save_sem_cache(path::String, metrics, matrix; inputs=nothing, nparts::
         _ensure_cache_dir(path)
         fp = inputs === nothing ? Dict{String,Any}() : _cache_fingerprint(inputs, nparts)
         slim_matrix = _matrix_for_cache(matrix)
-        JLD2.jldsave(path; metrics, matrix = slim_matrix, fingerprint = fp)
+        # IOStream lets us catch a full disk and continue without a cache.
+        # Memory-mapped writes can raise a fatal SIGBUS.
+        JLD2.jldsave(path, IOStream; metrics, matrix = slim_matrix, fingerprint = fp)
         rank == 0 && println(" # Saved SEM preprocess cache: $path")
     catch e
         rank == 0 && @warn "Failed to save SEM cache $path" exception=(e, catch_backtrace())
@@ -185,6 +187,8 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
 
             # Build OctreeDistributedDiscreteModel from the loaded forest
             @outputrootonly loaded_model = load_p4est_checkpoint_model(partitioned_model, forest_file)
+            # a different rank count loads uniformly partitioned: keep columns whole (IMEX)
+            @outputrootonly loaded_model = restart_column_repartition(loaded_model, inputs)
 
             # Build Jexpresso mesh struct from loaded model using the AMR-adapt path
             # with no-op flags (all nothing_flag = no further adaptation).
@@ -209,6 +213,7 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
         end
     else
         mesh, partitioned_model, uaux_new = mod_mesh_mesh_driver(inputs, nparts, distribute, args...)
+        _amrt!("sem_setup: mesh driver (p4est adapt, mesh build, interpolation)")
     end
     #
     # :xscale / :xdisp and :yscale / :ydisp are applied to mesh.coords, the
@@ -381,7 +386,18 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
             end
             
             #if (inputs[:lwarp]) warp_mesh!(mesh,inputs) end
+            if (mesh.nsd > 2)
+                if (inputs[:lstretch]) stretch_mesh_3D!(mesh, inputs, mesh.npoin) end
+            else          
+                if (inputs[:lstretch]) stretch_mesh!(mesh, inputs, mesh.npoin) end
+            end
             
+            if (mesh.nsd > 2)
+                if (inputs[:lwarp]) warp_mesh_3D!(mesh,inputs) end
+            else
+                if (inputs[:lwarp]) warp_mesh!(mesh,inputs) end
+            end     
+
             if loaded_from_cache
                 metrics = cached_metrics
                 matrix  = cached_matrix
@@ -413,8 +429,10 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
                     fy = init_filter(mesh.ngl-1,ξ,inputs[:mu_y],mesh,inputs, rank)
                     if (mesh.nsd >2)
                         fz = init_filter(mesh.ngl-1,ξ,inputs[:mu_z],mesh,inputs, rank)
+                        set_filter_xy!(mesh.ngl-1, ξ, mesh, inputs, rank)   # :filter_basis "orthogonal_xy"
                     end
                 else
+                    inputs[:lfilter_upper] && error(":lfilter_upper is implemented for the CPU filter only")
                     ξ_temp = KernelAbstractions.zeros(CPU(), Float64, Int64(mesh.ngl))
                     KernelAbstractions.copyto!(CPU(),ξ_temp,ξ)
                     fx_1 = init_filter(mesh.ngl-1,ξ_temp,inputs[:mu_x],mesh,inputs, rank)
@@ -438,6 +456,25 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
             #else
             #    if (inputs[:lwarp]) warp_mesh!(mesh,inputs) end
             #end
+            if (mesh.nsd > 2)
+                if (inputs[:lstretch]) stretch_mesh_3D!(mesh, inputs, mesh.npoin) end
+            else
+                if (inputs[:lstretch]) stretch_mesh!(mesh, inputs, mesh.npoin) end
+            end
+
+            if (mesh.nsd > 2)
+                if (inputs[:lwarp]) warp_mesh_3D!(mesh,inputs) end
+            else
+                if (inputs[:lwarp]) warp_mesh!(mesh,inputs) end
+            end
+
+            # after stretch/warp: its strength is set from the final element heights
+            if inputs[:lfilter] && inputs[:lfilter_upper]
+                set_upper_filter!(mesh, ξ, fx, fy, inputs, rank)
+            else
+                UPPER_FILTER[] = nothing
+            end
+
             if loaded_from_cache
                 metrics = cached_metrics
                 matrix  = cached_matrix
@@ -451,10 +488,12 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
                     atmos_data = Atmosphere_State{TFloat, mesh.npoin}()
                 end
             else
+                _amrt!("sem_setup: bases, filters")
                 if (rank == 0) println(" # Build metrics ......") end
                 metrics = allocate_metrics(SD, mesh.nelem, mesh.nedges_bdy, Qξ, TFloat, inputs[:backend])
                 @mpi_time build_metric_terms!(metrics, mesh, basis, Nξ, Qξ, ξ, ω, TFloat, COVAR(), SD; backend = inputs[:backend])
                 if (rank == 0) println(" # Build metrics ...... END") end
+                _amrt!("sem_setup: metric terms")
 
                 if (inputs[:lphysics_grid])
                     phys_grid = init_phys_grid(mesh, inputs,inputs[:nlay_pg],inputs[:nx_pg],inputs[:ny_pg],mesh.xmin,mesh.xmax,mesh.ymin,mesh.ymax,mesh.zmin,mesh.zmax,inputs[:backend])
@@ -464,10 +503,12 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
                 end
                 if (rank == 0) println(" # Build periodicity infrastructure ......") end
 
+                _amrt!("sem_setup: phys grid, periodicity")
                 if (rank == 0) println(" # Matrix wrapper ......") end
                 matrix = matrix_wrapper(AD, SD, QT, basis, ω, mesh, metrics, Nξ, Qξ, TFloat; ldss_laplace=inputs[:ldss_laplace],
                             ldss_differentiation=inputs[:ldss_differentiation], backend = inputs[:backend], interp)
                 if (rank == 0)  println(" # Matrix wrapper ...... END") end
+                _amrt!("sem_setup: matrix wrapper (mass, DSS, nc gather plan)")
                 isnothing(adapt_flags) && _save_sem_cache(preprocess_cache, metrics, matrix; inputs=inputs, nparts=nparts)
             end
         end

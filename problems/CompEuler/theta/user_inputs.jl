@@ -5,6 +5,7 @@ function user_inputs()
         # User define your inputs below: the order doesn't matter
         #---------------------------------------------------------------------------
         :ode_solver           => CarpenterKennedy2N54(), #SSPRK54(), #ORK256(),#SSPRK33(), #SSPRK33(),
+        :lxy_partition => false,
         :Δt                   => 0.5,
         :tinit                => 0.0,
         :tend                 => 1000.0,
@@ -24,13 +25,18 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # Physical parameters/constants:
         #---------------------------------------------------------------------------
-        :lvisc          => true, #false by default NOTICE: works only for Inexact       
-        :visc_model     => AV(),
-        #:visc_model     => VREM(),
-        #:visc_model     => SMAG(),
-        :energy_equation => "theta",
-        #:μ              => [0.0, 1.0, 1.0, 2.0], #horizontal viscosity constant for momentum
-        :μ              => [0.0, 125.0, 125.0, 125.0], #horizontal viscosity constant for momentum
+        :lvisc             => true, #false by default NOTICE: works only for Inexact       
+        #:visc_model        => AV(),
+        #:visc_model        => VREM(),
+        :visc_model        => SMAG(),
+        #:visc_model        => DSGS(), #DSGS + TOTAL(). Not implemented with PERT()
+        # :max = coarsest element edge (the default), :geometric = volume
+        # equivalent, :min = finest. Prefer :geometric on a quasi-2D mesh --
+        # see compute_element_size_driver in mesh.jl.
+        :les_filter_width  => :max,
+        :energy_equation   => "theta",
+        :μ                 => [0.0, 1.0, 1.0, 2.0], #horizontal viscosity constant for momentum
+        #:μ                => [0.0, 125.0, 125.0, 125.0], #horizontal viscosity constant for momentum
         #---------------------------------------------------------------------------
         # Mesh paramters and files:
         #---------------------------------------------------------------------------

@@ -1,3 +1,7 @@
+# The Rayleigh sponge relaxes wind and potential temperature to the reference state (protocol 1.3).
+# DBG_SPONGE_FORM=conserved relaxes momentum and density-weighted potential temperature instead.
+const LESICP_SPONGE_PRIMITIVE = get(ENV, "DBG_SPONGE_FORM", "primitive") == "primitive"
+
 function user_source!(S,
                       q, 
                       qe,
@@ -37,9 +41,9 @@ function user_source!(S,
         zs = inputs[:zsponge]::Float64
     	xr = 0.0
     	xl = 0.0
-    	α  = 0.5
+    	α  = 1.0/300.0
 	if (z >= zs)#nsponge_points * dsy) #&& dbl >= 0.0)
-            betay_coe = α*sinpi(0.5*(z - zs)/(zmax - zs))#1.0 - tanh(dbl/5000.0)#(nsponge_points * dsy))
+            betay_coe = 0.5*α*(1.0-cospi((z - zs)/(zmax - zs)))#1.0 - tanh(dbl/5000.0)#(nsponge_points * dsy))
 	else
 		betay_coe = 0.0
 	end
@@ -65,11 +69,19 @@ function user_source!(S,
 
         #@info "β x: " ctop,cxr,cxl,cs, zs, y, x, ymin, ymax, dsy, dbl
         #S[1] -= (cs)*(q[1]-qe[1])
-        S[2] -= cs*(q[2]-qe[2])
-    	S[3] -= cs*(q[3]-qe[3])
-        S[4] -= cs*(q[4]-qe[4])
-        #S[5] -= cs*(q[5]-qe[5])
-    end	 #sponge
+        if LESICP_SPONGE_PRIMITIVE
+            ρe = qe[1]
+            S[2] -= cs*ρ*(q[2]/ρ - qe[2]/ρe)
+            S[3] -= cs*ρ*(q[3]/ρ - qe[3]/ρe)
+            S[4] -= cs*ρ*(q[4]/ρ - qe[4]/ρe)
+            S[5] -= cs*ρ*(q[5]/ρ - qe[5]/ρe)
+        else
+            S[2] -= cs*(q[2]-qe[2])
+            S[3] -= cs*(q[3]-qe[3])
+            S[4] -= cs*(q[4]-qe[4])
+            S[5] -= cs*(q[5]-qe[5])
+        end
+    end
 
     
     #Coriolis & geostrophic wind    
@@ -81,9 +93,11 @@ function user_source!(S,
         S[3] -= f * u_vel
 
         if lgeostrophic == true
-            U_geo = qe[2]/qe[1] #10.0
-            V_geo = qe[3]/qe[1] #0.0
-
+            # Protocol section 1.7: u_geo, v_geo are the FREE-ATMOSPHERE wind of
+            # this case (u10_flat), a constant -- not the local sounding
+            # wind, which is 0 below 1000 m in u10_ridge1000.
+            U_geo = 10.0
+            V_geo = 0.0
             S[2] -= q[1] * f * V_geo
             S[3] += q[1] * f * U_geo
         end

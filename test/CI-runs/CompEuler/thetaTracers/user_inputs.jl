@@ -22,6 +22,7 @@ function user_inputs()
         #:visc_model     => VREM(),
         :visc_model     => SMAG(),
         :energy_equation => "theta",
+        :unweighted_tracers => (5, 6),  # qtr and qtr2 are stored without a density factor.
         :μ                   => [0.0, 1.0, 1.0, 2.0, 3.0, 1.0], #horizontal viscosity constant for momentum
         #:μ                   => [0.0, 40.0, 40.0, 60.0, 60.0, 60.0], #horizontal viscosity constant for momentum
         #---------------------------------------------------------------------------

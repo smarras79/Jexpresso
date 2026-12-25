@@ -1,3 +1,10 @@
+# Cloud-ice sedimentation flux ρqi*vt [kg m^-2 s^-1] with vt = 8.66 (ρqi)^0.24 m/s, ρqi in kg/m^3
+# (Heymsfield, JAS 2003; SAM ice_fall.f90). Was a constant vt = 0.4 m/s.
+@inline function ice_sed_flux(ρqi)
+    c = max(zero(ρqi), ρqi)
+    return c * oftype(c, 8.66) * (c + oftype(c, 1e-10))^oftype(c, 0.24)
+end
+
 @kernel function do_micro_physics_gpu_3D!(uaux, qe, Tabs, qn, qi, qc, qr, qs, qg, Pr, Ps, Pg, S_micro, PhysConst, MicroConst, lpert, neq, npoin, z, adjusted, Pm, lprecip)
     ip = @index(Global, Linear)
 
@@ -164,7 +171,7 @@ function compute_precipitation_derivatives!(dqpdt, dqtdt, dhldt, Pr, Ps, Pg, Tab
             for j=1:ngl
                 for k=1:ngl
                     ip = connijk[e,i,j,k]
-                    H[i,j,k,1] = qi[ip] * ρ[ip] * 0.4 
+                    H[i,j,k,1] = ice_sed_flux(qi[ip] * ρ[ip])
                 end
             end
         end
@@ -175,9 +182,9 @@ function compute_precipitation_derivatives!(dqpdt, dqtdt, dhldt, Pr, Ps, Pg, Tab
             for j=1:ngl
                 for k=1:ngl
                     ip              = connijk[e,i,j,k]
-                    T               = Tabs[ip]
-                    ωn              = max(0,min(1,(T-T00n)/(T0n - T00n)))
-                    dhldt[e,i,j,k] += (Lc + ωn*Lf)*dqtdt[e,i,j,k]
+                    # cloud ice carries -Ls*qi in hl at any temperature (was (Lc + ωn*Lf) with ωn the LIQUID fraction,
+                    # i.e. Lc where ice actually exists)
+                    dhldt[e,i,j,k] += Ls*dqtdt[e,i,j,k]
                 end
             end
         end
@@ -231,7 +238,7 @@ function compute_precipitation_derivatives!(dqpdt, dqtdt, dhldt, Pr, Ps, Pg, Tab
             for j=1:ngl
                 for k=1:ngl
                     ip         = connijk[e,i,j,k]
-                    H[i,j,k,1] = qi[ip] * (ρ[ip] +ρe[ip])* 0.4
+                    H[i,j,k,1] = ice_sed_flux(qi[ip] * (ρ[ip] + ρe[ip]))
                 end
             end
         end
@@ -242,9 +249,9 @@ function compute_precipitation_derivatives!(dqpdt, dqtdt, dhldt, Pr, Ps, Pg, Tab
             for j=1:ngl
                 for k=1:ngl
                     ip              = connijk[e,i,j,k]
-                    T               = Tabs[ip]
-                    ωn              = max(0,min(1,(T-T00n)/(T0n - T00n)))
-                    dhldt[e,i,j,k] += (Lc + ωn*Lf)*dqtdt[e,i,j,k]
+                    # cloud ice carries -Ls*qi in hl at any temperature (was (Lc + ωn*Lf) with ωn the LIQUID fraction,
+                    # i.e. Lc where ice actually exists)
+                    dhldt[e,i,j,k] += Ls*dqtdt[e,i,j,k]
                 end
             end
         end
@@ -289,7 +296,7 @@ function compute_precipitation_derivatives!(dqpdt, dqtdt, dhldt, Pr, Ps, Pg, Tab
         for i=1:ngl
             for j=1:ngl
                 ip         = connijk[e,i,j]
-                H[i,j,1] = qi[ip] * (ρ[ip])* 0.4
+                H[i,j,1] = ice_sed_flux(qi[ip] * ρ[ip])
             end
         end
         compute_vertical_derivative_q!(dqtdt, H, e, ngl, metrics.Je, metrics.dξdy, metrics.dηdy, ω,dψ, SD)
@@ -297,9 +304,9 @@ function compute_precipitation_derivatives!(dqpdt, dqtdt, dhldt, Pr, Ps, Pg, Tab
         for i=1:ngl
             for j=1:ngl
                 ip              = connijk[e,i,j]
-                T               = Tabs[ip]
-                ωn              = max(0,min(1,(T-T00n)/(T0n - T00n)))
-                dhldt[e,i,j] += (Lc + ωn*Lf)*dqtdt[e,i,j]
+                # cloud ice carries -Ls*qi in hl at any temperature (was (Lc + ωn*Lf) with ωn the LIQUID fraction,
+                # i.e. Lc where ice actually exists)
+                dhldt[e,i,j] += Ls*dqtdt[e,i,j]
             end
         end
     end
@@ -344,7 +351,7 @@ function compute_precipitation_derivatives!(dqpdt, dqtdt, dhldt, Pr, Ps, Pg, Tab
         for i=1:ngl
             for j=1:ngl
                 @inbounds ip         = connijk[e,i,j]
-                @inbounds H[i,j,1] = qi[ip] * (ρ[ip] +ρe[ip])* 0.4
+                @inbounds H[i,j,1] = ice_sed_flux(qi[ip] * (ρ[ip] + ρe[ip]))
             end
         end
 
@@ -354,8 +361,9 @@ function compute_precipitation_derivatives!(dqpdt, dqtdt, dhldt, Pr, Ps, Pg, Tab
             for j=1:ngl
                 @inbounds ip              = connijk[e,i,j]
                 @inbounds T               = Tabs[ip]
-                ωn              = max(0,min(1,(T-T00n)/(T0n - T00n)))
-                @inbounds dhldt[e,i,j] += (Lc + ωn*Lf)*dqtdt[e,i,j]
+                # cloud ice carries -Ls*qi in hl at any temperature (was (Lc + ωn*Lf) with ωn the LIQUID fraction,
+                # i.e. Lc where ice actually exists)
+                @inbounds dhldt[e,i,j] += Ls*dqtdt[e,i,j]
             end
         end
     end
@@ -373,8 +381,13 @@ function precipitation_flux_gpu(u,qe,MicroConst,lpert,Pr,Ps,Pg,qi)
     Lc = MicroConst.Lc
     Ls = MicroConst.Ls
 
-    return T(0.0), T(Lc*Pr +Ls*(Ps+Pg)), T(qi*ρ*T(0.4)), T(Pr + Ps + Pg) 
+    return T(0.0), T(Lc*Pr +Ls*(Ps+Pg)), T(ice_sed_flux(qi*ρ)), T(Pr + Ps + Pg) 
 end
+
+# The moist pressure p = ρ Rd T (1 + 0.61 qv - qn - qp) with the total ρ in -ρ g already carries the
+# virtual and condensate-loading buoyancy; the extra g(0.61 ρqv' - ρ(qn+qp)) counted it twice.
+# Off by default (10-27); DBG_XBUOY=true (:moist_xbuoy) restores it for comparison with old runs.
+const MOIST_XBUOY = Ref(false)
 
 function add_micro_precip_sources!(S, q, qe, S_micro::Float64, qn::Float64, flux_lw::Float64, flux_sw::Float64, PhysConst, ::NSD_3D, ::TOTAL)
     
@@ -384,7 +397,7 @@ function add_micro_precip_sources!(S, q, qe, S_micro::Float64, qn::Float64, flux
     qv::Float64        = qt - qn
     @inbounds ρqv_pert = ρ*qv - qe[6]
      
-    @inbounds S[4] += PhysConst.g*(0.61*ρqv_pert -ρ*(qn+qp))
+    MOIST_XBUOY[] && (@inbounds S[4] += PhysConst.g*(0.61*ρqv_pert -ρ*(qn+qp)))
     @inbounds S[5] += ρ*(flux_lw + flux_sw)
     @inbounds S[6] += -ρ*S_micro
     @inbounds S[7] += ρ*S_micro
@@ -400,7 +413,7 @@ function add_micro_precip_sources!(S, q, qe, S_micro::Float64, qn::Float64, flux
     qv::Float64        = (qt - qn) #- qe[6]/qe[1]
     @inbounds ρqv_pert = ρ*qv - qe[6]
     
-    @inbounds S[4] += PhysConst.g*(0.61*ρqv_pert -ρ*(qn+qp))# should we ignore condensates in the hydrostatic balance if they're not included in the pressure term?
+    MOIST_XBUOY[] && (@inbounds S[4] += PhysConst.g*(0.61*ρqv_pert -ρ*(qn+qp)))# should we ignore condensates in the hydrostatic balance if they're not included in the pressure term?
     @inbounds S[5] += ρ*(flux_lw + flux_sw)
     @inbounds S[6] += -ρ*S_micro
     @inbounds S[7] += ρ*S_micro
@@ -416,7 +429,7 @@ function add_micro_precip_sources!(S, q, qe, S_micro::Float64, qn::Float64, flux
     qv::Float64        = qt - qn
     @inbounds ρqv_pert = ρ*qv - qe[5]
 
-    @inbounds S[3] += PhysConst.g*(0.61*ρqv_pert -ρ*(qn+qp)) 
+    MOIST_XBUOY[] && (@inbounds S[3] += PhysConst.g*(0.61*ρqv_pert -ρ*(qn+qp)))
     @inbounds S[4] += ρ*(flux_lw + flux_sw)
     @inbounds S[5] += -ρ*S_micro
     @inbounds S[6] += ρ*S_micro
@@ -435,7 +448,7 @@ function add_micro_precip_sources!(S, q, qe, S_micro::Float64, qn::Float64, flux
     qv::Float64        = (qt - qn) #- qe[6]/qe[1]
     @inbounds ρqv_pert = ρ*qv - qe[5]
 
-    @inbounds S[3] += PhysConst.g*(0.61*ρqv_pert -ρ*(qn+qp))# should we ignore condensates in the hydrostatic balance if they're not included in the pressure term?
+    MOIST_XBUOY[] && (@inbounds S[3] += PhysConst.g*(0.61*ρqv_pert -ρ*(qn+qp)))# should we ignore condensates in the hydrostatic balance if they're not included in the pressure term?
     @inbounds S[4] += ρ*(flux_lw + flux_sw)
     @inbounds S[5] += -ρ*S_micro
     @inbounds S[6] += ρ*S_micro
@@ -547,8 +560,9 @@ function compute_dqpdt_sam_micro!(uaux, qe, Tabs, qn, qc, qi, qr, qs, qg, qsatt,
         Ar_i = exp(0.025*(T-273.16))*π/4*a_rain*N0_rain*Er_i*γ3br*(ρ0/ρ)^(0.5)*(ρ/(π*ρ_rain*N0_rain))^((3+b_rain)/4)
         As_c = π/4*a_snow*N0_snow*Es_c*γ3bs*(ρ0/ρ)^(0.5)*(ρ/(π*ρ_snow*N0_snow))^((3+b_snow)/4)
         As_i = exp(0.025*(T-273.16))*π/4*a_snow*N0_snow*Es_i*γ3bs*(ρ0/ρ)^(0.5)*(ρ/(π*ρ_snow*N0_snow))^((3+b_snow)/4)
-        Ag_c = π/4*a_graupel*N0_graupel*Eg_c*γ3bs*(ρ0/ρ)^(0.5)*(ρ/(π*ρ_graupel*N0_graupel))^((3+b_graupel)/4)
-        Ag_i = exp(0.025*(T-273.16))*π/4*a_graupel*N0_graupel*Eg_c*γ3bs*(ρ0/ρ)^(0.5)*(ρ/(π*ρ_graupel*N0_graupel))^((3+b_graupel)/4)
+        # graupel: Γ(3+b_graupel) and Eg_i for ice (were Γ(3+b_snow) and Eg_c), as accrgc/accrgi in SAM precip_init.f90
+        Ag_c = π/4*a_graupel*N0_graupel*Eg_c*γ3bg*(ρ0/ρ)^(0.5)*(ρ/(π*ρ_graupel*N0_graupel))^((3+b_graupel)/4)
+        Ag_i = exp(0.025*(T-273.16))*π/4*a_graupel*N0_graupel*Eg_i*γ3bg*(ρ0/ρ)^(0.5)*(ρ/(π*ρ_graupel*N0_graupel))^((3+b_graupel)/4)
 
         dqrdt = (Ar_c*qc[ip] + Ar_i*qi[ip])*qr[ip]^((3+b_rain)/4)
         dqsdt = (As_c*qc[ip] + As_i*qi[ip])*qs[ip]^((3+b_snow)/4)
@@ -565,16 +579,21 @@ function compute_dqpdt_sam_micro!(uaux, qe, Tabs, qn, qc, qi, qr, qs, qg, qsatt,
         ### Evaporation
 
         S = max((qt-qn[ip]),0.0)/qsatt[ip]
-        A_rain = (Lc/(Ka*T))*((Lc/(Rvap*T)) - 1)
-        A_snow_graupel = (Ls/(Ka*T))*((Ls/(Rvap*T)) - 1)
-        B_rain = Rvap*Rair/(Da*e_satw)
-        B_snow_graupel = Rvap*Rair/(Da*e_sati)
+        # as SAM precip_init.f90: conductivity and viscosity scale with rrr1, vapour diffusivity
+        # with rrr2 (temperature and pressure), and the diffusion term is Rv T/(D e_sat) (was Rv Rair/(D e_sat))
+        p_hPa = uaux[ip,end]/100
+        rrr1  = 393/(T+120)*(T/273)^1.5
+        rrr2  = (T/273)^1.94*(1000/p_hPa)
+        A_rain = (Lc/(Ka*rrr1*T))*((Lc/(Rvap*T)) - 1)
+        A_snow_graupel = (Ls/(Ka*rrr1*T))*((Ls/(Rvap*T)) - 1)
+        B_rain = Rvap*T/(Da*rrr2*e_satw)
+        B_snow_graupel = Rvap*T/(Da*rrr2*e_sati)
         A_er = a_fr*(ρ/(π*ρ_rain*N0_rain))^(0.5)
         A_es = a_fs*(ρ/(π*ρ_snow*N0_snow))^(0.5)
         A_eg = a_fg*(ρ/(π*ρ_graupel*N0_graupel))^(0.5)
-        B_er = b_fr*(ρ*a_rain/μ)^(0.5)*γ5br*(ρ0/ρ)^(0.25)*(ρ/(π*ρ_rain*N0_rain))^((5+b_rain)/8)
-        B_es = b_fs*(ρ*a_snow/μ)^(0.5)*γ5bs*(ρ0/ρ)^(0.25)*(ρ/(π*ρ_snow*N0_snow))^((5+b_snow)/8)
-        B_eg = b_fg*(ρ*a_graupel/μ)^(0.5)*γ5bg*(ρ0/ρ)^(0.25)*(ρ/(π*ρ_graupel*N0_graupel))^((5+b_graupel)/8)
+        B_er = b_fr*(ρ*a_rain/(μ*rrr1))^(0.5)*γ5br*(ρ0/ρ)^(0.25)*(ρ/(π*ρ_rain*N0_rain))^((5+b_rain)/8)
+        B_es = b_fs*(ρ*a_snow/(μ*rrr1))^(0.5)*γ5bs*(ρ0/ρ)^(0.25)*(ρ/(π*ρ_snow*N0_snow))^((5+b_snow)/8)
+        B_eg = b_fg*(ρ*a_graupel/(μ*rrr1))^(0.5)*γ5bg*(ρ0/ρ)^(0.25)*(ρ/(π*ρ_graupel*N0_graupel))^((5+b_graupel)/8)
 
         Evap_r = min(0.0,(2*π*C_rain*N0_rain)/(ρ*(A_rain+B_rain))*(A_er*sqrt(qr[ip]) + B_er*qr[ip]^((5+b_rain)/8))*(S-1))
         Evap_s = min(0.0,(2*π*C_snow*N0_snow)/(ρ*(A_snow_graupel+B_snow_graupel))*(A_es*sqrt(qs[ip]) + B_es*qs[ip]^((5+b_snow)/8))*(S-1))
@@ -654,12 +673,12 @@ function compute_dqpdt_sam_micro_gpu(u,qe,T,qn,qc,qi,qr,qs,qg,qsatt,MicroConst,P
     e_sati = esati(T)*FT(100)
 
     ### Collection of condensates
-    Ar_c = FT(FT(π)/FT(4))*a_rain*N0_rain*Er_c*γ3br*(ρ0/ρ)^(FT(0.5))*FT((ρ/(FT(π)*ρ_rain*N0_rain)))^((FT(3)+FT(b_rain)/FT(4)))
+    Ar_c = FT(FT(π)/FT(4))*a_rain*N0_rain*Er_c*γ3br*(ρ0/ρ)^(FT(0.5))*FT((ρ/(FT(π)*ρ_rain*N0_rain)))^(FT((FT(3)+b_rain)/FT(4)))   # was ^(3 + b_rain/4)
     Ar_i = exp(FT(0.025)*(T-FT(273.16)))*FT(FT(π)/FT(4))*a_rain*N0_rain*Er_i*γ3br*(FT(ρ0/ρ))^(FT(0.5))*FT((ρ/(FT(π)*ρ_rain*N0_rain)))^(FT((FT(3)+b_rain)/FT(4)))
     As_c = FT(FT(π)/FT(4))*a_snow*N0_snow*Es_c*γ3bs*(FT(ρ0/ρ))^(FT(0.5))*(FT(ρ/(FT(π)*ρ_snow*N0_snow)))^(FT((FT(3)+b_snow)/FT(4)))
     As_i = exp(FT(0.025)*(T-FT(273.16)))*FT(FT(π)/FT(4))*a_snow*N0_snow*Es_i*γ3bs*(FT(ρ0/ρ))^(FT(0.5))*FT((ρ/(FT(π)*ρ_snow*N0_snow)))^(FT((FT(3)+b_snow)/FT(4)))
-    Ag_c = FT(FT(π)/FT(4))*a_graupel*N0_graupel*Eg_c*γ3bs*(FT(ρ0/ρ))^(FT(0.5))*FT((ρ/(FT(π)*ρ_graupel*N0_graupel)))^(FT((FT(3)+b_graupel)/FT(4)))
-    Ag_i = exp(FT(0.025)*(T-FT(273.16)))*FT(FT(π)/FT(4))*a_graupel*N0_graupel*Eg_c*γ3bs*(FT(ρ0/ρ))^(FT(0.5))*(FT(ρ/(FT(π)*ρ_graupel*N0_graupel)))^(FT((FT(3)+b_graupel)/FT(4)))
+    Ag_c = FT(FT(π)/FT(4))*a_graupel*N0_graupel*Eg_c*γ3bg*(FT(ρ0/ρ))^(FT(0.5))*FT((ρ/(FT(π)*ρ_graupel*N0_graupel)))^(FT((FT(3)+b_graupel)/FT(4)))
+    Ag_i = exp(FT(0.025)*(T-FT(273.16)))*FT(FT(π)/FT(4))*a_graupel*N0_graupel*Eg_i*γ3bg*(FT(ρ0/ρ))^(FT(0.5))*(FT(ρ/(FT(π)*ρ_graupel*N0_graupel)))^(FT((FT(3)+b_graupel)/FT(4)))
 
     dqrdt = (Ar_c*qc + Ar_i*qi)*qr^(FT((FT(3)+b_rain)/FT(4)))
     dqsdt = (As_c*qc + As_i*qi)*qs^(FT((FT(3)+b_snow)/FT(4)))
@@ -676,16 +695,18 @@ function compute_dqpdt_sam_micro_gpu(u,qe,T,qn,qc,qi,qr,qs,qg,qsatt,MicroConst,P
     ### Evaporation
 
     S = FT((qt-qn)/qsatt)
-    A_rain = FT((Lc/(Ka*T)))*FT(((Lc/(Rvap*T))) - FT(1))
-    A_snow_graupel = FT((Ls/(Ka*T)))*FT(((Ls/(Rvap*T))) - FT(1))
-    B_rain = FT(Rvap*Rair/(Da*e_satw))
-    B_snow_graupel = FT(Rvap*Rair/(Da*e_sati))
+    rrr1 = FT(393)/(T+FT(120))*(T/FT(273))^FT(1.5)
+    rrr2 = (T/FT(273))^FT(1.94)*(FT(1000)/(P/FT(100)))
+    A_rain = FT((Lc/(Ka*rrr1*T)))*FT(((Lc/(Rvap*T))) - FT(1))
+    A_snow_graupel = FT((Ls/(Ka*rrr1*T)))*FT(((Ls/(Rvap*T))) - FT(1))
+    B_rain = FT(Rvap*T/(Da*rrr2*e_satw))
+    B_snow_graupel = FT(Rvap*T/(Da*rrr2*e_sati))
     A_er = a_fr*FT((ρ/(FT(π)*ρ_rain*N0_rain)))^(FT(0.5))
     A_es = a_fs*FT((ρ/(FT(π)*ρ_snow*N0_snow)))^(FT(0.5))
     A_eg = a_fg*FT((ρ/(FT(π)*ρ_graupel*N0_graupel)))^(FT(0.5))
-    B_er = b_fr*FT((ρ*a_rain/μ))^(FT(0.5))*γ5br*FT((ρ0/ρ))^(FT(0.25))*FT((ρ/(FT(π)*ρ_rain*N0_rain)))^(FT((FT(5)+b_rain)/FT(8)))
-    B_es = b_fs*FT((ρ*a_snow/μ))^(FT(0.5))*γ5bs*FT((ρ0/ρ))^(FT(0.25))*FT((ρ/(FT(π)*ρ_snow*N0_snow)))^(FT((FT(5)+b_snow)/FT(8)))
-    B_eg = b_fg*FT((ρ*a_graupel/μ))^(FT(0.5))*γ5bg*FT((ρ0/ρ))^(FT(0.25))*FT((ρ/(FT(π)*ρ_graupel*N0_graupel)))^(FT((FT(5)+b_graupel)/FT(8)))
+    B_er = b_fr*FT((ρ*a_rain/(μ*rrr1)))^(FT(0.5))*γ5br*FT((ρ0/ρ))^(FT(0.25))*FT((ρ/(FT(π)*ρ_rain*N0_rain)))^(FT((FT(5)+b_rain)/FT(8)))
+    B_es = b_fs*FT((ρ*a_snow/(μ*rrr1)))^(FT(0.5))*γ5bs*FT((ρ0/ρ))^(FT(0.25))*FT((ρ/(FT(π)*ρ_snow*N0_snow)))^(FT((FT(5)+b_snow)/FT(8)))
+    B_eg = b_fg*FT((ρ*a_graupel/(μ*rrr1)))^(FT(0.5))*γ5bg*FT((ρ0/ρ))^(FT(0.25))*FT((ρ/(FT(π)*ρ_graupel*N0_graupel)))^(FT((FT(5)+b_graupel)/FT(8)))
 
     Evap_r = FT((FT(2)*FT(π)*C_rain*N0_rain)/(ρ*(A_rain+B_rain)))*(A_er*sqrt(qr) + B_er*qr^(FT((FT(5)+b_rain)/FT(8))))*(S-FT(1))
     Evap_s = FT((FT(2)*FT(π)*C_snow*N0_snow)/(ρ*(A_snow_graupel+B_snow_graupel)))*(A_es*sqrt(qs) + B_es*qs^(FT((FT(5)+b_snow)/FT(8))))*(S-FT(1))

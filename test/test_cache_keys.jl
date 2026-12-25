@@ -108,7 +108,8 @@ const AMR = merge(NONAMR, Dict{Symbol,Any}(
         for k in (:nop, :lpreadapt, :preadapt_max_level, :amr_max_level, :lrestart_amr,
                   :lread_gmsh, :nelx, :nely, :nelz,
                   :xmin, :xmax, :ymin, :ymax, :zmin, :zmax,
-                  :lspherical_shell, :sphere_metrics, :nop_laguerre)
+                  :lspherical_shell, :sphere_metrics, :nop_laguerre,
+                  :les_filter_width, :allow_geometric_filter)
             changed = _cache_fingerprint(merge(NONAMR, Dict{Symbol,Any}(k => 7)), 1)
             @test !_cache_fingerprint_matches(changed, NONAMR, 1)
         end

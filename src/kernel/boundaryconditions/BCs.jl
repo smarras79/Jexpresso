@@ -23,6 +23,52 @@ include("custom_bcs.jl")
     return abs(qb - ua) > 1.0e-10*max(abs(qb), abs(ua), abs(qref))
 end
 
+"""
+    face_node_column(connijk, e, ip, i, j, ngl) -> (a, b)
+
+Element-local horizontal indices of the boundary-face node `ip` on the bottom
+(k = 1) layer of element `e`, so that `connijk[e,a,b,k]` walks up the node's
+own column. A face's (i,j) ordering is not the element's: indexing connijk
+with the face indices pairs the wall node with another column. Returns (i,j)
+unchanged if `ip` is not on the element's k = 1 layer.
+"""
+@inline function face_node_column(connijk, e, ip, i, j, ngl)
+    @inbounds connijk[e,i,j,1] == ip && return i, j
+    @inbounds for bb in 1:ngl, aa in 1:ngl
+        connijk[e,aa,bb,1] == ip && return aa, bb
+    end
+    return i, j
+end
+
+"""
+    wall_column_node(connijk, coords, e, ip, i, j, ngl, m) -> point
+
+The m-th point (m = 1: `ip` itself) of the wall point `ip`'s own column in element `e`, counted from the
+wall, along the element-local axis that is vertical. On meshes p4est refined near the wall that axis is k
+and the wall is the k = 1 layer: connijk[e, a, b, m] with face_node_column's (a, b). Unrefined elements
+read from gmsh (DBG_P4EST without pre-refinement) can have their vertical along i or j, or the wall at
+index ngl; indexing k = m there gave a point on the wall itself (z_ref = 0 -> log(0) in the CCM flux).
+`coords` is 3 x npoin.
+"""
+@inline function wall_column_node(connijk, coords, e, ip, i, j, ngl, m)
+    a, b = face_node_column(connijk, e, ip, i, j, ngl)
+    @inbounds if connijk[e, a, b, 1] == ip && coords[3, connijk[e, a, b, ngl]] != coords[3, ip]
+        return connijk[e, a, b, m]
+    end
+    @inbounds for c = 1:ngl, bb = 1:ngl, aa = 1:ngl
+        connijk[e, aa, bb, c] == ip || continue
+        z0 = coords[3, connijk[e, 1, 1, 1]]
+        d1 = abs(coords[3, connijk[e, ngl, 1, 1]] - z0); d2 = abs(coords[3, connijk[e, 1, ngl, 1]] - z0)
+        d3 = abs(coords[3, connijk[e, 1, 1, ngl]] - z0)
+        ax = d3 >= d1 && d3 >= d2 ? 3 : (d2 >= d1 ? 2 : 1)
+        idx = ax == 1 ? aa : ax == 2 ? bb : c
+        s = idx == 1 ? m : ngl - m + 1
+        return ax == 1 ? connijk[e, s, bb, c] : ax == 2 ? connijk[e, aa, s, c] : connijk[e, aa, bb, s]
+    end
+    return connijk[e, a, b, m]
+end
+
+
 function apply_boundary_conditions_dirichlet!(u, uaux, t,qe,
                                               coords, 
                                               nx, ny, nz,
@@ -86,7 +132,7 @@ function apply_boundary_conditions_dirichlet!(u, uaux, t, qe,
                                               bdy_edge_in_elem, bdy_edge_type, bdy_face_in_elem, bdy_face_type,
                                               connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                               Tabs, qn,
-                                              ω, neqs, inputs, AD::DiscGal, SD; bc_cons = nothing)
+                                              ω, neqs, inputs, AD::DiscGal, SD; bc_cons = nothing, to_el::Bool = false)
     # bc_cons is accepted and unused. The call in _build_rhs! passes it, and a
     # call with a keyword only considers methods that declare keywords, so
     # without it here that call would skip this method and run the strong
@@ -109,7 +155,7 @@ function apply_boundary_conditions_neumann!(u, uaux, t,qe,
                                             S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                             τ_f, wθ, wqv,
                                             Tabs, qn,
-                                            ω, neqs, inputs, AD, SD)
+                                            ω, neqs, inputs, AD, SD; to_el::Bool = false)
 
     build_custom_bcs_neumann!(SD, t,
                               @view(coords[:, :]),
@@ -120,7 +166,7 @@ function apply_boundary_conditions_neumann!(u, uaux, t,qe,
                               connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                               τ_f, wθ, wqv,
                               Tabs, qn,
-                              neqs, dirichlet!, neumann, inputs)
+                              neqs, dirichlet!, neumann, inputs; to_el = to_el)
 end
 
 
@@ -279,7 +325,7 @@ function build_custom_bcs_neumann!(::NSD_1D, t,
                                    connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                    τ_f, wθ, wqv,
                                    Tabs, qn,
-                                   neqs, dirichlet!, neumann, inputs)
+                                   neqs, dirichlet!, neumann, inputs; to_el::Bool = false)
 
     # In 1D the boundary integral ∮ ψ F dS is the flux at the two end nodes, "left" (x = xmin,
     # outward normal -1) and "right" (x = xmax, normal +1), the same tags user_bc_dirichlet! sees.
@@ -394,7 +440,7 @@ function build_custom_bcs_neumann!(::NSD_2D, t,
                                    connijk, Jef, S_face, S_flux, F_surf, M_surf_inv, M_edge_inv, M_inv,
                                    τ_f, wθ, wqv,
                                    Tabs, qn,
-                                   neqs, dirichlet!, neumann, inputs)
+                                   neqs, dirichlet!, neumann, inputs; to_el::Bool = false)
 
     # WARNING: Notice that the b.c. are applied to uaux[:,:] and NOT u[:]!
     #          That
@@ -761,7 +807,7 @@ function build_custom_bcs_neumann!(::NSD_3D, t, coords, nx, ny, nz, npoin, npoin
                                    τ_f, wθ, wqv,
                                    Tabs, qn,
                                    neqs, dirichlet!,
-                                   neumann, inputs)
+                                   neumann, inputs; to_el::Bool = false)
     # Function barrier: SOL_VARS_TYPE, δhf and user_heatflux come out of the untyped inputs Dict.
     # Read them once here and pass them as arguments, so the per-node face loop below compiles
     # with concrete types (no dynamic dispatch / allocation per boundary node and RK stage).
@@ -777,7 +823,8 @@ function build_custom_bcs_neumann!(::NSD_3D, t, coords, nx, ny, nz, npoin, npoin
                                   Tabs, qn,
                                   neqs, dirichlet!,
                                   neumann, inputs,
-                                  inputs[:SOL_VARS_TYPE], Float64(inputs[:δhf]), Float64(inputs[:user_heatflux]))
+                                  inputs[:SOL_VARS_TYPE], Float64(inputs[:δhf]), Float64(inputs[:user_heatflux]),
+                                  to_el)
 end
 
 function _build_custom_bcs_neumann_3d!(t, coords, nx, ny, nz, npoin, npoin_linear,
@@ -792,7 +839,7 @@ function _build_custom_bcs_neumann_3d!(t, coords, nx, ny, nz, npoin, npoin_linea
                                        Tabs, qn,
                                        neqs, dirichlet!,
                                        neumann, inputs,
-                                       SOL_VARS_TYPE, δhf::Float64, user_heatflux::Float64)
+                                       SOL_VARS_TYPE, δhf::Float64, user_heatflux::Float64, to_el::Bool = false)
 
     PhysConst           = PhysicalConst{Float64}()
     micro               = size(Tabs,1)
@@ -946,10 +993,16 @@ function _build_custom_bcs_neumann_3d!(t, coords, nx, ny, nz, npoin, npoin_linea
     #@info maximum(S_face[:,:,:,2]), maximum(S_face[:,:,:,5]), maximum(S_face[:,:,:,6])
     #@info minimum(S_face[:,:,:,2]), minimum(S_face[:,:,:,5]), minimum(S_face[:,:,:,6])
     if (lbdy_fluxes)
-        DSS_surface_integral!(S_flux, S_face, M_surf_inv, nfaces_bdy, ngl,
-                              @view(coords[3, :]), zmin, connijk, poin_in_bdy_face, bdy_face_in_elem, neqs)
-        #@info maximum(S_flux[:,2]), maximum(S_flux[:,5])
-        # @info minimum(S_flux[:,2]), minimum(S_flux[:,5])
-        RHS[:,:] .= @view(RHS[:,:]) .+ @view(S_flux[:,:])
+        if to_el
+            # Face integrals to the ELEMENT RHS, before the non-conforming gather and DSS.
+            surface_integral_to_el!(rhs_el, S_face, connijk, poin_in_bdy_face, bdy_face_in_elem,
+                                    nfaces_bdy, ngl, neqs)
+        else
+            DSS_surface_integral!(S_flux, S_face, M_surf_inv, nfaces_bdy, ngl,
+                                  @view(coords[3, :]), zmin, connijk, poin_in_bdy_face, bdy_face_in_elem, neqs)
+            #@info maximum(S_flux[:,2]), maximum(S_flux[:,5])
+            # @info minimum(S_flux[:,2]), minimum(S_flux[:,5])
+            RHS[:,:] .= @view(RHS[:,:]) .+ @view(S_flux[:,:])
+        end
     end
 end

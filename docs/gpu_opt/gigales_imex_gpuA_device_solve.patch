@@ -1,0 +1,574 @@
+diff -ruN gigales_imex_bench_s3/src/Jexpresso.jl gigales_imex_gpuA/src/Jexpresso.jl
+--- a/src/Jexpresso.jl	2026-10-25 23:12:38.906601552 +0800
++++ b/src/Jexpresso.jl	2026-11-03 20:57:16.945147187 +0800
+@@ -294,6 +294,10 @@
+ if get(ENV, "JEXPRESSO_SCHUR_GPU", "0") == "1"
+     using CUDA
+     include(joinpath( "kernel", "solvers", "hevi", "schur_gpu.jl"))
++    # the same stage solve with both ends on the device (JEXPRESSO_STATE_DEV=1
++    # in _ark_step_dev!); it reuses schur_gpu.jl's data, sweeps and GMRES, so it
++    # must follow it
++    include(joinpath( "kernel", "solvers", "hevi", "schur_dev.jl"))
+ end
+ include(joinpath( "kernel", "solvers", "hevi", "imex3d.jl"))
+ 
+diff -ruN gigales_imex_bench_s3/src/kernel/solvers/hevi/ark.jl gigales_imex_gpuA/src/kernel/solvers/hevi/ark.jl
+--- a/src/kernel/solvers/hevi/ark.jl	2026-11-03 09:17:53.978798457 +0800
++++ b/src/kernel/solvers/hevi/ark.jl	2026-11-03 23:32:53.837445169 +0800
+@@ -1309,10 +1309,13 @@
+ #=----------------------------------------------------------------------------
+  S3: state residency (JEXPRESSO_STATE_DEV=1).
+  fE/fI/u/uprev/tmp/k/fsalfirst live on the device; the ARK stage arithmetic is
+- device broadcasts; f_imp and rhs! run device-in/device-out. The Schur solve is
+- still host-in/host-out, so each implicit stage bridges through cache.tmp/U
+- (3 x D2H + 3 x H2D per step), and `u` comes back once per step for the filter.
+- Not used unless the env var is set, so the host path is untouched.
++ device broadcasts; f_imp, rhs! and the Schur stage solve run
++ device-in/device-out. The solve is `imex3d_solve_schur_dev!` (schur_dev.jl)
++ when that is loaded (JEXPRESSO_SCHUR_GPU=1, JEXPRESSO_SCHUR_DEV_SOLVE=1);
++ otherwise each implicit stage falls back to the old bridge through
++ cache.tmp/U (3 x D2H + 3 x H2D per step). `u` still comes back once per step
++ for the filter. Not used unless the env var is set, so the host path is
++ untouched.
+ =#
+ const STATE_DEV = Ref(get(ENV, "JEXPRESSO_STATE_DEV", "0") == "1")
+ const _ARK_DEV = Ref{Any}(nothing)
+@@ -1347,9 +1350,22 @@
+         end
+         γ = tab.aI[i, i]
+         if γ != 0.0
+-            copyto!(cache.tmp, dv.tmp)             # bridge: host-in solve
+-            hv.solve!(cache.U, cache.tmp, p, dt * γ)
+-            copyto!(dv.U, cache.U)                 # bridge: device-out
++            # the same "column solve" accounting perform_step! does, so the
++            # profile reports the stage solve of THIS path too (both branches)
++            _t = hevi_tic()
++            if SCHUR_DEV_ON[]
++                # device-in / device-out: B, the GMRES and the recovery all stay
++                # on the device, so nothing crosses the bus per stage (schur_dev.jl)
++                imex3d_solve_schur_dev!(dv.U, dv.tmp, p, dt * γ)
++            else
++                copyto!(cache.tmp, dv.tmp)         # bridge: host-in solve
++                hv.solve!(cache.U, cache.tmp, p, dt * γ)
++                copyto!(dv.U, cache.U)             # bridge: device-out
++            end
++            if hevi_prof_on()
++                HEVI_PROFILE.t_solve += (time_ns() - _t) * 1e-9
++                HEVI_PROFILE.n_solve += 1
++            end
+         else
+             copyto!(dv.U, dv.tmp)
+         end
+diff -ruN gigales_imex_bench_s3/src/kernel/solvers/hevi/schur_dev.jl gigales_imex_gpuA/src/kernel/solvers/hevi/schur_dev.jl
+--- a/src/kernel/solvers/hevi/schur_dev.jl	1970-01-01 08:00:00.000000000 +0800
++++ b/src/kernel/solvers/hevi/schur_dev.jl	2026-11-03 23:40:19.661428016 +0800
+@@ -0,0 +1,433 @@
++#=============================================================================
++ schur_dev.jl -- the scalar Schur stage solve with BOTH ends on the device.
++
++ `imex3d_solve_schur!` (schur_stage.jl) takes host arrays: it builds B on the
++ host, does the five-field -> scalar reduction with host loops (through
++ `_gpu_schur_setup_rhs!`), lets the device GMRES solve H P = rhs, and rebuilds
++ the five fields with a second host loop. `_ark_step_dev!` (ark.jl) therefore
++ had to bridge the stage solve with three D2H/H2D pairs per step.
++
++ This file is the same solve with the two ends moved to the device:
++
++   * B is built from the device state and the device copy of qe
++     (`_fimp_qe_dev`), one kernel per implicit field;
++   * `_schur_dev_setup_rhs!` is `_gpu_schur_setup_rhs!` with its three host
++     loops turned into kernels -- the expressions are copied verbatim, so the
++     floating-point operation order is the host's;
++   * the GMRES is the SAME `_gpu_gmres_ls!`, entered with the device scalar
++     right-hand side already in `D.B` and the device warm start in `D.X`, so
++     the solve itself never touches the bus (it never did);
++   * the recovery is `_gpu_schur_momentum_P!`'s device work plus one kernel
++     for the pointwise rebuild that `schur_recover!` does on the host;
++   * dst is written from the device answer (after the same
++     `copyto!(dst, src)` the host routine does).
++
++ The per-node coefficients the loops read (tpe, G = grad(tb) + ..., the
++ reference state, the wall masks) are uploaded once per operator refresh
++ (`FIMP_COEF_GEN`), not per solve. What still differs from the host path is
++ FMA contraction inside the kernels (nvcc contracts a*b+c, Julia does not), so
++ the answers agree to roundoff, not bit for bit.
++
++ Loaded only with JEXPRESSO_SCHUR_GPU=1 (Jexpresso.jl), right after
++ schur_gpu.jl, whose device data, projectors, element sweeps and GMRES this
++ reuses. It is reached only from `_ark_step_dev!`, i.e. with
++ JEXPRESSO_STATE_DEV=1 and `schur_gpu_stage_on`. `JEXPRESSO_SCHUR_DEV_SOLVE=0`
++ puts the old host bridge back; `JEXPRESSO_SCHUR_DEV_CHECK=1` runs the host
++ solve once on the first call and prints the differences.
++=============================================================================#
++
++#-----------------------------------------------------------------------------
++# device work arrays: the five-field rhs/answer, the scalar rhs (D.B) and the
++# per-node caches schur_setup_rhs! leaves for the recovery (st.qk/sk/pk/qb/mb*)
++#-----------------------------------------------------------------------------
++mutable struct SchurDevWork
++    conn::Any; je::Any; ncm::Any; op::Any
++    npoin::Int; nimp::Int
++    Bf::Vector{CuVector{Float64}}     # five-field rhs, one vector per implicit field
++    Xf::Vector{CuVector{Float64}}     # five-field answer
++    P::CuVector{Float64}              # pressure: warm start for the next solve
++    qk::CuVector{Float64}; sk::CuVector{Float64}; pk::CuVector{Float64}
++    qb::CuVector{Float64}
++    mbx::CuVector{Float64}; mby::CuVector{Float64}; mbz::CuVector{Float64}
++end
++
++const SCHUR_DEV_WORK = Ref{Any}(nothing)
++
++function _schur_dev_work(params, op, sch)
++    mesh = params.mesh
++    A = _schur_ncmats(params)
++    npoin = Int(mesh.npoin); nimp = op.nimp
++    W = SCHUR_DEV_WORK[]
++    if W !== nothing && W.conn === mesh.connijk && W.je === params.metrics.Je &&
++       W.ncm === A && W.op === op && W.npoin == npoin && W.nimp == nimp
++        return W
++    end
++    z() = CUDA.zeros(Float64, npoin)
++    W = SchurDevWork(mesh.connijk, params.metrics.Je, A, op, npoin, nimp,
++                     [z() for _ = 1:nimp], [z() for _ = 1:nimp], z(),
++                     z(), z(), z(), z(), z(), z(), z())
++    SCHUR_DEV_WORK[] = W
++    return W
++end
++
++#-----------------------------------------------------------------------------
++# device copies of the per-node coefficients the two host loops read
++#
++# `tpe` and `G` are computed on the HOST with `_sch_tpe` / `_sch_G` themselves
++# and uploaded, so the kernels consume exactly the values the host loops would
++# (re-deriving them on the device would be a second, possibly last-bit
++# different, definition of the same coefficient).
++#-----------------------------------------------------------------------------
++const SCHUR_DEV_COEF = Ref{Any}(nothing)
++
++function _schur_dev_coefs(op, npoin::Int, lqt::Int)
++    c = SCHUR_DEV_COEF[]
++    if c !== nothing && c.op === op && c.gen == FIMP_COEF_GEN[] &&
++       c.n == npoin && c.lqt == lqt
++        return c
++    end
++    up(x) = CuArray(Vector{Float64}(x))
++    LQ = (lqt & 1) != 0; LP = (lqt & 2) != 0
++    tpe = Vector{Float64}(undef, npoin)
++    Gx = similar(tpe); Gy = similar(tpe); Gz = similar(tpe)
++    @inbounds for ip = 1:npoin
++        tpe[ip] = _sch_tpe(op, ip, lqt)
++        gx, gy, gz = _sch_G(op, ip, lqt)
++        Gx[ip] = gx; Gy[ip] = gy; Gz[ip] = gz
++    end
++    c = (op = op, gen = FIMP_COEF_GEN[], n = npoin, lqt = lqt,
++         tb = up(op.thetabar), β = up(op.beta), cgr = up(op.gammarho),
++         tpe = up(tpe), Gx = up(Gx), Gy = up(Gy), Gz = up(Gz),
++         cqb = LQ ? up(op.qtbar) : nothing, cgq = LQ ? up(op.gq) : nothing,
++         cpb = LP ? up(op.qpbar) : nothing, cgp = LP ? up(op.gp) : nothing,
++         dtx = up(op.dtbdx), dty = up(op.dtbdy), dtz = up(op.dtbdz),
++         dqx = LQ ? up(op.dqbdx) : nothing, dqy = LQ ? up(op.dqbdy) : nothing,
++         dqz = LQ ? up(op.dqbdz) : nothing,
++         dpx = LP ? up(op.dpbdx) : nothing, dpy = LP ? up(op.dpbdy) : nothing,
++         dpz = LP ? up(op.dpbdz) : nothing)
++    SCHUR_DEV_COEF[] = c
++    return c
++end
++
++#-----------------------------------------------------------------------------
++# kernels -- each is one of the host loops, expression for expression
++#-----------------------------------------------------------------------------
++# schur_setup_rhs!, first loop: q_k, s_k, p_k, q_b and c = b_m + lam*g*zhat*q_b/tpe
++@inline function _kdev_setup_a!(qk, sk, pk, qb, crx, cry, crz,
++                                bρ, bu, bv, bw, bθ, bq, bp,
++                                tb, β, qtbar, gq, qpbar, gp, tpe,
++                                λ, g, ::Val{LQ}, ::Val{LP}, n) where {LQ, LP}
++    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
++    i <= n || return nothing
++    @inbounds begin
++        bρi = bρ[i]
++        qki = bθ[i] - tb[i] * bρi
++        ski = LQ ? bq[i] - qtbar[i] * bρi : 0.0
++        pki = LP ? bp[i] - qpbar[i] * bρi : 0.0
++        qbi = qki + (LQ ? gq[i] / β[i] * ski : 0.0) +
++                    (LP ? gp[i] / β[i] * pki : 0.0)
++        qk[i] = qki; sk[i] = ski; pk[i] = pki; qb[i] = qbi
++        crx[i] = bu[i]
++        cry[i] = bv[i]
++        crz[i] = bw[i] + λ * g * qbi / tpe[i]
++    end
++    return nothing
++end
++
++# schur_setup_rhs!, last loop: q_b -= lam*(W m_b).G, cache m_b, rhs
++@inline function _kdev_setup_b!(rhs, qb, mbx, mby, mbz, mx, my, mz, dd, bρ,
++                                wall, wallx, wally, tpe, Gx, Gy, Gz, λ, n)
++    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
++    i <= n || return nothing
++    @inbounds begin
++        mxv = wallx[i] ? 0.0 : mx[i]
++        myv = wally[i] ? 0.0 : my[i]
++        mzv = wall[i]  ? 0.0 : mz[i]
++        qbi = qb[i] - λ * (mxv * Gx[i] + myv * Gy[i] + mzv * Gz[i])
++        qb[i] = qbi
++        mbx[i] = mx[i]; mby[i] = my[i]; mbz[i] = mz[i]
++        rhs[i] = bρ[i] - λ * dd[i] + qbi / tpe[i]
++    end
++    return nothing
++end
++
++# schur_recover!'s host loop, after the P-driven momentum is in mx/my/mz
++@inline function _kdev_recover!(Uρ, Uu, Uv, Uw, Uθ, Uq, Up,
++                                P, bρ, bu, bv, bw,
++                                mx, my, mz, mbx, mby, mbz, qb, qk, sk, pk,
++                                tpe, Gx, Gy, Gz, tb, β, cgr, qtbar, gq, qpbar, gp,
++                                dtx, dty, dtz, dqx, dqy, dqz, dpx, dpy, dpz,
++                                wall, wallx, wally, λ,
++                                ::Val{LQ}, ::Val{LP}, ::Val{DW}, n) where {LQ, LP, DW}
++    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
++    i <= n || return nothing
++    @inbounds begin
++        mxv = wallx[i] ? 0.0 : mx[i]
++        myv = wally[i] ? 0.0 : my[i]
++        mzv = wall[i]  ? 0.0 : mz[i]
++        qev = qb[i] - λ * (mxv * Gx[i] + myv * Gy[i] + mzv * Gz[i])
++        Pβ = P[i] / β[i]
++        ρ = (Pβ - qev) / tpe[i]
++        Uρ[i] = ρ
++        # the Theta and Q parts apart, from the FULL momentum (P-driven + m_b)
++        fx = wallx[i] ? 0.0 : mx[i] + mbx[i]
++        fy = wally[i] ? 0.0 : my[i] + mby[i]
++        fz = wall[i]  ? 0.0 : mz[i] + mbz[i]
++        q = (LQ | LP) ? qk[i] - λ * (fx * dtx[i] + fy * dty[i] + fz * dtz[i]) : qev
++        Θ = cgr[i] == 0.0 ? Pβ : q + tb[i] * ρ
++        if LQ
++            sres = sk[i] - λ * (fx * dqx[i] + fy * dqy[i] + fz * dqz[i])
++            Uq[i] = sres + qtbar[i] * ρ
++        end
++        if LP
++            ures = pk[i] - λ * (fx * dpx[i] + fy * dpy[i] + fz * dpz[i])
++            Up[i] = ures + qpbar[i] * ρ
++        end
++        Uu[i] = mx[i] + mbx[i]
++        Uv[i] = my[i] + mby[i]
++        Uw[i] = mz[i] + mbz[i]
++        # wall-normal momentum rows are identity rows under HEVI_DIRICHLET_WALLS
++        if DW
++            wall[i]  && (Uw[i] = bw[i])
++            wallx[i] && (Uu[i] = bu[i])
++            wally[i] && (Uv[i] = bv[i])
++        end
++        Uθ[i] = Θ
++    end
++    return nothing
++end
++
++# dst[off + ip] = X[ip, q] + qe[ip, ieq]
++@inline function _kdev_dst!(dst, Xq, qed, doff, qoff, n)
++    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
++    i <= n || return nothing
++    @inbounds dst[doff + i - 1] = Xq[i] + qed[qoff + i - 1]
++    return nothing
++end
++
++#-----------------------------------------------------------------------------
++# the three phases
++#-----------------------------------------------------------------------------
++# `_gpu_schur_setup_rhs!` with the device five-field rhs
++function _schur_dev_setup_rhs!(D::SchurGPUData, W::SchurDevWork, cc, op, params, λ::Float64)
++    sch = params.imex.schur
++    _schur_gpu_coeffs!(D, op, sch.pc, λ)
++    g = PhysicalConst{Float64}().g
++    N = D.ngl; npoin = D.npoin
++    sρ, su, sv, sw, sθ, sq, sp = op.slot
++    lqt = _sch_lqt(op)
++    LQ = (lqt & 1) != 0; LP = (lqt & 2) != 0
++    nb = cld(npoin, 256)
++    Bf = W.Bf
++    @cuda threads = 256 blocks = nb _kdev_setup_a!(W.qk, W.sk, W.pk, W.qb, D.rx, D.ry, D.rz,
++        Bf[sρ], Bf[su], Bf[sv], Bf[sw], Bf[sθ],
++        LQ ? Bf[sq] : Bf[sθ], LP ? Bf[sp] : Bf[sθ],
++        cc.tb, cc.β, LQ ? cc.cqb : cc.tb, LQ ? cc.cgq : cc.tb,
++        LP ? cc.cpb : cc.tb, LP ? cc.cgp : cc.tb, cc.tpe,
++        λ, g, Val(LQ), Val(LP), npoin)
++    # m_b = A^-1 c  (P = 0, known = true), then Div[W m_b]
++    _gpu_ainv!(D, λ)
++    D.px .= D.mx; D.py .= D.my; D.pz .= D.mz
++    _gpu_project_n!((D.px, D.py, D.pz), D)
++    @cuda threads = (N, N, N) blocks = D.nelem _kdiv!(D.relT1, D.px, D.py, D.pz,
++        D.wall, D.wallx, D.wally, D.cT, D.Gm, D.DT, Val(N))
++    _gpu_assemble!(D.d, D.relT1, D)
++    @cuda threads = 256 blocks = nb _kdev_setup_b!(D.B, W.qb, W.mbx, W.mby, W.mbz,
++        D.mx, D.my, D.mz, D.d, Bf[sρ], D.wall, D.wallx, D.wally,
++        cc.tpe, cc.Gx, cc.Gy, cc.Gz, λ, npoin)
++    return D.B
++end
++
++# `_gpu_schur_momentum_P!` with the pressure already on the device
++function _schur_dev_momentum_P!(D::SchurGPUData, P, λ::Float64)
++    g = PhysicalConst{Float64}().g
++    N = D.ngl
++    D.Pb .= P ./ D.beta
++    _gpu_project!(D.Pb, D)
++    D.Pb .*= D.beta
++    @cuda threads = (N, N, N) blocks = D.nelem _kgrad!(D.relT3[1], D.relT3[2], D.relT3[3],
++        D.Pb, D.cT, D.Gm, D.DT, Val(N))
++    _gpu_assemble_n!((D.gx, D.gy, D.gz), D.relT3, D)
++    if HEVI_DIRICHLET_WALLS[]
++        D.gx .= ifelse.(D.wallx, 0.0, D.gx); D.gy .= ifelse.(D.wally, 0.0, D.gy)
++        D.gz .= ifelse.(D.wall, 0.0, D.gz)
++    end
++    D.rx .= -λ .* D.gx; D.ry .= -λ .* D.gy
++    D.rz .= -λ .* D.gz .- (λ * g) .* (P .* D.ibt)
++    _gpu_ainv!(D, λ)
++    return D
++end
++
++# schur_recover!'s second half, on the device
++function _schur_dev_recover!(D::SchurGPUData, W::SchurDevWork, cc, op, λ::Float64)
++    N = D.ngl; npoin = D.npoin
++    sρ, su, sv, sw, sθ, sq, sp = op.slot
++    lqt = _sch_lqt(op)
++    LQ = (lqt & 1) != 0; LP = (lqt & 2) != 0
++    nb = cld(npoin, 256)
++    _schur_dev_momentum_P!(D, D.X, λ)
++    Xf = W.Xf
++    @cuda threads = 256 blocks = nb _kdev_recover!(Xf[sρ], Xf[su], Xf[sv], Xf[sw], Xf[sθ],
++        LQ ? Xf[sq] : Xf[sθ], LP ? Xf[sp] : Xf[sθ],
++        D.X, W.Bf[sρ], W.Bf[su], W.Bf[sv], W.Bf[sw],
++        D.mx, D.my, D.mz, W.mbx, W.mby, W.mbz, W.qb, W.qk, W.sk, W.pk,
++        cc.tpe, cc.Gx, cc.Gy, cc.Gz, cc.tb, cc.β, cc.cgr,
++        LQ ? cc.cqb : cc.tb, LQ ? cc.cgq : cc.tb,
++        LP ? cc.cpb : cc.tb, LP ? cc.cgp : cc.tb,
++        cc.dtx, cc.dty, cc.dtz,
++        LQ ? cc.dqx : cc.dtx, LQ ? cc.dqy : cc.dty, LQ ? cc.dqz : cc.dtz,
++        LP ? cc.dpx : cc.dtx, LP ? cc.dpy : cc.dty, LP ? cc.dpz : cc.dtz,
++        D.wall, D.wallx, D.wally, λ, Val(LQ), Val(LP),
++        Val(HEVI_DIRICHLET_WALLS[]), npoin)
++    return Xf
++end
++
++const SCHUR_DEV_CHECKED = Ref(false)
++
++const _DEV_T = zeros(2)      # (GMRES seconds, solves) on the device path
++
++# Same counters `schur_gpu_solve!` prints for the host path, plus the per-solve
++# count of the Krylov loop's reductions and device->host copies (GM_* in
++# schur_gpu.jl). COUNTERS ONLY -- no extra synchronisation is added here; the
++# matvec/orth seconds are the ones _gpu_gmres_ls! itself keeps.
++function _dev_gmres_report(D, n, tg)
++    (n > 0 && n % 30 == 0) || return nothing
++    MPI.Comm_rank(D.comm) == 0 || return nothing
++    @printf(" [schur gpu dev] %d solves: %.3f s each; per iteration: matvec %.2f ms, precond %.2f ms, orth %.2f ms; per solve: fused! %d, wdot %d, D2H %d\n",
++            n, tg / n, 1e3 * D.tm[1] / max(D.nm[1], 1), 1e3 * D.tm[2] / max(D.nm[2], 1),
++            1e3 * D.tm[3] / max(D.nm[3], 1), GM_NFUSED[], GM_NWDOT[], GM_ND2H[])
++    nmv = max(D.nm[1], 1)
++    io = IOBuffer()
++    @printf(io, " [schur gpu split dev] rank %d, ms per matvec:", MPI.Comm_rank(D.comm))
++    for k in (1:8..., 13:15...)
++        @printf(io, " %s %.2f", GPU_SUBNAMES[k], 1e3 * GPU_SUBT[k] / nmv)
++    end
++    println(String(take!(io))); flush(stdout)
++    return nothing
++end
++
++"""
++    imex3d_solve_schur_dev!(d_dst, d_src, params, gdt) -> d_dst
++
++`d_dst = qe + (I - gdt*A)^-1 (d_src - qe)` through the scalar Schur system,
++with every point-sized loop on the device. The drop-in for
++`imex3d_solve_schur!` on device-resident state (see schur_dev.jl's header).
++"""
++function imex3d_solve_schur_dev!(d_dst::CuArray, d_src::CuArray, params, gdt::Real)
++
++    imex  = params.imex
++    sch   = imex.schur
++    op    = imex.op
++    npoin = Int(params.mesh.npoin)
++    g     = Float64(gdt)
++    lqt   = _sch_lqt(op)
++    vars  = op.vars
++    D = _schur_gpu_data(params, op, sch)::SchurGPUData
++    W = _schur_dev_work(params, op, sch)::SchurDevWork
++    cc = _schur_dev_coefs(op, npoin, lqt)
++    qc = _fimp_qe_dev(params); qed = qc.q; mq = qc.m
++    nb = cld(npoin, 256)
++
++    # five-field right-hand side, on the device
++    for (q, ieq) in enumerate(vars)
++        off = (ieq - 1) * npoin
++        @cuda threads = 256 blocks = nb _kv_sub!(W.Bf[q], d_src, qed, off + 1,
++                                                (ieq - 1) * mq + 1, npoin)
++    end
++
++    # five-field -> scalar right-hand side (D.B), caching q_b and m_b
++    _tsr = hevi_tic()
++    _schur_dev_setup_rhs!(D, W, cc, op, params, g)
++    if hevi_prof_on()
++        HEVI_PROFILE.t_srhs += (time_ns() - _tsr) * 1e-9; HEVI_PROFILE.n_srhs += 1
++    end
++
++    # GMRES: rhs in D.B, warm start in D.X, answer left in D.X
++    D_ghost_p[] = params.cache_ghost_p; D_ghost_c[] = params.cache_ghost_c
++    warm = imex.warm_start
++    warm && copyto!(D.X, W.P)
++    lscat = get(params.inputs, :ladapt, false) == true
++    hevi_trace("    IMEX/Schur dev: entering GMRES on the scalar system, gdt=", g)
++    _tg = hevi_tic()
++    iters, rel, converged = get(ENV, "JEXPRESSO_SCHUR_GPU_LOWSYNCH", "1") == "1" ?
++        _gpu_gmres_ls!(D, sch.ws, g, lscat; warm = warm) :
++        _gpu_gmres!(D, sch.ws, g, lscat; warm = warm)
++    if hevi_prof_on()
++        _DEV_T[1] += (time_ns() - _tg) * 1e-9
++        _DEV_T[2] += 1
++        _dev_gmres_report(D, Int(_DEV_T[2]), _DEV_T[1])
++    end
++    copyto!(W.P, D.X)
++    hevi_trace("    IMEX/Schur dev: GMRES done in ", iters, " iterations, rel. residual ", rel)
++    if !converged && MPI.Comm_rank(imex.comm) == 0
++        @warn string("IMEX3D/Schur (dev): the scalar stage solve did not reach its ",
++                     "tolerance -- ", iters, " iterations left a relative residual of ",
++                     rel, " against :imex_rtol = ", sch.ws.rtol, ". Raise ",
++                     ":imex_maxiter, raise :imex_restart, or lower Δt.") maxlog = 20
++    end
++
++    # rebuild the five fields from the pressure, on the device
++    _trc = hevi_tic()
++    _schur_dev_recover!(D, W, cc, op, g)
++    if hevi_prof_on()
++        HEVI_PROFILE.t_srec += (time_ns() - _trc) * 1e-9; HEVI_PROFILE.n_srec += 1
++    end
++
++    d_dst === d_src || copyto!(d_dst, d_src)
++    for (q, ieq) in enumerate(vars)
++        off = (ieq - 1) * npoin
++        @cuda threads = 256 blocks = nb _kdev_dst!(d_dst, W.Xf[q], qed, off + 1,
++                                                  (ieq - 1) * mq + 1, npoin)
++    end
++
++    if get(ENV, "JEXPRESSO_SCHUR_DEV_CHECK", "0") == "1" && !SCHUR_DEV_CHECKED[]
++        SCHUR_DEV_CHECKED[] = true
++        _schur_dev_check(d_dst, d_src, D, W, params, g)
++    end
++
++    if IMEX_MONITOR[] && sch.ws.nsolve % IMEX_MONITOR_EVERY[] == 0 &&
++       MPI.Comm_rank(imex.comm) == 0
++        @printf(" [imex/schur] %d solves, %.1f Krylov iterations each on average; last %d at %.2e, worst %.2e\n",
++                sch.ws.nsolve, sch.ws.niter / max(sch.ws.nsolve, 1), sch.ws.last_iters,
++                sch.ws.last_relres, sch.ws.worst_relres)
++        flush(stdout)
++    end
++    return d_dst
++end
++
++# JEXPRESSO_SCHUR_DEV_CHECK=1: run the host solve once on the same input and
++# report how far the device path is from it (B, the scalar rhs, the recovered
++# five fields, and the final dst). Diagnostics only -- it perturbs the host
++# `sch` workspace (its counters and its warm start), never the device state.
++function _schur_dev_check(d_dst, d_src, D::SchurGPUData, W::SchurDevWork, params, gdt::Float64)
++    imex = params.imex; sch = imex.schur; op = imex.op
++    # the device answers FIRST: the host solve below reuses D.B / D.X
++    bdev = [Array(W.Bf[q]) for q = 1:op.nimp]
++    rhsdev = Array(D.B)
++    xdev = [Array(W.Xf[q]) for q = 1:op.nimp]
++    dstdev = Array(d_dst)
++    hb = copyto!(Vector{Float64}(undef, length(d_src)), d_src)
++    hd = similar(hb)
++    imex3d_solve_schur!(hd, hb, params, gdt)
++    comm = params.mesh.parts.comm
++    cmp(name, a, b) = begin
++        d = MPI.Allreduce(maximum(abs, a .- b; init = 0.0), MPI.MAX, comm)
++        s = MPI.Allreduce(maximum(abs, b; init = 0.0), MPI.MAX, comm)
++        MPI.Comm_rank(comm) == 0 &&
++            @printf(" # [schur dev check] %s: max |dev - host| = %.3e (max |host| %.3e)\n",
++                    name, d, s)
++        flush(stdout)
++    end
++    for (q, ieq) in enumerate(op.vars)
++        cmp("B[:, $q]", bdev[q], imex.B[:, q])
++    end
++    cmp("scalar rhs", rhsdev, sch.R)
++    for (q, ieq) in enumerate(op.vars)
++        cmp("X[:, $q]", xdev[q], imex.X[:, q])
++    end
++    cmp("dst", dstdev, hd)
++    return nothing
++end
++
++# JEXPRESSO_SCHUR_DEV_SOLVE=0 keeps the old host bridge in _ark_step_dev!
++SCHUR_DEV_ON[] = get(ENV, "JEXPRESSO_SCHUR_DEV_SOLVE", "1") == "1"
+diff -ruN gigales_imex_bench_s3/src/kernel/solvers/hevi/schur_gpu.jl gigales_imex_gpuA/src/kernel/solvers/hevi/schur_gpu.jl
+--- a/src/kernel/solvers/hevi/schur_gpu.jl	2026-11-03 09:17:53.854793615 +0800
++++ b/src/kernel/solvers/hevi/schur_gpu.jl	2026-11-04 00:05:22.707901877 +0800
+@@ -887,9 +887,20 @@
+ #-----------------------------------------------------------------------------
+ # GMRES (krylov.jl's gmres_solve!, basis on the device)
+ #-----------------------------------------------------------------------------
++#-----------------------------------------------------------------------------
++# per-solve counters of the Krylov loop's host-side traffic, so the two callers
++# of `_gpu_gmres_ls!` (schur_gpu_solve! and imex3d_solve_schur_dev!) can state
++# how many reductions and device->host copies one solve performs. COUNTERS
++# ONLY: no synchronisation, nothing that changes what is timed.
++#-----------------------------------------------------------------------------
++const GM_NFUSED = Ref(0)     # fused! calls: 2 gemv + 1 D2H + 1 Allreduce each
++const GM_NWDOT  = Ref(0)     # _gpu_wdot calls: 1 dot + 1 Allreduce each
++const GM_ND2H   = Ref(0)     # device->host copies inside the loop
++
+ @inline function _gpu_wdot(a, b, D::SchurGPUData)
+     D.ww .= D.w .* b
+     s = dot(a, D.ww)
++    GM_NWDOT[] += 1; GM_ND2H[] += 1
+     return D.nranks > 1 ? MPI.Allreduce(s, MPI.SUM, D.comm) : s
+ end
+ # out = V[:, 1:j]' (w .* W), summed over ranks, on the device
+@@ -912,6 +923,7 @@
+     tic() = (prof && CUDA.synchronize(); time_ns())
+     toc!(k, t0) = (prof && (CUDA.synchronize(); D.tm[k] += (time_ns() - t0) * 1e-9; D.nm[k] += 1))
+     warm || fill!(X, 0.0)
++    GM_NFUSED[] = 0; GM_NWDOT[] = 0; GM_ND2H[] = 0
+     bnorm = sqrt(max(_gpu_wdot(B, B, D), 0.0))
+     ws.nsolve += 1
+     if !(bnorm > 0.0)
+@@ -1019,6 +1031,7 @@
+     tic() = (prof && CUDA.synchronize(); time_ns())
+     toc!(k, t0) = (prof && (CUDA.synchronize(); D.tm[k] += (time_ns() - t0) * 1e-9; D.nm[k] += 1))
+     warm || fill!(X, 0.0)
++    GM_NFUSED[] = 0; GM_NWDOT[] = 0; GM_ND2H[] = 0
+     bnorm = sqrt(max(_gpu_wdot(B, B, D), 0.0))
+     ws.nsolve += 1
+     if !(bnorm > 0.0)
+@@ -1038,6 +1051,7 @@
+         mul!(view(D.Gd, 1:j), transpose(Vj), view(D.PW, :, 1))
+         mul!(view(D.Gd, j + 1:2j), transpose(Vj), view(D.PW, :, 2))
+         g = Array(view(D.Gd, 1:2j))
++        GM_NFUSED[] += 1; GM_ND2H[] += 1
+         D.nranks > 1 && MPI.Allreduce!(g, MPI.SUM, D.comm)
+         return reshape(g, j, 2)
+     end
+@@ -1215,9 +1229,10 @@
+         println(String(take!(io))); flush(stdout)
+     end
+     if hevi_prof_on() && D.nm[5] % 30 == 0
+-        @printf(" [schur gpu] %d solves: %.3f s each (upload %.4f); per iteration: matvec %.2f ms, precond %.2f ms, orth %.2f ms\n",
++        @printf(" [schur gpu] %d solves: %.3f s each (upload %.4f); per iteration: matvec %.2f ms, precond %.2f ms, orth %.2f ms; per solve: fused! %d, wdot %d, D2H %d\n",
+                 D.nm[5], D.tm[5] / D.nm[5], D.tm[4] / D.nm[4], 1e3 * D.tm[1] / max(D.nm[1], 1),
+-                1e3 * D.tm[2] / max(D.nm[2], 1), 1e3 * D.tm[3] / max(D.nm[3], 1))
++                1e3 * D.tm[2] / max(D.nm[2], 1), 1e3 * D.tm[3] / max(D.nm[3], 1),
++                GM_NFUSED[], GM_NWDOT[], GM_ND2H[])
+         flush(stdout)
+     end
+     return res
+diff -ruN gigales_imex_bench_s3/src/kernel/solvers/hevi/schur_stage.jl gigales_imex_gpuA/src/kernel/solvers/hevi/schur_stage.jl
+--- a/src/kernel/solvers/hevi/schur_stage.jl	2026-10-27 18:05:44.061486655 +0800
++++ b/src/kernel/solvers/hevi/schur_stage.jl	2026-11-03 23:32:52.445421760 +0800
+@@ -59,6 +59,11 @@
+ """
+ # set by schur_gpu.jl when it is loaded (JEXPRESSO_SCHUR_GPU=1)
+ const SCHUR_GPU_ON = Ref(false)
++# set by schur_dev.jl when the device-in/device-out stage solve is loaded: the
++# `_ark_step_dev!` bridge (JEXPRESSO_STATE_DEV=1) is replaced by
++# imex3d_solve_schur_dev! when this is on. False without schur_dev.jl, so the
++# device state step keeps its host bridge.
++const SCHUR_DEV_ON = Ref(false)
+ # f_imp and the Schur set-up / recovery on the device: the operator tests themselves
+ # (_fimp_gpu_ok, _schur_gpu_stage_on) are in schur_gpu.jl and are reached only when it is loaded,
+ # so a CPU-only IMEX run (JEXPRESSO_SCHUR_GPU=0) takes the host path

@@ -1,4 +1,7 @@
-Base.@kwdef mutable struct St_Wall_model{T <: AbstractFloat, dims1, dims2, dims3, backend, VT}
+Base.@kwdef mutable struct St_Wall_model{T <: AbstractFloat, backend, VT}
+    dims1::Any   # array size: a field, not a type parameter, so the type does not change with the mesh
+    dims2::Any   # array size: a field, not a type parameter, so the type does not change with the mesh
+    dims3::Any   # array size: a field, not a type parameter, so the type does not change with the mesh
 
     τ_f::VT = KernelAbstractions.zeros(backend,  T, dims1)
     wθ::VT  = KernelAbstractions.zeros(backend,  T, dims2)
@@ -33,6 +36,6 @@ function allocate_Wall_model(nface, ngl, T, backend; lwall_model=false, lmoist=f
     end
 
     VT = typeof(KernelAbstractions.zeros(backend, T, dims1))
-    wm = St_Wall_model{T, dims1, dims2, dims3, backend, VT}()
+    wm = St_Wall_model{T, backend, VT}(dims1 = dims1, dims2 = dims2, dims3 = dims3)
     return wm
 end

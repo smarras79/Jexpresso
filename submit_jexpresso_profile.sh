@@ -2,12 +2,10 @@
 #=============================================================================
 #  Jexpresso profile run.
 #
-#      sbatch submit_Jexpresso_profile.sh
+#      sbatch submit_jexpresso_profile.sh
 #
-#  NO ARGUMENTS. Which stage solve runs is the DECK's business, not this
-#  file's: it is `use_imex` / `use_schur` in the case's user_inputs.jl, both
-#  on by default. On the 64x64x60 decks `use_schur = !_vdiff`, so DBG_VDIFF=0
-#  is what selects the Schur arm (with explicit vertical diffusion).
+#  The LESICP2-64x64x60 preset runs IMEX with explicit vertical diffusion
+#  and the Schur stage solve by default. DBG_VDIFF=1 disables Schur.
 #  This script sets resources and runs the case.
 #
 #  EDIT THE TWO BLOCKS MARKED "EDIT ME". Nothing else in this file needs
@@ -17,7 +15,7 @@
 #  For a one-off A/B without editing the deck, set the variable in the
 #  environment and it is passed through:
 #
-#      DBG_SCHUR=0 sbatch submit_Jexpresso_profile.sh     # five-field arm
+#      DBG_SCHUR=0 sbatch submit_jexpresso_profile.sh     # five-field arm
 #
 #  WHAT STILL GUARDS THE A/B. This used to demand `schur` or `full` as an
 #  argument so that a forgotten word could not silently run the wrong arm. The
@@ -41,7 +39,7 @@
 #      julia tools/pick_nranks.jl <nelemx> <nelemy> <nelemz> <nop> <max_cores>
 #
 #  Answers for the cases here:
-#      LESICP2-64x64x60-imex   256  (16 x 16 over 64 x 64 columns)  <- set below
+#      LESICP-imex with LESICP2-64x64x60 uses 256 ranks (16 x 16).
 #      rtb3d_schur              25  (5 x 5 over 20 x 20)
 #      rtb2d_schur               4  (a slab has only 20 columns)
 #
@@ -73,7 +71,8 @@
 #  WHAT TO RUN.
 #-----------------------------------------------------------------------------
 EQS="CompEuler"
-CASE="LESICP2-64x64x60-imex"
+CASE="LESICP-imex"
+export LESICP_PRESET="${LESICP_PRESET:-LESICP2-64x64x60}"
 #CASE="LESICP2-64x64x60-dynsgs"
 TEND="10800.0"
 MESH=""
@@ -91,8 +90,7 @@ set -u
 if [ $# -gt 0 ]; then
     echo "ERROR: this script takes no arguments (got '$1')." >&2
     echo "       Which stage solve runs is set in the deck --" >&2
-    echo "       use_imex / use_schur in problems/$EQS/$CASE/user_inputs.jl," >&2
-    echo "       default. For a one-off five-field run:" >&2
+    echo "       see problems/$EQS/$CASE/user_inputs.jl. For a one-off five-field run:" >&2
     echo "           DBG_SCHUR=0 sbatch $(basename "$0")" >&2
     exit 2
 fi
@@ -119,6 +117,9 @@ cd "$ROOT" || exit 1
 # and the Krylov knobs below.
 export DBG_TEND="${DBG_TEND:-$TEND}"
 [ -n "${DBG_MESH:-$MESH}" ] && export DBG_MESH="${DBG_MESH:-$MESH}"
+if [ "$CASE" = LESICP-imex ] && [ -n "${DBG_MESH:-}" ]; then
+    export DBG_GMSH="${DBG_GMSH:-$DBG_MESH}"
+fi
 # THE LAUNCHER DOES NOT SET rtol OR restart. It used to default them to 1.0e-8
 # and 20 -- the rtb values -- which silently OVERRODE any deck with its own
 # tuning. LESICP2 ships 1.0e-6 and 30 for a reason (it runs at CFL_h 2.77), and

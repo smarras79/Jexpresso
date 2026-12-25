@@ -1,3 +1,10 @@
+# Coordinate keys for matching periodic nodes: rounded to 5 digits AND with the signed zero normalised
+# (-0.0 + 0.0 = 0.0). gmsh can write a zero coordinate as -4.5e-8 on one periodic face and +4.5e-8 on the
+# opposite one (a z-extruded box: the opposite boundary line is laid out from the other end); both round to
+# zero, but -0.0 and 0.0 are different Dict/Set keys (isequal, hash), so that column was never paired and
+# lost its periodic coupling (10-27: two columns at the mid-points of the periodic faces blew up at step 1).
+@inline _pkey(v) = round(v; digits = 5) + 0.0
+
 
 function restructure4periodicity_1D!(mesh,
                                      coords,
@@ -1464,7 +1471,7 @@ function restructure4periodicity_3D_sorted!(mesh, norm, periodic_direction)
         # Deduplicate by (x, y, z, is_corner) so that at NCF periodic positions a
         # child-corner node and a coarse-neighbor mid-edge node at the same coordinate
         # are both kept and paired independently with their correct periodic partners.
-        coords = collect(zip(round.(x; digits=5), round.(y; digits=5), round.(z; digits=5), global_is_corner))
+        coords = collect(zip(_pkey.(x), _pkey.(y), _pkey.(z), global_is_corner))
         uniq_idx = unique(i -> coords[i], eachindex(coords))
         un_gathered_x = collect(@view x[uniq_idx])
         un_gathered_y = collect(@view y[uniq_idx])
@@ -1499,7 +1506,7 @@ function restructure4periodicity_3D_sorted!(mesh, norm, periodic_direction)
             max_node_lookup = Dict{NTuple{3,Float64}, NTuple{3,Int}}()
             for idx in eachindex(ax_arr)
                 abs(ax_arr[idx] - axmax) < 1e-4 || continue
-                key = (round(t1_arr[idx]; digits=5), round(t2_arr[idx]; digits=5),
+                key = (_pkey(t1_arr[idx]), _pkey(t2_arr[idx]),
                        Float64(un_is_corner[idx]))
                 max_node_lookup[key] = (un_updated_global_per_gip[idx],
                                         un_updated_global_owner[idx], idx)
@@ -1508,7 +1515,7 @@ function restructure4periodicity_3D_sorted!(mesh, norm, periodic_direction)
             vec = fill!(similar(norm), 0.0)
             for idx_i in eachindex(ax_arr)
                 abs(ax_arr[idx_i] - axmin) < 1e-4 || continue
-                key = (round(t1_arr[idx_i]; digits=5), round(t2_arr[idx_i]; digits=5),
+                key = (_pkey(t1_arr[idx_i]), _pkey(t2_arr[idx_i]),
                        Float64(un_is_corner[idx_i]))
                 # No max-side node at same position with same corner type →
                 # NCF-periodic or hanging node; leave unmerged.
@@ -1577,6 +1584,28 @@ function restructure4periodicity_3D_sorted!(mesh, norm, periodic_direction)
                 # If determine_colinearity fails for a position-matched pair it means
                 # numerical noise; skip rather than crash.
             end
+        end
+        # _GIP_CLOSURE (2026-11-04): changes_ip 只做一次映射。周期角点的四张映像会被
+        # x-pass 和 y-pass 各自两两合并（A->B, C->D, 然后 B->D），不做传递闭包的话
+        # A 仍指向 B 而不是 D，角点就只合成了 2 组而不是 1 组 —— 角点的 DSS 少算一半，
+        # 误差持续注入，约 55 min 后炸成 NaN。这里把链走到底。
+        if !isempty(changes_ip)
+            for _round = 1:16
+                moved = false
+                for (k, v) in collect(changes_ip)
+                    vv = get(changes_ip, v, v)
+                    if vv != v
+                        changes_ip[k] = vv
+                        moved = true
+                    end
+                end
+                moved || break
+            end
+            # owner 跟着根走
+            for (k, v) in collect(changes_ip)
+                haskey(changes_owner, v) && (changes_owner[k] = changes_owner[v])
+            end
+            println_rank(" [_GIP_CLOSURE] changes_ip=", length(changes_ip), " changes_owner=", length(changes_owner))
         end
         updated_global_per_gip = [get(changes_ip, x, x) for x in global_per_gip]
         updated_owner = [get(changes_owner, x, owner[i])  for (i, x) in enumerate(global_per_gip)]
@@ -1713,12 +1742,12 @@ function restructure_el2gel_for_periodicity_3D!(mesh, _norm, periodic_direction)
             # Only conforming pairs (same centroid) are merged; NCF pairs are skipped.
             max_face_centroid = Dict{NTuple{2,Float64},Tuple{Int,Int,Int}}()
             for k in idx_max
-                key = (round(x1[k]; digits=5), round(x2[k]; digits=5))
+                key = (_pkey(x1[k]), _pkey(x2[k]))
                 max_face_centroid[key] = (all_gel[k], all_own[k], k)
             end
 
             for gi in idx_min
-                key = (round(x1[gi]; digits=5), round(x2[gi]; digits=5))
+                key = (_pkey(x1[gi]), _pkey(x2[gi]))
                 haskey(max_face_centroid, key) || continue  # NCF pair; no el2gel merge
                 gel_j_v, own_j_v, gj = max_face_centroid[key]
                 gel_i = get(changes_gel, all_gel[gi], all_gel[gi])
@@ -1971,12 +2000,12 @@ function collect_periodic_ncf_pairs_3D!(mesh, periodic_direction, elm2pelm)
             # Identify conforming faces by matching centroids on both sides.
             max_cmap = Dict{NTuple{2,Float64},Int}()
             for k in idx_max
-                key = (round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5))
+                key = (_pkey(all_cx1[k]), _pkey(all_cx2[k]))
                 max_cmap[key] = k
             end
             min_cmap = Dict{NTuple{2,Float64},Int}()
             for k in idx_min
-                key = (round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5))
+                key = (_pkey(all_cx1[k]), _pkey(all_cx2[k]))
                 min_cmap[key] = k
             end
             conform_keys_min = Set(keys(filter(kv -> haskey(max_cmap, kv[1]), min_cmap)))
@@ -1984,11 +2013,11 @@ function collect_periodic_ncf_pairs_3D!(mesh, periodic_direction, elm2pelm)
 
             # Nonconforming parent faces on each side (larger face, no exact centroid match).
             nonconform_max = filter(k -> begin
-                ky = (round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5))
+                ky = (_pkey(all_cx1[k]), _pkey(all_cx2[k]))
                 ky ∉ conform_keys_max
             end, idx_max)
             nonconform_min = filter(k -> begin
-                ky = (round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5))
+                ky = (_pkey(all_cx1[k]), _pkey(all_cx2[k]))
                 ky ∉ conform_keys_min
             end, idx_min)
 
@@ -1998,7 +2027,7 @@ function collect_periodic_ncf_pairs_3D!(mesh, periodic_direction, elm2pelm)
             # Each min-side nonconforming face is checked against every max-side
             # nonconforming face; up to 4 min children can map to one max parent.
             for k in idx_min
-                ky = (round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5))
+                ky = (_pkey(all_cx1[k]), _pkey(all_cx2[k]))
                 ky in conform_keys_min && continue     # conforming — skip
                 c1 = all_cx1[k]; c2 = all_cx2[k]
                 for p in nonconform_max
@@ -2024,7 +2053,7 @@ function collect_periodic_ncf_pairs_3D!(mesh, periodic_direction, elm2pelm)
 
             # max-side children (finer on max side, coarser parent on min side).
             for k in idx_max
-                ky = (round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5))
+                ky = (_pkey(all_cx1[k]), _pkey(all_cx2[k]))
                 ky in conform_keys_max && continue     # conforming — skip
                 c1 = all_cx1[k]; c2 = all_cx2[k]
                 for p in nonconform_min
@@ -2351,7 +2380,7 @@ function print_periodic_ncf_debug!(mesh)
         return cx, cy, cz
     end
 
-    r5(v) = round(v; digits=5)
+    r5(v) = _pkey(v)
     sep = "─────────────────────────────────────────────────────────────────────────"
 
     # Print a range of local-local NCF entries from non_conforming_facets.
@@ -2605,24 +2634,24 @@ function detect_periodic_ncf_parent_gels!(mesh, periodic_direction, elm2pelm)
 
             max_cmap = Dict{NTuple{2,Float64},Int}()
             for k in idx_max
-                max_cmap[(round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5))] = k
+                max_cmap[(_pkey(all_cx1[k]), _pkey(all_cx2[k]))] = k
             end
             min_cmap = Dict{NTuple{2,Float64},Int}()
             for k in idx_min
-                min_cmap[(round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5))] = k
+                min_cmap[(_pkey(all_cx1[k]), _pkey(all_cx2[k]))] = k
             end
             conform_keys_min = Set(keys(filter(kv -> haskey(max_cmap, kv[1]), min_cmap)))
             conform_keys_max = Set(keys(filter(kv -> haskey(min_cmap, kv[1]), max_cmap)))
 
-            nonconform_max = filter(k -> (round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5)) ∉ conform_keys_max, idx_max)
-            nonconform_min = filter(k -> (round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5)) ∉ conform_keys_min, idx_min)
+            nonconform_max = filter(k -> (_pkey(all_cx1[k]), _pkey(all_cx2[k])) ∉ conform_keys_max, idx_max)
+            nonconform_min = filter(k -> (_pkey(all_cx1[k]), _pkey(all_cx2[k])) ∉ conform_keys_min, idx_min)
 
             tol = 1e-8
             parent_gel_set = Set{eltype(elm2pelm)}()
 
             # min-side children → max-side parents
             for k in idx_min
-                (round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5)) in conform_keys_min && continue
+                (_pkey(all_cx1[k]), _pkey(all_cx2[k])) in conform_keys_min && continue
                 c1 = all_cx1[k]; c2 = all_cx2[k]
                 for p in nonconform_max
                     c1 > all_x1mn[p]-tol && c1 < all_x1mx[p]+tol &&
@@ -2635,7 +2664,7 @@ function detect_periodic_ncf_parent_gels!(mesh, periodic_direction, elm2pelm)
             end
             # max-side children → min-side parents
             for k in idx_max
-                (round(all_cx1[k]; digits=5), round(all_cx2[k]; digits=5)) in conform_keys_max && continue
+                (_pkey(all_cx1[k]), _pkey(all_cx2[k])) in conform_keys_max && continue
                 c1 = all_cx1[k]; c2 = all_cx2[k]
                 for p in nonconform_min
                     c1 > all_x1mn[p]-tol && c1 < all_x1mx[p]+tol &&
