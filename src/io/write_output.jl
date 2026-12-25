@@ -588,6 +588,9 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
             vtkf["schlieren",          VTKPointData()] = @view(schlieren[1:npoin, 2])
         end
 
+        # immersed boundary (:libm): signed distance and node type
+        ibm_vtk_fields!(vtkf, npoin)
+
         # Numerical schlieren (see kernel/physics/schlieren.jl). Written
         # straight to the file rather than through user_uout!, so switching
         # it on is one line in user_inputs.jl and needs no change to the
@@ -602,6 +605,9 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
             vtkf["schlieren_grad_rho", VTKPointData()] = @view(schlieren[1:npoin, 1])
             vtkf["schlieren",          VTKPointData()] = @view(schlieren[1:npoin, 2])
         end
+
+        # immersed boundary (:libm): signed distance and node type
+        ibm_vtk_fields!(vtkf, npoin)
 
         vtkf
     end

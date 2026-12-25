@@ -1419,6 +1419,34 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     end
 
     #
+    # Immersed boundary (kernel/boundaryconditions/immersed_boundary.jl):
+    #   :libm            the body is described by :ibm_geometry instead of the mesh
+    #   :ibm_method      "penalization" (slip-wall volume penalization, integrated exactly)
+    #   :ibm_eta         penalization time [s]; 0 = projection (direct forcing)
+    #   :ibm_eps         mask smoothing width [m] on the solid side; 0 = sharp
+    #   :ibm_solid_depth depth [m] below the surface from which the whole momentum is
+    #                    damped; < 0 = two node spacings, Inf = normal damping only
+    #
+    if(!haskey(inputs, :libm))
+        inputs[:libm] = false
+    end
+    if(!haskey(inputs, :ibm_method))
+        inputs[:ibm_method] = "penalization"
+    end
+    if(!haskey(inputs, :ibm_eta))
+        inputs[:ibm_eta] = 0.0
+    end
+    if(!haskey(inputs, :ibm_eps))
+        inputs[:ibm_eps] = 0.0
+    end
+    if(!haskey(inputs, :ibm_solid_depth))
+        inputs[:ibm_solid_depth] = -1.0
+    end
+    if inputs[:libm] == true && !haskey(inputs, :ibm_geometry)
+        error(" user_inputs.jl: :libm => true needs :ibm_geometry, e.g. (:circle, xc, yc, R).")
+    end
+
+    #
     # Viscous models:
     #
     if(!haskey(inputs, :lvisc))

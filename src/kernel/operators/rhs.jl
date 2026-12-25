@@ -944,6 +944,10 @@ function _build_rhs!(RHS, u, params, time)
     end
     
     _rhs_bc_micro_host!(u, params, time)
+    # immersed boundary: the wall treatment of the state, after the Dirichlet values
+    # (immersed_boundary.jl)
+    params.ibm === nothing || ibm_apply_state!(u, params.uaux, params.qp.qe, params.ibm,
+                                               Int(npoin), params.SOL_VARS_TYPE == PERT())
     end
 
      
@@ -1182,6 +1186,8 @@ function _build_rhs!(RHS, u, params, time)
     else
         @timeit_debug JEXPRESSO_TIMER "DSS_global_RHS" DSS_global_RHS!(@view(params.RHS[:,:]), params.g_dss_cache, params.neqs)
         params.bc_cons === nothing || apply_bc_constraints_rhs!(params.RHS, params.bc_cons)
+        # immersed boundary: the same treatment on the assembled tendency
+        params.ibm === nothing || ibm_apply_rhs!(params.RHS, params.ibm)
     end
     
     #if (rem(time, Δt) == 0 && time > 0.0)

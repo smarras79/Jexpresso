@@ -247,6 +247,7 @@ include(joinpath( "kernel", "boundaryconditions", "surface_integral.jl"))
 
 include(joinpath( "kernel", "boundaryconditions", "BCs.jl"))
 include(joinpath( "kernel", "boundaryconditions", "bc_constraints.jl"))
+include(joinpath( "kernel", "boundaryconditions", "immersed_boundary.jl"))
 
 include(joinpath( "kernel", "operators", "operators.jl"))
 

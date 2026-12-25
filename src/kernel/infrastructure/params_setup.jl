@@ -610,6 +610,11 @@ function params_setup(sem,
         println_rank(" # Dirichlet constraints: $(nfix) (node, component) value constraints, $(nnp) no-penetration nodes (incl. copies)"; msg_rank = rank, suppress = sem.mesh.msg_suppress)
     end
 
+    #------------------------------------------------------------------------------------
+    # Immersed boundary (:libm; immersed_boundary.jl). nothing when it is off.
+    #------------------------------------------------------------------------------------
+    ibm = build_ibm(sem.mesh, inputs, qp.neqs, Δt, backend, sem.AD; rank = rank)
+
     if (sem.mesh.lLaguerre ||
         inputs[:llaguerre_1d_right] || inputs[:llaguerre_1d_left])
         g_dss_cache = setup_assembler(sem.mesh.SD, RHS, sem.mesh.ip2gip, sem.mesh.gip2owner)
@@ -653,6 +658,7 @@ function params_setup(sem,
                   sgs_stress,
                   timers,
                   bc_cons = bc_cons,
+                  ibm = ibm,
                   lnc_facets,
                   dg_scratch,
                   coupling = coupling)
@@ -699,6 +705,7 @@ function params_setup(sem,
                   timers,
                   sem.interp, sem.project, sem.nparts, sem.distribute,
                   bc_cons = bc_cons,
+                  ibm = ibm,
                   lnc_facets,
                   dg_scratch,
                   coupling = coupling)
